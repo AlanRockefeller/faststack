@@ -175,6 +175,58 @@ def test_navigation_during_develop_skips_editor(qt_app, tmp_path, launches):
     assert "current image changed" in controller.status_messages[-1]
 
 
+def test_navigating_away_and_back_during_develop_skips_editor(
+    qt_app, tmp_path, launches
+):
+    image = _photo(tmp_path)
+    (tmp_path / "other").mkdir()
+    other = _photo(tmp_path / "other")
+    controller = _controller(image, _editor(tmp_path))
+    controller._edit_in_image_editor(confirm_unsaved=True)
+    image.working_tif_path.write_bytes(b"tif")
+    # What _set_current_index does on the way to B, then back on A.
+    controller._cancel_image_editor_after_develop_unless(other.path)
+    controller._cancel_image_editor_after_develop_unless(image.path)
+
+    assert not controller._continue_image_editor_after_develop(
+        _result(controller, image)
+    )
+    assert launches == []
+
+
+def test_list_rebuild_on_same_photo_keeps_handoff(qt_app, tmp_path, launches):
+    image = _photo(tmp_path)
+    controller = _controller(image, _editor(tmp_path))
+    controller._edit_in_image_editor(confirm_unsaved=True)
+    image.working_tif_path.write_bytes(b"tif")
+    # The new -working.tif makes the watcher rebuild the list, which sets the
+    # index again, on the same photo.
+    controller._cancel_image_editor_after_develop_unless(image.path)
+
+    assert controller._continue_image_editor_after_develop(_result(controller, image))
+    assert launches[-1][-1] == str(image.working_tif_path.resolve())
+
+
+def test_set_current_index_to_another_photo_cancels_handoff(qt_app, tmp_path):
+    image = _photo(tmp_path)
+    (tmp_path / "other").mkdir()
+    other = _photo(tmp_path / "other")
+    controller = _controller(image, _editor(tmp_path))
+    controller.image_files = [image, other]
+    controller._image_editor_after_develop = {"image_key": controller._key(image.path)}
+    controller.debug_cache_trace = False
+    # Stop right after the cancel: the rest needs a fully built controller.
+    controller._abandon_paced_navigation_state = MagicMock()
+    controller._flush_current_live_edit_session_for_navigation = MagicMock(
+        return_value=False
+    )
+
+    controller._set_current_index(0)
+    assert controller._image_editor_after_develop is not None
+    controller._set_current_index(1)
+    assert controller._image_editor_after_develop is None
+
+
 def test_missing_tif_after_develop_does_not_loop(qt_app, tmp_path, launches):
     image = _photo(tmp_path)
     controller = _controller(image, _editor(tmp_path))

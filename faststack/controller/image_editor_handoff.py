@@ -395,6 +395,14 @@ class ImageEditorHandoffMixin:
             "Developing RAW for the image editor... please wait."
         )
 
+    def _cancel_image_editor_after_develop_unless(self, path: Any) -> None:
+        """Navigation: moving to any other photo cancels a pending hand-over,
+        so coming back before the develop finishes does not open the editor.
+        A list rebuild that stays on the same photo keeps it."""
+        pending = getattr(self, "_image_editor_after_develop", None)
+        if pending is not None and self._key(path) != pending.get("image_key"):
+            self._image_editor_after_develop = None
+
     def _continue_image_editor_after_develop(self, result: Any) -> bool:
         """Open the image editor after its RAW develop. True = handled here."""
         pending = getattr(self, "_image_editor_after_develop", None)

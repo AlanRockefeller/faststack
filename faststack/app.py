@@ -5577,6 +5577,8 @@ class AppController(
         if index < 0 or index >= len(self.image_files):
             return
 
+        self._cancel_image_editor_after_develop_unless(self.image_files[index].path)
+
         if not paced_presentation and index != self.current_index:
             self._abandon_paced_navigation_state("direct index change")
 
