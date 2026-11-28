@@ -108,6 +108,7 @@ from faststack.io.helicon import (
     validate_focus_stacker_path,
 )
 from faststack.io.focus_order import order_focus_stack_inputs
+from faststack.io.rawtherapee_profile import profile_args as rawtherapee_profile_args
 from faststack.io.arguments import parse_external_arguments
 from faststack.inat.controller import INatUploadController
 from faststack.inat.providers import (
@@ -5575,6 +5576,8 @@ class AppController(
 
         if index < 0 or index >= len(self.image_files):
             return
+
+        self._cancel_image_editor_after_develop_unless(self.image_files[index].path)
 
         if not paced_presentation and index != self.current_index:
             self._abandon_paced_navigation_state("direct index change")
@@ -13266,11 +13269,22 @@ class AppController(
             try:
                 rt_args = config.get("rawtherapee", "args")
                 cmd = [rt_exe, "-t", "-b16", "-Y", "-o", str(tmp_tif_path)]
+                user_args: List[str] = []
                 if rt_args:
                     try:
-                        cmd.extend(parse_external_arguments(rt_args))
+                        user_args = parse_external_arguments(rt_args)
                     except ValueError as e:
                         log.error("Invalid rawtherapee args format: %s", e)
+                cmd.extend(
+                    rawtherapee_profile_args(
+                        rt_exe,
+                        raw_path,
+                        source_path if source_path != raw_path else None,
+                        user_args,
+                        config.get,
+                    )
+                )
+                cmd.extend(user_args)
                 cmd.extend(["-c", str(raw_path)])
                 cmd_str = " ".join(cmd)
                 popen_kwargs = {
@@ -13828,6 +13842,8 @@ class AppController(
             return
 
         self._mark_raw_development_finished(result.develop_key, result.operation_id)
+        if self._continue_image_editor_after_develop(result):
+            return
         if result.success:
             self.update_status_message("RAW Development complete.")
             if (

@@ -745,6 +745,12 @@ DEFAULT_CONFIG = {
         # W: "auto" renders again with highlight compression when the first
         # render clips; "off" never does; a number (0-500) always uses it.
         "awb_highlights": "auto",
+        # RAW develop: pick RawTherapee's bundled "Auto-Matched Curve" profile
+        # by ISO (Low below iso_medium_from, High from iso_high_from). Off, or
+        # a -p/-d in "args", keeps RawTherapee's neutral or chosen profile.
+        "auto_profile": "true",
+        "iso_medium_from": "800",
+        "iso_high_from": "3200",
     },
     "raw": {
         "source_dir": "",
