@@ -33,6 +33,15 @@ log = logging.getLogger(__name__)
 
 _PHOTOSHOP_HANDOFF_MAX_AGE_SECONDS = 24 * 60 * 60
 
+# Raws PhotoCraft opens only as the camera's embedded JPEG preview (compressed
+# Olympus ORF, Canon CR3). It gets FastStack's developed TIFF instead.
+PHOTOCRAFT_UNDECODED_RAWS = frozenset({".orf", ".cr3"})
+
+
+def is_photocraft_editor(editor_path: str) -> bool:
+    """True for PhotoCraft's executable (photocraft, photocraft.exe)."""
+    return Path(editor_path).stem.lower() == "photocraft"
+
 
 @dataclass
 class PhotoshopHandoffState:
@@ -360,6 +369,55 @@ class ImageEditorHandoffMixin:
         # Ask again if new edits were made while the save ran.
         self._edit_in_image_editor(confirm_unsaved=True)
 
+    def _develop_raw_then_open_image_editor(
+        self, image_file: Any, confirm_unsaved: bool
+    ) -> None:
+        """Develop the current RAW, then open the image editor on the TIFF."""
+        if self._is_raw_development_in_flight(image_file):
+            # Started from Develop RAW: its completion loads the FastStack
+            # editor, so leave it alone rather than taking it over.
+            self.update_status_message(
+                "The RAW is still developing. Press P again when it is done."
+            )
+            return
+        self._image_editor_after_develop = {
+            "develop_key": self._raw_development_key_for_image(image_file),
+            "image_key": self._key(image_file.path),
+            "confirm_unsaved": confirm_unsaved,
+        }
+        if not self._develop_raw_backend():
+            self._image_editor_after_develop = None
+            return
+        self.update_status_message(
+            "Developing RAW for the image editor... please wait."
+        )
+
+    def _continue_image_editor_after_develop(self, result: Any) -> bool:
+        """Open the image editor after its RAW develop. True = handled here."""
+        pending = getattr(self, "_image_editor_after_develop", None)
+        if pending is None or pending.get("develop_key") != result.develop_key:
+            return False
+        self._image_editor_after_develop = None
+        if not result.success:
+            return False  # The caller reports the failure.
+        if self._image_editor_prompt_image_key() != pending.get("image_key"):
+            self.update_status_message(
+                "RAW developed. The image editor was not opened because the "
+                "current image changed.",
+                timeout=5000,
+            )
+            return True
+        image_file = self.image_files[self.current_index]
+        if not self.is_valid_working_tif(image_file.working_tif_path):
+            # Never develop again from here: that could loop.
+            self.update_status_message(
+                "RAW developed, but its TIFF is missing, so the image editor "
+                "was not opened."
+            )
+            return True
+        self._edit_in_image_editor(confirm_unsaved=pending.get("confirm_unsaved"))
+        return True
+
     def _edit_in_image_editor(self, *, confirm_unsaved: bool) -> None:
         if not self.image_files:
             self.update_status_message("No image to edit.")
@@ -430,6 +488,22 @@ class ImageEditorHandoffMixin:
             current_image_path = jpg_path
             log.info("Using JPG file for GIMP: %s", current_image_path)
 
+        # PhotoCraft cannot decode some raws yet and opens the camera's small
+        # 8-bit embedded preview instead, so hand it the 16-bit TIFF that
+        # RawTherapee develops, developing it first when there is none.
+        develop_first = False
+        if (
+            is_photocraft_editor(photoshop_exe)
+            and current_image_path != jpg_path
+            and current_image_path.suffix.lower() in PHOTOCRAFT_UNDECODED_RAWS
+            and image_file.has_raw
+        ):
+            if self.is_valid_working_tif(image_file.working_tif_path):
+                current_image_path = image_file.working_tif_path
+                log.info("Using developed TIFF for PhotoCraft: %s", current_image_path)
+            else:
+                develop_first = True
+
         # Validate executable path securely
         is_valid, error_msg = validate_executable_path(
             photoshop_exe, app_type="image_editor", allow_custom_paths=True
@@ -451,8 +525,12 @@ class ImageEditorHandoffMixin:
         if confirm_unsaved and self._prompt_before_image_editor_handoff(
             image_file.path,
             jpg_path,
-            current_image_path,
+            image_file.working_tif_path if develop_first else current_image_path,
         ):
+            return
+
+        if develop_first:
+            self._develop_raw_then_open_image_editor(image_file, confirm_unsaved)
             return
 
         try:
