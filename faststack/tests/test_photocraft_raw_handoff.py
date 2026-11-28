@@ -45,6 +45,9 @@ def _controller(image: ImageFile, editor: Path):
     controller.sync_ui_state = MagicMock()
     controller.load_image_for_editing = MagicMock()
     controller._develop_raw_backend = MagicMock(return_value=True)
+    controller._get_current_preview_session_provenance = MagicMock(
+        return_value=("p1", "session", 1)
+    )
     return controller
 
 
@@ -234,6 +237,26 @@ def test_discard_choice_is_kept_through_develop(qt_app, tmp_path, launches):
 
     controller._prompt_before_image_editor_handoff.assert_not_called()
     assert launches
+
+
+def test_edits_made_during_develop_are_asked_about_again(qt_app, tmp_path, launches):
+    image = _photo(tmp_path)
+    controller = _controller(image, _editor(tmp_path))
+    controller._edit_in_image_editor(confirm_unsaved=False)  # answered Discard
+    image.working_tif_path.write_bytes(b"tif")
+    # A slider moved while RawTherapee was working.
+    controller._get_current_preview_session_provenance.return_value = (
+        "p1",
+        "session",
+        2,
+    )
+    controller._prompt_before_image_editor_handoff.reset_mock()
+    controller._prompt_before_image_editor_handoff.return_value = True
+
+    controller._continue_image_editor_after_develop(_result(controller, image))
+
+    controller._prompt_before_image_editor_handoff.assert_called_once()
+    assert launches == []
 
 
 @pytest.mark.parametrize(

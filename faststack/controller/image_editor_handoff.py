@@ -384,6 +384,9 @@ class ImageEditorHandoffMixin:
             "develop_key": self._raw_development_key_for_image(image_file),
             "image_key": self._key(image_file.path),
             "confirm_unsaved": confirm_unsaved,
+            # The edits a "Discard" answer covered; any made while the RAW
+            # develops were not covered, so the prompt is shown again.
+            "edit_revision": self._get_current_preview_session_provenance(),
         }
         if not self._develop_raw_backend():
             self._image_editor_after_develop = None
@@ -415,7 +418,14 @@ class ImageEditorHandoffMixin:
                 "was not opened."
             )
             return True
-        self._edit_in_image_editor(confirm_unsaved=pending.get("confirm_unsaved"))
+        confirm_unsaved = bool(pending.get("confirm_unsaved"))
+        if (
+            not confirm_unsaved
+            and self._get_current_preview_session_provenance()
+            != pending.get("edit_revision")
+        ):
+            confirm_unsaved = True
+        self._edit_in_image_editor(confirm_unsaved=confirm_unsaved)
         return True
 
     def _edit_in_image_editor(self, *, confirm_unsaved: bool) -> None:
