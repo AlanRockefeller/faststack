@@ -557,6 +557,7 @@ class AppController(
         return normalize_path_key(p)
 
     editSourceModeChanged = Signal(str)  # Notify when JPEG/RAW mode changes
+    _exifRestoreDone = Signal(str, object)  # path key, future of restore_exif
     rawDevelopmentStateChanged = Signal()  # Notify when RAW development starts/stops
     _rawDevelopmentFinished = Signal(object)
     _rawWhiteBalanceFinished = Signal(object)  # W: RawTherapee auto-WB JPG
@@ -968,6 +969,15 @@ class AppController(
         # timely write that differs from the launch-time baseline. The state is
         # GUI-thread-owned; the watchdog thread only fills _watcher_changed_paths.
         self._photoshop_handoffs: Dict[str, PhotoshopHandoffState] = {}
+        # Camera frames handed to the image editor, by (folder key, frame):
+        # JPGs of them saved without EXIF get it back (see exif_restore.py).
+        self._exif_restore_frames: Dict[tuple, Any] = {}
+        self._exif_restore_attempted: set = set()
+        self._exif_restore_inflight: set = set()
+        self._exif_restore_executor = create_daemon_threadpool_executor(
+            max_workers=1, thread_name_prefix="EXIFRestore"
+        )
+        self._exifRestoreDone.connect(self._on_exif_restore_done)
         # Open "unsaved edits" handoff prompt, and a handoff waiting on its
         # "Save first" save (matched by save_request_id).
         self._image_editor_prompt: Optional[dict[str, Any]] = None
@@ -3670,6 +3680,7 @@ class AppController(
         with self._watcher_changed_lock:
             changed_paths = self._watcher_changed_paths
             self._watcher_changed_paths = set()
+        self._schedule_exif_restores(changed_paths)
 
         # A rescan that found nothing must not disturb navigation. The debounce
         # fires for events we filtered out, and coalesced duplicates arrive with
@@ -9426,6 +9437,8 @@ class AppController(
         self._index_scan_epoch += 1
         self._index_rescan_needed = False
         self._photoshop_handoffs.clear()
+        self._exif_restore_frames.clear()
+        self._exif_restore_attempted.clear()
         self.stacks = []
         self._stack_identity_projection_blocked = False
         self.batches = []
@@ -11874,6 +11887,11 @@ class AppController(
         self._safe_shutdown_executor(
             getattr(self, "_exif_executor", None),
             "exif",
+            wait=False,
+        )
+        self._safe_shutdown_executor(
+            getattr(self, "_exif_restore_executor", None),
+            "exif restore",
             wait=False,
         )
         self._safe_shutdown_executor(

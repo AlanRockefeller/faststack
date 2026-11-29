@@ -157,6 +157,7 @@ MAX_VISION_CACHE = 1000
 # while one batch was open is not asked for again from another.
 _BATCH_STATE_ATTRS = (
     "_photos",
+    "_removed",
     "_opened_keys",
     "_uploaded_paths",
     "_manual_edits",
@@ -431,6 +432,9 @@ class INatUploadController(QObject):
         self._credentials = CredentialStore()
         self._model = CardModel(self)
         self._photos: list[PhotoRecord] = []
+        # Keys of the photos left out of this upload (removed from their
+        # cards). They stay in _photos, whose order the thumbnail URLs use.
+        self._removed: set[str] = set()
         # The paths open() was asked for: a photo that could not be read is
         # missing from _photos, and must not stop the same batch resuming.
         self._opened_keys: list[str] = []
@@ -641,7 +645,11 @@ class INatUploadController(QObject):
 
     @Property(int, notify=cardsChanged)
     def photoCount(self) -> int:
-        return len(self._photos)
+        return sum(len(c.group.photos) for c in self._model.cards)
+
+    @Property(int, notify=cardsChanged)
+    def removedCount(self) -> int:  # noqa: N802
+        return len(self._removed)
 
     @Property(int, notify=cardsChanged)
     def selectedCount(self) -> int:
@@ -1093,7 +1101,7 @@ class INatUploadController(QObject):
             # only a safety net: never rebuild the cards under a running upload.
             return True
         keys = [str(p) for p in existing]
-        if self._model.cards and keys == self._opened_keys:
+        if (self._model.cards or self._removed) and keys == self._opened_keys:
             self._resume_batch()
             return True
         self.cancelIdentify()  # nothing of this batch may land on the next
@@ -1114,6 +1122,13 @@ class INatUploadController(QObject):
         if not records:
             return False
         self._photos = records
+        # A batch rebuilt because its saved cards went stale keeps the photos
+        # left out of it; a new batch starts with none.
+        self._removed = (
+            set(wanted.get("_removed", ())) & {p.key for p in records}
+            if wanted is not None
+            else set()
+        )
         self._opened_keys = keys
         self._uploaded_paths = []
         self._manual_edits = False
@@ -1177,7 +1192,8 @@ class INatUploadController(QObject):
 
     def _stash_batch(self) -> None:
         """Put the current batch aside before another one is opened."""
-        if not self._model.cards or not self._opened_keys:
+        # Every photo left out still is a batch: those choices are kept.
+        if not (self._model.cards or self._removed) or not self._opened_keys:
             return
         state = {name: getattr(self, name) for name in _BATCH_STATE_ATTRS}
         state["cards"] = list(self._model.cards)
@@ -1277,7 +1293,9 @@ class INatUploadController(QObject):
         uploaded = {p.key for c in self._uploaded_cards() for p in c.group.photos}
         if any(
             p.key in uploaded for c in cards if not c.locked for p in c.group.photos
-        ):
+        ) or uploaded & set(state.get("_removed", ())):
+            # A left-out photo uploaded since would come back as a new card
+            # on "Put back": the rebuild shows it on its observation instead.
             return False
         # A card of this batch whose upload stopped partway may have been
         # finished from another batch since (the same photos in another order,
@@ -1363,9 +1381,15 @@ class INatUploadController(QObject):
             taken.add(card.id)
         if locked is not None:
             self._catch_up_uploads(kept, locked)
+        # A photo on an observation is shown with it, not left out.
+        self._removed -= claimed
         reusable = {self._photo_set(c): c for c in old_cards if not c.locked}
         groups = initial_grouping(
-            [p for p in self._photos if p.key not in claimed],
+            [
+                p
+                for p in self._photos
+                if p.key not in claimed and p.key not in self._removed
+            ],
             time_gap_s=self._time_gap_s,
             distance_m=self._distance_m,
         )
@@ -1402,7 +1426,7 @@ class INatUploadController(QObject):
         self._model.reset(cards)
         if announce:
             self._set_status(
-                f"{len(self._photos)} photo(s) grouped into {len(cards)} observation(s)."
+                f"{self.photoCount} photo(s) grouped into {len(cards)} observation(s)."
             )
         self.cardsChanged.emit()
 
@@ -1832,6 +1856,77 @@ class INatUploadController(QObject):
         else:
             for card in reordered:
                 self._model.refresh(card, "photos", "attachedObs")
+
+    @Slot(list)
+    def removePhotos(self, photo_keys: list) -> None:  # noqa: N802
+        """Leave photos out of this upload; the files are not touched.
+
+        A card left with no photos goes away. Photos of a card already on
+        iNaturalist stay. Left-out photos stay out when the sliders regroup,
+        until restoreRemoved() puts them back.
+        """
+        if self._upload_active:
+            return  # the upload is reading the cards' photos
+        wanted = {str(k) for k in photo_keys}
+        changed: list[Card] = []
+        new_cards: list[Card] = []
+        removed: set[str] = set()
+        for card in self._model.cards:
+            if card.locked:
+                new_cards.append(card)
+                continue
+            hit = {p.key for p in card.group.photos if p.key in wanted}
+            if not hit:
+                new_cards.append(card)
+                continue
+            removed |= hit
+            card.group.photos = [p for p in card.group.photos if p.key not in hit]
+            if card.group.photos:
+                self._touch(card)
+                changed.append(card)
+                new_cards.append(card)
+        if not removed:
+            return
+        self._removed |= removed
+        self._model.sync(new_cards)
+        for card in changed:
+            self._model.refresh_all(card)
+        count = len(removed)
+        self._set_status(
+            f"Left {count} photo{'' if count == 1 else 's'} out of this upload "
+            "(the files are not touched)."
+        )
+        self.cardsChanged.emit()
+
+    @Slot()
+    def restoreRemoved(self) -> None:  # noqa: N802
+        """Put the left-out photos back, as new cards grouped by the sliders,
+        without regrouping (and so undoing) the user's other edits."""
+        if self._upload_active or not self._removed:
+            return
+        in_cards = {p.key for c in self._model.cards for p in c.group.photos}
+        records = [
+            p for p in self._photos if p.key in self._removed and p.key not in in_cards
+        ]
+        self._removed = set()
+        groups = initial_grouping(
+            records, time_gap_s=self._time_gap_s, distance_m=self._distance_m
+        )
+        cards = list(self._model.cards)
+        for group in groups:
+            card = self._new_card(group)
+            key = group_sort_key(group)
+            at = next(
+                (i for i, c in enumerate(cards) if group_sort_key(c.group) > key),
+                len(cards),
+            )
+            cards.insert(at, card)
+        self._model.sync(cards)
+        count = len(records)
+        self._set_status(
+            f"Put {count} left-out photo{'' if count == 1 else 's'} back."
+        )
+        self.cardsChanged.emit()
 
     # ------------------------------------------------------------------
     # Map picker: where the other observations are
@@ -3357,7 +3452,7 @@ class INatUploadController(QObject):
                 self._time_gap_s,
                 self._distance_m,
                 pairs,
-                photos=len(self._photos),
+                photos=sum(len(g) for g in groups),
                 observations=len(groups),
                 # Upload pressed again on this batch (a retry) is the same
                 # decision, not a second batch to learn from. Once another

@@ -884,3 +884,121 @@ def test_next_card_on_an_observation_goes_after_every_part_cards_places(
     if not first_part_uploaded:
         assert placed["IMG_0.jpg"] == 1
     up.shutdown()
+
+
+def test_removed_photos_stay_out_of_cards_regroups_and_upload(qapp, tmp_path):
+    transport = ScriptedTransport()
+    up = _make_controller(qapp, transport, tmp_path)
+    paths = _photos(tmp_path, 3)
+    assert up.open(paths)
+    assert up.cardCount == 1 and up.photoCount == 3
+    up.removePhotos([paths[1]])
+    assert [p.key for p in up._model.cards[0].group.photos] == [paths[0], paths[2]]
+    assert up.photoCount == 2 and up.removedCount == 1
+    assert len(up._photos) == 3  # thumbnails still index into the whole batch
+
+    # A slider move regroups without bringing it back.
+    up.setThresholds(30.0, 50.0)
+    keys = {p.key for c in up._model.cards for p in c.group.photos}
+    assert paths[1] not in keys
+    up.setThresholds(3600.0, 1000.0)
+
+    up.uploadAll()
+    _pump(qapp, up)
+    sent = [name for _, name, _ in transport.placed]
+    assert "IMG_1.jpg" not in sent and len(sent) == 2
+    up.shutdown()
+
+
+def test_removing_last_photo_drops_card_and_put_back_restores(qapp, tmp_path):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    paths = _photos(tmp_path, 3)
+    assert up.open(paths)
+    up.splitOffPhotos(up._model.cards[0].id, [paths[2]])
+    assert up.cardCount == 2
+    up.removePhotos([paths[2]])
+    assert up.cardCount == 1
+    assert up.hasManualEdits
+
+    up.restoreRemoved()
+    assert up.removedCount == 0 and up.cardCount == 2
+    assert [p.key for p in up._model.cards[1].group.photos] == [paths[2]]
+    up.shutdown()
+
+
+def test_removed_photos_survive_a_visit_to_another_batch(qapp, tmp_path):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    first = _photos(tmp_path / "a", 3)
+    assert up.open(first)
+    up.removePhotos([first[0]])
+    assert up.open(_photos(tmp_path / "b", 2))
+    assert up.removedCount == 0 and up.photoCount == 2
+    assert up.open(first)
+    assert up.removedCount == 1
+    keys = {p.key for c in up._model.cards for p in c.group.photos}
+    assert keys == {first[1], first[2]}
+    up.shutdown()
+
+
+def test_photos_of_an_uploaded_card_cannot_be_removed(qapp, tmp_path):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    paths = _photos(tmp_path, 2)
+    assert up.open(paths)
+    up.uploadAll()
+    _pump(qapp, up)
+    assert up._model.cards[0].locked
+    up.removePhotos([paths[0]])
+    assert up.removedCount == 0 and up.photoCount == 2
+    up.shutdown()
+
+
+def test_batch_with_every_photo_left_out_keeps_that_on_reopen(qapp, tmp_path):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    first = _photos(tmp_path / "a", 2)
+    assert up.open(first)
+    up.removePhotos(first)
+    assert up.cardCount == 0
+    assert up.open(first)  # closed and reopened
+    assert up.cardCount == 0 and up.removedCount == 2
+    assert up.open(_photos(tmp_path / "b", 1))
+    assert up.open(first)  # back from another batch
+    assert up.cardCount == 0 and up.removedCount == 2
+    up.shutdown()
+
+
+def test_rebuilt_batch_keeps_its_left_out_photos(qapp, tmp_path):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    paths = _photos(tmp_path, 3)
+    assert up.open(paths)
+    up.removePhotos([paths[2]])
+    assert up.open([paths[0]])
+    up.uploadAll()
+    _pump(qapp, up)
+    assert up.open(paths)  # its saved card for photo 0 is stale: rebuilt
+    keys = {p.key for c in up._model.cards for p in c.group.photos}
+    assert paths[2] not in keys and up.removedCount == 1
+    up.shutdown()
+
+
+def test_left_out_photo_uploaded_elsewhere_is_not_put_back_as_new(qapp, tmp_path):
+    transport = ScriptedTransport()
+    up = _make_controller(qapp, transport, tmp_path)
+    paths = _photos(tmp_path, 2)
+    assert up.open(paths)
+    up.removePhotos([paths[1]])
+    assert up.open([paths[1]])
+    up.uploadAll()
+    _pump(qapp, up)
+    assert up.open(paths)
+    up.restoreRemoved()
+    holding = [c for c in up._model.cards if paths[1] in {p.key for p in c.group.photos}]
+    assert len(holding) == 1 and holding[0].locked
+    up.uploadAll()
+    _pump(qapp, up)
+    creates = [u for m, u in transport.calls if u.endswith("/observations")]
+    assert len(creates) == 2  # photo 1's, then photo 0's; never photo 1 again
+    up.shutdown()

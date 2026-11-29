@@ -26,12 +26,14 @@ from faststack.config import DEFAULT_CONFIG, config, detect_image_editor_path
 from faststack.io.arguments import parse_external_arguments
 from faststack.io.child_process import launch_with_relayed_output
 from faststack.io.executable_validator import validate_executable_path
+from faststack.io.exif_restore import DonorTags, donor_tags, frame_of, restore_exif
 from faststack.io.indexer import RAW_EXTENSIONS
 
 log = logging.getLogger(__name__)
 
 
 _PHOTOSHOP_HANDOFF_MAX_AGE_SECONDS = 24 * 60 * 60
+_JPEG_SUFFIXES = frozenset({".jpg", ".jpeg", ".jpe"})
 
 # Raws PhotoCraft opens only as the camera's embedded JPEG preview (compressed
 # Olympus ORF, Canon CR3). It gets FastStack's developed TIFF instead.
@@ -50,7 +52,110 @@ class PhotoshopHandoffState:
     launched_at: float
 
 
+@dataclass
+class ExifRestoreFrame:
+    """A camera frame handed to the image editor: JPGs of it that the editor
+    saves without EXIF (PhotoCraft saves none) get it back."""
+
+    handed_key: Optional[str]  # the JPG that was handed over
+    snapshot: Optional[DonorTags]  # its EXIF when it was handed over
+    launched_at: float
+
+
 class ImageEditorHandoffMixin:
+    # ------------------------------------------------------------------
+    # Restoring the EXIF the editor dropped
+
+    def _track_exif_restore(self, jpg_path: Path, source_path: Path) -> None:
+        """Remember the frame handed to the editor, and the EXIF it has now:
+        once the editor saves over a JPG with no RAW beside it, no other copy
+        of that EXIF is left."""
+        if not config.getboolean("photoshop", "restore_exif", fallback=True):
+            return
+        snapshot = donor_tags(jpg_path) if jpg_path.is_file() else None
+        if snapshot is None and source_path != jpg_path:
+            snapshot = donor_tags(source_path)
+        frame_key = (self._key(jpg_path.parent), frame_of(jpg_path))
+        self._exif_restore_frames[frame_key] = ExifRestoreFrame(
+            handed_key=self._key(jpg_path),
+            snapshot=snapshot,
+            launched_at=time.monotonic(),
+        )
+
+    def _schedule_exif_restores(self, changed_paths: set) -> None:
+        """JPGs of a handed-over frame that changed: put back missing EXIF.
+
+        Runs on the GUI thread; the file work is done in the background and
+        only writes a JPG with no capture time and no camera in its EXIF.
+        """
+        frames = self._exif_restore_frames
+        if not frames or not changed_paths:
+            return
+        cutoff = time.monotonic() - _PHOTOSHOP_HANDOFF_MAX_AGE_SECONDS
+        for frame_key in [k for k, f in frames.items() if f.launched_at < cutoff]:
+            frames.pop(frame_key, None)
+        if not config.getboolean("photoshop", "restore_exif", fallback=True):
+            return
+        for changed in changed_paths:
+            if changed is None:
+                continue
+            path = Path(changed)
+            if path.suffix.lower() not in _JPEG_SUFFIXES:
+                continue
+            frame = frames.get((self._key(path.parent), frame_of(path)))
+            if frame is None:
+                continue
+            key = self._key(path)
+            if key in self._exif_restore_inflight:
+                continue
+            with self._suppressed_paths_lock:
+                if self._saving_path_keys.get(key):
+                    continue  # FastStack itself is writing it
+            fingerprint = self._file_state_fingerprint(path)
+            if fingerprint is None:
+                continue
+            # Once per version of the file: a write that did not take must
+            # not loop through the watcher.
+            attempt = (key, fingerprint)
+            if attempt in self._exif_restore_attempted:
+                continue
+            self._exif_restore_attempted.add(attempt)
+            self._exif_restore_inflight.add(key)
+            try:
+                future = self._exif_restore_executor.submit(
+                    restore_exif, path, frame.snapshot, key == frame.handed_key
+                )
+            except RuntimeError:
+                self._exif_restore_inflight.discard(key)
+                return  # shutting down
+            future.add_done_callback(
+                lambda f, key=key: self._exifRestoreDone.emit(key, f)
+            )
+
+    def _on_exif_restore_done(self, key: str, future: Any) -> None:
+        self._exif_restore_inflight.discard(key)
+        if getattr(self, "_shutting_down", False):
+            return
+        try:
+            result = future.result()
+        except Exception:
+            log.exception("Restoring EXIF failed")
+            return
+        if result is None:
+            return
+        # The EXIF panel cached what the file said before.
+        for cache_key in [k for k in self._exif_brief_cache if key in k]:
+            self._exif_brief_cache.pop(cache_key, None)
+        if self.image_files and 0 <= self.current_index < len(self.image_files):
+            context = self._exif_brief_context_key(self.current_index)
+            if key in context:
+                self._exif_pending_path = context
+                self._read_exif_deferred()
+        self.update_status_message(
+            f"{result.path.name} came back from the editor without EXIF: "
+            f"capture time, GPS and camera restored from {result.source}."
+        )
+
     def _track_photoshop_handoff(
         self,
         jpg_path: Path,
@@ -585,6 +690,7 @@ class ImageEditorHandoffMixin:
             # FastStack save; retire dirty in-memory edits so navigation or app
             # shutdown cannot write them over Photoshop's later JPEG output.
             self._track_photoshop_handoff(jpg_path)
+            self._track_exif_restore(jpg_path, current_image_path)
             retired_pending_saves = self._retire_pending_saves_for_photoshop(
                 image_file.path,
                 jpg_path,
