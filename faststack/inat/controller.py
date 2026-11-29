@@ -1101,7 +1101,7 @@ class INatUploadController(QObject):
             # only a safety net: never rebuild the cards under a running upload.
             return True
         keys = [str(p) for p in existing]
-        if self._model.cards and keys == self._opened_keys:
+        if (self._model.cards or self._removed) and keys == self._opened_keys:
             self._resume_batch()
             return True
         self.cancelIdentify()  # nothing of this batch may land on the next
@@ -1122,7 +1122,13 @@ class INatUploadController(QObject):
         if not records:
             return False
         self._photos = records
-        self._removed = set()
+        # A batch rebuilt because its saved cards went stale keeps the photos
+        # left out of it; a new batch starts with none.
+        self._removed = (
+            set(wanted.get("_removed", ())) & {p.key for p in records}
+            if wanted is not None
+            else set()
+        )
         self._opened_keys = keys
         self._uploaded_paths = []
         self._manual_edits = False
@@ -1186,7 +1192,8 @@ class INatUploadController(QObject):
 
     def _stash_batch(self) -> None:
         """Put the current batch aside before another one is opened."""
-        if not self._model.cards or not self._opened_keys:
+        # Every photo left out still is a batch: those choices are kept.
+        if not (self._model.cards or self._removed) or not self._opened_keys:
             return
         state = {name: getattr(self, name) for name in _BATCH_STATE_ATTRS}
         state["cards"] = list(self._model.cards)
@@ -1286,7 +1293,9 @@ class INatUploadController(QObject):
         uploaded = {p.key for c in self._uploaded_cards() for p in c.group.photos}
         if any(
             p.key in uploaded for c in cards if not c.locked for p in c.group.photos
-        ):
+        ) or uploaded & set(state.get("_removed", ())):
+            # A left-out photo uploaded since would come back as a new card
+            # on "Put back": the rebuild shows it on its observation instead.
             return False
         # A card of this batch whose upload stopped partway may have been
         # finished from another batch since (the same photos in another order,
@@ -1372,6 +1381,8 @@ class INatUploadController(QObject):
             taken.add(card.id)
         if locked is not None:
             self._catch_up_uploads(kept, locked)
+        # A photo on an observation is shown with it, not left out.
+        self._removed -= claimed
         reusable = {self._photo_set(c): c for c in old_cards if not c.locked}
         groups = initial_grouping(
             [

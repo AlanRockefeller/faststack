@@ -952,3 +952,53 @@ def test_photos_of_an_uploaded_card_cannot_be_removed(qapp, tmp_path):
     up.removePhotos([paths[0]])
     assert up.removedCount == 0 and up.photoCount == 2
     up.shutdown()
+
+
+def test_batch_with_every_photo_left_out_keeps_that_on_reopen(qapp, tmp_path):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    first = _photos(tmp_path / "a", 2)
+    assert up.open(first)
+    up.removePhotos(first)
+    assert up.cardCount == 0
+    assert up.open(first)  # closed and reopened
+    assert up.cardCount == 0 and up.removedCount == 2
+    assert up.open(_photos(tmp_path / "b", 1))
+    assert up.open(first)  # back from another batch
+    assert up.cardCount == 0 and up.removedCount == 2
+    up.shutdown()
+
+
+def test_rebuilt_batch_keeps_its_left_out_photos(qapp, tmp_path):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    paths = _photos(tmp_path, 3)
+    assert up.open(paths)
+    up.removePhotos([paths[2]])
+    assert up.open([paths[0]])
+    up.uploadAll()
+    _pump(qapp, up)
+    assert up.open(paths)  # its saved card for photo 0 is stale: rebuilt
+    keys = {p.key for c in up._model.cards for p in c.group.photos}
+    assert paths[2] not in keys and up.removedCount == 1
+    up.shutdown()
+
+
+def test_left_out_photo_uploaded_elsewhere_is_not_put_back_as_new(qapp, tmp_path):
+    transport = ScriptedTransport()
+    up = _make_controller(qapp, transport, tmp_path)
+    paths = _photos(tmp_path, 2)
+    assert up.open(paths)
+    up.removePhotos([paths[1]])
+    assert up.open([paths[1]])
+    up.uploadAll()
+    _pump(qapp, up)
+    assert up.open(paths)
+    up.restoreRemoved()
+    holding = [c for c in up._model.cards if paths[1] in {p.key for p in c.group.photos}]
+    assert len(holding) == 1 and holding[0].locked
+    up.uploadAll()
+    _pump(qapp, up)
+    creates = [u for m, u in transport.calls if u.endswith("/observations")]
+    assert len(creates) == 2  # photo 1's, then photo 0's; never photo 1 again
+    up.shutdown()
