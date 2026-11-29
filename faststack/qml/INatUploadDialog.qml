@@ -399,6 +399,33 @@ Window {
                 text: "Clear selection"
                 onClicked: dialog.clearPhotoSelection()
             }
+            Button {
+                visible: dialog.selectedPhotoCount > 0
+                flat: true
+                text: "Leave " + (dialog.selectedPhotoCount === 1 ? "it" : "them") + " out"
+                enabled: dialog.uploader && !dialog.uploader.uploading
+                onClicked: {
+                    dialog.uploader.removePhotos(Object.keys(dialog.selectedPhotos))
+                    dialog.clearPhotoSelection()
+                }
+                ToolTip.visible: hovered
+                ToolTip.text: "Take the selected photos out of this upload. The files are not touched, and \"Put back\" returns them."
+            }
+            Text {
+                visible: dialog.uploader && dialog.uploader.removedCount > 0
+                text: dialog.uploader ? dialog.uploader.removedCount + (dialog.uploader.removedCount === 1 ? " photo" : " photos") + " left out" : ""
+                color: dialog.mutedText
+                font.pixelSize: 12
+            }
+            Button {
+                visible: dialog.uploader && dialog.uploader.removedCount > 0
+                flat: true
+                text: "Put back"
+                enabled: dialog.uploader && !dialog.uploader.uploading
+                onClicked: dialog.uploader.restoreRemoved()
+                ToolTip.visible: hovered
+                ToolTip.text: "Return the left-out photos to the upload, grouped as new observations."
+            }
             Item { Layout.fillWidth: true }
             Text {
                 visible: dialog.uploader && dialog.uploader.uploadTotal > 0 && dialog.uploader.busy
@@ -743,7 +770,7 @@ Window {
                 implicitWidth: 22; implicitHeight: 22
             }
             Text {
-                text: "Click a photo for full screen · Ctrl+click or Shift+click to select several · drag to reorder or move to another card, landing where you drop"
+                text: "Click a photo for full screen · Ctrl+click or Shift+click to select several · drag to reorder or move to another card, landing where you drop · ✕ leaves a photo out"
                 color: "#666666"
                 font.pixelSize: 11
             }
@@ -1667,6 +1694,7 @@ Window {
                             }
                             // Place in the observation; the full-screen view shows the same number.
                             Rectangle {
+                                id: thumbBadge
                                 anchors.top: parent.top; anchors.right: parent.right
                                 anchors.margins: 4
                                 width: Math.max(20, thumbNumber.implicitWidth + 10); height: 20
@@ -1724,6 +1752,35 @@ Window {
                                 }
                             }
                             onCanceled: dragGhost.dragging = false
+                        }
+                        // Leave this photo out of the upload (declared after
+                        // thumbArea so it gets the click, not the viewer).
+                        ToolButton {
+                            id: removeThumb
+                            visible: !card.model.locked && dialog.uploader && !dialog.uploader.uploading
+                                     && (thumbArea.containsMouse || hovered) && !dragGhost.dragging
+                            x: thumb.width - 4 - thumbBadge.width - 4 - width
+                            y: 4
+                            width: 22; height: 22
+                            padding: 0
+                            text: "✕"
+                            font.pixelSize: 12
+                            background: Rectangle { radius: 4; color: removeThumb.hovered ? "#c62828" : "#b0000000" }
+                            contentItem: Text {
+                                text: removeThumb.text; font: removeThumb.font; color: "white"
+                                horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                            }
+                            onClicked: {
+                                var key = thumb.photoKey
+                                if (card.model.photos.length > 1)
+                                    dialog.holdInPlace(card, function() { dialog.uploader.removePhotos([key]) })
+                                else
+                                    dialog.uploader.removePhotos([key])
+                                if (dialog.selectedPhotos[key] === true)
+                                    dialog.setPhotoSelection(Object.keys(dialog.selectedPhotos).filter(function(k) { return k !== key }), dialog.selectionAnchor)
+                            }
+                            ToolTip.visible: hovered
+                            ToolTip.text: "Leave this photo out of the upload (the file is not touched)"
                         }
                     }
                 }
