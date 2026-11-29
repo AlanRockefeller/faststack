@@ -38,6 +38,7 @@ def _controller(image: ImageFile, editor: Path):
     controller._resolve_image_editor_path = lambda: str(editor)
     controller._prompt_before_image_editor_handoff = MagicMock(return_value=False)
     controller._track_photoshop_handoff = MagicMock()
+    controller._track_exif_restore = MagicMock()
     controller._retire_pending_saves_for_photoshop = MagicMock(return_value=False)
     controller._discard_current_live_edits_for_photoshop = MagicMock(return_value=False)
     controller.sidecar = MagicMock()

@@ -718,6 +718,10 @@ DEFAULT_CONFIG = {
     "photoshop": {
         "exe": "C:\\Program Files\\Adobe\\Adobe Photoshop 2026\\Photoshop.exe",
         "args": "",
+        # Put the EXIF (capture time, GPS, camera) back into JPGs the editor
+        # saves without it, from the photo's RAW or source JPG. PhotoCraft
+        # saves none. Only the EXIF segment of the file is rewritten.
+        "restore_exif": "True",
     },
     "color": {
         "mode": "none",  # Options: "none", "saturation", "icc"

@@ -77,3 +77,15 @@ def test_own_exif_time_wins(tmp_path):
     _orf(tmp_path / "PB230005.ORF", "2026:11:23 11:00:00")
     photo = _jpg(tmp_path / "PB230005.JPG", "2026:11:23 12:00:00")
     assert read_photo_facts(photo, 0).taken == datetime(2026, 11, 23, 12, 0, 0)
+
+
+def test_stripped_jpg_takes_the_gps_of_its_raw(tmp_path):
+    exif = Image.Exif()
+    exif[0x010F] = "OM Digital Solutions"
+    exif[0x8769] = {0x9003: "2026:11:23 11:53:37"}
+    exif[0x8825] = {1: "S", 2: (10.0, 30.0, 0.0), 3: "W", 4: (75.0, 0.0, 0.0)}
+    tiff = exif.tobytes()[6:]
+    (tmp_path / "PB230006.ORF").write_bytes(tiff[:2] + b"RO" + tiff[4:])
+    record = read_photo_facts(_jpg(tmp_path / "PB230006.JPG"), 0)
+    assert record.taken == datetime(2026, 11, 23, 11, 53, 37)
+    assert abs(record.lat + 10.5) < 1e-6 and abs(record.lon + 75.0) < 1e-6
