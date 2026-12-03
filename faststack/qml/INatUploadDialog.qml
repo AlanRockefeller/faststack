@@ -400,6 +400,16 @@ Window {
                 enabled: dialog.uploader && dialog.uploader.selectedCount > 1
                 onClicked: dialog.uploader.mergeSelected()
             }
+            Button {
+                objectName: "fillGpsButton"
+                readonly property int missing: dialog.uploader ? dialog.uploader.cardsWithoutLocation : 0
+                visible: missing > 0
+                text: (dialog.narrowToolbar ? "GPS (" : "Fill in GPS (") + missing + ")"
+                enabled: dialog.uploader && !dialog.uploader.uploading
+                onClicked: gpsDialog.open()
+                ToolTip.visible: hovered
+                ToolTip.text: "Place the observations whose photos have no GPS: guessed from your other photos and iNaturalist observations that day, or one spot picked on the map for all of them."
+            }
             Text {
                 visible: dialog.selectedPhotoCount > 0
                 text: dialog.selectedPhotoCount + (dialog.selectedPhotoCount === 1 ? " photo" : " photos") + " selected · drag one to move them all"
@@ -1052,6 +1062,200 @@ Window {
         }
     }
 
+    // Bulk GPS: every observation without a location, with where it was
+    // probably taken (from the day's other photos and observations with
+    // GPS). Tick the guesses to use, or put the ticked ones at one map spot.
+    Dialog {
+        id: gpsDialog
+        objectName: "gpsDialog"
+        property var rows: []
+        property string sources: ""
+        property var ticked: ({})   // card id -> true/false, kept across refreshes
+        title: rows.length + (rows.length === 1 ? " observation has" : " observations have") + " no location"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(820, dialog.width - 40)
+        closePolicy: Popup.CloseOnEscape
+        background: Rectangle { color: "#2a2a2a"; radius: 8; border.color: dialog.cardBorder; border.width: 1 }
+
+        function refresh() {
+            if (!dialog.uploader) return
+            var answer = dialog.uploader.gpsGuesses()
+            var was = ticked
+            var now = {}
+            for (var i = 0; i < answer.rows.length; i++) {
+                var row = answer.rows[i]
+                // A card seen before keeps the user's tick; a new one starts
+                // ticked when its guess is a confident one.
+                now[row.cardId] = was[row.cardId] !== undefined ? was[row.cardId] : row.confident
+            }
+            ticked = now
+            rows = answer.rows
+            sources = answer.sources
+            if (rows.length === 0) close()
+        }
+        function setTick(cardId, on) {
+            var copy = Object.assign({}, ticked)
+            copy[cardId] = on
+            ticked = copy
+        }
+        function tickedRows(withGuessOnly) {
+            return rows.filter(function(r) { return ticked[r.cardId] === true && (!withGuessOnly || r.hasGuess) })
+        }
+        onAboutToShow: {
+            ticked = ({})
+            refresh()
+            dialog.uploader.scanFoldersForGps()
+        }
+
+        Connections {
+            target: dialog.uploader
+            enabled: gpsDialog.visible
+            function onGpsGuessesChanged() { gpsDialog.refresh() }
+            function onExistingChanged() { gpsDialog.refresh() }
+            function onCardsChanged() { gpsDialog.refresh() }
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 10
+            Text {
+                Layout.fillWidth: true
+                text: "Guessed from where your other photos and iNaturalist observations were at the time, the nearest ones before and after. "
+                      + "Ticked guesses are the close ones; check the others before using them."
+                color: dialog.textColor
+                wrapMode: Text.Wrap
+            }
+            Text {
+                Layout.fillWidth: true
+                text: gpsDialog.sources
+                color: dialog.mutedText
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(gpsColumn.implicitHeight, 380)
+                clip: true
+                contentWidth: availableWidth
+                Column {
+                    id: gpsColumn
+                    width: parent.width
+                    spacing: 6
+                    Repeater {
+                        model: gpsDialog.rows
+                        RowLayout {
+                            id: gpsRow
+                            required property var modelData
+                            width: gpsColumn.width
+                            spacing: 8
+                            CheckBox {
+                                Layout.alignment: Qt.AlignTop
+                                checked: gpsDialog.ticked[gpsRow.modelData.cardId] === true
+                                onToggled: gpsDialog.setTick(gpsRow.modelData.cardId, checked)
+                            }
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+                                Text {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    elide: Text.ElideRight
+                                    color: dialog.textColor
+                                    font.bold: true
+                                    text: "Observation " + gpsRow.modelData.number
+                                          + (gpsRow.modelData.name ? " (" + gpsRow.modelData.name + ")" : "")
+                                          + " · " + gpsRow.modelData.photoCount + (gpsRow.modelData.photoCount === 1 ? " photo" : " photos")
+                                          + (gpsRow.modelData.timeText ? " · " + gpsRow.modelData.timeText : "")
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    visible: gpsRow.modelData.hasGuess
+                                    color: gpsRow.modelData.confident ? dialog.okColor : dialog.warnColor
+                                    font.pixelSize: 12
+                                    text: gpsRow.modelData.hasGuess
+                                          ? "≈ " + gpsRow.modelData.lat.toFixed(5) + ", " + gpsRow.modelData.lon.toFixed(5)
+                                            + "  ±" + gpsRow.modelData.accuracy + " m"
+                                          : ""
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.Wrap
+                                    color: dialog.mutedText
+                                    font.pixelSize: 12
+                                    text: gpsRow.modelData.explanation
+                                }
+                            }
+                            Button {
+                                Layout.alignment: Qt.AlignTop
+                                text: "Show"
+                                flat: true
+                                onClicked: {
+                                    gpsDialog.close()
+                                    dialog.showCard(gpsRow.modelData.cardId)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+                Button {
+                    flat: true
+                    text: "Tick all"
+                    onClicked: {
+                        var all = {}
+                        gpsDialog.rows.forEach(function(r) { all[r.cardId] = true })
+                        gpsDialog.ticked = all
+                    }
+                }
+                Button {
+                    flat: true
+                    text: "Tick none"
+                    onClicked: {
+                        var none = {}
+                        gpsDialog.rows.forEach(function(r) { none[r.cardId] = false })
+                        gpsDialog.ticked = none
+                    }
+                }
+                Item { Layout.fillWidth: true }
+                Button {
+                    objectName: "useGpsGuesses"
+                    readonly property var chosen: gpsDialog.tickedRows(true)
+                    text: "Use " + chosen.length + (chosen.length === 1 ? " guess" : " guesses")
+                    highlighted: true
+                    enabled: chosen.length > 0 && dialog.uploader && !dialog.uploader.uploading
+                    onClicked: {
+                        // Exactly what is shown, not a fresh guess that may
+                        // have changed since.
+                        dialog.uploader.setLocations(chosen.map(function(r) {
+                            return { cardId: r.cardId, lat: r.lat, lon: r.lon, accuracy: r.accuracy, note: r.explanation }
+                        }))
+                    }
+                    ToolTip.visible: hovered
+                    ToolTip.text: "Place each ticked observation at its guess. \"Clear guess\" on a card takes one back."
+                }
+                Button {
+                    readonly property var chosen: gpsDialog.tickedRows(false)
+                    text: "Pick one spot for " + chosen.length + "…"
+                    enabled: chosen.length > 0 && dialog.uploader && !dialog.uploader.uploading
+                    onClicked: {
+                        var ids = chosen.map(function(r) { return r.cardId })
+                        var start = chosen.filter(function(r) { return r.hasGuess })[0]
+                        gpsDialog.close()
+                        if (start) mapPopup.openForCards(ids, true, start.lat, start.lon, start.accuracy)
+                        else mapPopup.openForCards(ids, false, 0, 0, 0)
+                    }
+                    ToolTip.visible: hovered
+                    ToolTip.text: "Put every ticked observation at one spot you pick on the map."
+                }
+                Button { text: "Close"; flat: true; onClicked: gpsDialog.close() }
+            }
+        }
+    }
+
     // Observations that would go up without a location: named, one click
     // away, so they can be placed on the map first.
     Dialog {
@@ -1119,6 +1323,13 @@ Window {
                         var first = noLocationDialog.missing[0]
                         noLocationDialog.close()
                         if (first) dialog.showCard(first.cardId)
+                    }
+                }
+                Button {
+                    text: "Fill in GPS…"
+                    onClicked: {
+                        noLocationDialog.close()
+                        gpsDialog.open()
                     }
                 }
                 Button {
@@ -1190,6 +1401,9 @@ Window {
         padding: 12
         clip: true
         property int cardId: -1
+        // Several cards placed at one spot (from the bulk GPS dialog); empty
+        // when placing the one card cardId.
+        property var cardIds: []
         property real pendingLat: 0
         property real pendingLon: 0
         property bool hasPending: false
@@ -1203,8 +1417,19 @@ Window {
             if (parseInt(accuracyField.text) !== accuracy) accuracyField.text = accuracy
         }
 
+        // Place every card of ids at one spot, starting from a guess for
+        // one of them when there is one.
+        function openForCards(ids, hasGuess, lat, lon, accuracy) {
+            openFor(ids[0], hasGuess, lat, lon, hasGuess ? accuracy : 0)
+            mapPopup.cardIds = ids
+            if (hasGuess) {
+                // The guess is ready to use as it is, or to move.
+                mapPopup.pendingLat = lat; mapPopup.pendingLon = lon; mapPopup.hasPending = true
+            }
+        }
         function openFor(cardId, hasLocation, lat, lon, manualAccuracy) {
             mapPopup.cardId = cardId
+            mapPopup.cardIds = []
             mapPopup.hasPending = false
             mapPopup.copiedNote = ""
             mapPopup.neighbours = dialog.uploader.mapNeighbours(cardId)
@@ -1240,7 +1465,9 @@ Window {
                 Layout.fillWidth: true
                 spacing: 8
                 Text {
-                    text: "Click the map to place this observation"
+                    text: mapPopup.cardIds.length > 1
+                          ? "Click the map to place these " + mapPopup.cardIds.length + " observations"
+                          : "Click the map to place this observation"
                     color: dialog.textColor; font.pixelSize: 15; font.bold: true
                     elide: Text.ElideRight
                     Layout.fillWidth: true
@@ -1364,7 +1591,14 @@ Window {
                     highlighted: true
                     enabled: mapPopup.hasPending
                     onClicked: {
-                        dialog.uploader.setLocation(mapPopup.cardId, mapPopup.pendingLat, mapPopup.pendingLon, mapPopup.accuracy)
+                        if (mapPopup.cardIds.length > 0) {
+                            dialog.uploader.setLocations(mapPopup.cardIds.map(function(id) {
+                                return { cardId: id, lat: mapPopup.pendingLat, lon: mapPopup.pendingLon,
+                                         accuracy: mapPopup.accuracy, note: "" }
+                            }))
+                        } else {
+                            dialog.uploader.setLocation(mapPopup.cardId, mapPopup.pendingLat, mapPopup.pendingLon, mapPopup.accuracy)
+                        }
                         mapPopup.close()
                     }
                 }
@@ -2178,12 +2412,16 @@ Window {
                 Text {
                     text: card.model.hasLocation
                           ? (card.model.lat.toFixed(5) + ", " + card.model.lon.toFixed(5)
-                             + (card.model.locationSource === "manual" ? "  (chosen on map, ±" + card.model.accuracyMeters + " m)"
+                             + (card.model.locationSource === "manual"
+                                ? (card.model.locationNote !== "" ? "  (guessed from GPS that day, ±" : "  (chosen on map, ±") + card.model.accuracyMeters + " m)"
                                 : "  (EXIF, " + card.model.gpsCount + " fix" + (card.model.gpsCount === 1 ? "" : "es")
                                   + (card.model.gpsCount > 1 ? ", spread " + card.model.spreadMeters + " m" : "") + ")"))
                           : "No GPS in these photos"
                     color: card.model.hasLocation ? dialog.textColor : dialog.warnColor
                     font.pixelSize: 12
+                    HoverHandler { id: locationHover }
+                    ToolTip.visible: locationHover.hovered && card.model.locationNote !== ""
+                    ToolTip.text: card.model.locationNote
                 }
                 ToolButton {
                     visible: card.model.hasLocation
@@ -2214,7 +2452,7 @@ Window {
                                                 card.model.locationSource === "manual" ? card.model.accuracyMeters : 0)
                 }
                 Button {
-                    text: "Use EXIF again"
+                    text: card.model.locationNote !== "" ? "Clear guess" : "Use EXIF again"
                     flat: true
                     visible: card.model.locationSource === "manual" && card.status !== "uploaded"
                     onClicked: dialog.uploader.clearManualLocation(card.cardId)

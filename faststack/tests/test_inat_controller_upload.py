@@ -1067,3 +1067,126 @@ def test_left_out_photo_uploaded_elsewhere_is_not_put_back_as_new(qapp, tmp_path
     creates = [u for m, u in transport.calls if u.endswith("/observations")]
     assert len(creates) == 2  # photo 1's, then photo 0's; never photo 1 again
     up.shutdown()
+
+
+# --- Bulk GPS: guesses for cards without a location -------------------------
+
+
+def _gps_jpg(path, when, lat=None, lon=None, make=None):
+    exif = Image.Exif()
+    if make:
+        exif[0x010F] = make
+    exif[0x8769] = {0x9003: when}
+    if lat is not None:
+        exif[0x8825] = {
+            1: "N" if lat >= 0 else "S",
+            2: (abs(lat), 0.0, 0.0),
+            3: "E" if lon >= 0 else "W",
+            4: (abs(lon), 0.0, 0.0),
+        }
+    Image.new("RGB", (40, 30), (90, 90, 90)).save(path, "JPEG", exif=exif.tobytes())
+    return str(path)
+
+
+def _row(up, path):
+    card = next(c for c in up._model.cards if path in {p.key for p in c.group.photos})
+    rows = up.gpsGuesses()["rows"]
+    return next((r for r in rows if r["cardId"] == card.id), None)
+
+
+def test_gps_guess_between_batch_photos_with_gps(qapp, tmp_path):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    up._inat_login = ""
+    paths = [
+        _gps_jpg(tmp_path / "A.jpg", "2026:11:01 10:00:00", 45.0, -122.0),
+        _gps_jpg(tmp_path / "B.jpg", "2026:11:01 10:30:00"),
+        _gps_jpg(tmp_path / "C.jpg", "2026:11:01 11:00:00", 45.004, -122.0),
+    ]
+    assert up.open(paths)
+    up.setThresholds(60.0, 50.0)
+    assert up.cardCount == 3 and up.cardsWithoutLocation == 1
+    row = _row(up, paths[1])
+    assert row["hasGuess"] and row["confident"]
+    assert abs(row["lat"] - 45.002) < 1e-6
+    assert "A.jpg" in row["explanation"] and "C.jpg" in row["explanation"]
+    up.shutdown()
+
+
+def test_gps_guess_uses_folder_photos_with_their_camera_clock(qapp, tmp_path):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    up._inat_login = ""
+    batch = _gps_jpg(tmp_path / "B.jpg", "2026:11:01 10:30:00")
+    # Beside it, not in the batch: a camera two hours behind local time.
+    beside = _gps_jpg(tmp_path / "CAM.jpg", "2026:11:01 08:00:00", 45.0, -122.0, "Cam")
+    assert up.open([batch])
+    assert not _row(up, batch)["hasGuess"]
+    up.scanFoldersForGps()
+    import time
+
+    deadline = time.time() + 5
+    while up.gpsScanBusy and time.time() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    assert not up.gpsScanBusy
+    camera = ctl.read_gps_photo(ctl.Path(beside)).camera
+    up._clock = {camera: ctl.OffsetGuess(offset_s=7200, source="confirmed")}
+    row = _row(up, batch)
+    assert row["hasGuess"] and (row["lat"], row["lon"]) == (45.0, -122.0)
+    assert "CAM.jpg (10:00, 30 min before)" in row["explanation"]
+    up.shutdown()
+
+
+def test_gps_guess_uses_inat_observations_but_not_vague_ones(qapp, tmp_path):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    batch = _gps_jpg(tmp_path / "B.jpg", "2026:11:01 10:30:00")
+    assert up.open([batch])
+    when = ctl.datetime(2026, 11, 1, 10, 20)
+    up._existing = [
+        ctl.ExistingObservation(
+            id=1, wall_time=when, lat=46.0, lon=-121.0, accuracy_m=20000, name="Vague"
+        )
+    ]
+    assert not _row(up, batch)["hasGuess"]
+    up._existing.append(
+        ctl.ExistingObservation(
+            id=2, wall_time=when, lat=45.0, lon=-122.0, accuracy_m=8, name="Amanita"
+        )
+    )
+    row = _row(up, batch)
+    assert (row["lat"], row["lon"]) == (45.0, -122.0)
+    assert "Amanita" in row["explanation"]
+    up.shutdown()
+
+
+def test_card_timed_by_file_date_gets_no_guess(qapp, tmp_path):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    plain = tmp_path / "plain.jpg"
+    Image.new("RGB", (40, 30)).save(plain, "JPEG")
+    gps = _gps_jpg(tmp_path / "A.jpg", "2026:11:01 10:00:00", 45.0, -122.0)
+    assert up.open([str(plain), gps])
+    row = _row(up, str(plain))
+    assert row is not None and not row["hasGuess"]
+    assert "no EXIF time" in row["explanation"]
+    up.shutdown()
+
+
+def test_set_locations_places_shown_values_and_skips_locked(qapp, tmp_path):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    paths = _photos(tmp_path, 2)
+    assert up.open(paths)
+    up.splitOffPhotos(up._model.cards[0].id, [paths[1]])
+    first, second = up._model.cards
+    second.obs_id = 77  # already on iNaturalist
+    up.setLocations(
+        [
+            {"cardId": first.id, "lat": 45.1, "lon": -122.2, "accuracy": 300, "note": "Between A and B"},
+            {"cardId": second.id, "lat": 1.0, "lon": 1.0, "accuracy": 10, "note": "x"},
+        ]
+    )
+    assert first.manual_location == (45.1, -122.2) and first.manual_accuracy_m == 300
+    assert up.card_value(first, "locationNote") == "Between A and B"
+    assert second.manual_location is None
+    # A point picked on the map afterwards is no longer a guess.
+    up.setLocation(first.id, 45.0, -122.0, 50)
+    assert up.card_value(first, "locationNote") == ""
+    up.shutdown()

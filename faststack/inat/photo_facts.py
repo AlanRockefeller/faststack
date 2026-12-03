@@ -143,3 +143,19 @@ def read_photo_facts(path: Path, order: int) -> PhotoRecord:
         taken_from_exif=from_exif,
         camera=camera,
     )
+
+
+def read_gps_photo(path: Path) -> Optional[PhotoRecord]:
+    """``path`` as a record when its own EXIF has both a capture time and a
+    GPS fix (a photo beside the batch that says where the user was); else
+    None. No sibling or modification-time fallbacks: a guess needs both."""
+    try:
+        taken, coords, camera = _exif_facts(path)
+    except Exception as exc:
+        log.debug("No EXIF read from %s: %s", path, exc)
+        return None
+    if taken is None or coords is None:
+        return None
+    return PhotoRecord(
+        path=path, order=-1, taken=taken, lat=coords[0], lon=coords[1], camera=camera
+    )

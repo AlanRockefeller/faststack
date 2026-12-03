@@ -73,6 +73,7 @@ from faststack.inat.matching import (
     OffsetGuess,
     describe_offset,
     detect_offsets,
+    format_offset,
     fetch_window,
     match_card,
     offset_for_pair,
@@ -84,9 +85,11 @@ from faststack.inat.mycomap_vision import (
     client_ref_for,
 )
 from faststack.inat.mycomap_vision import describe_error as describe_vision_error
-from faststack.inat.photo_facts import read_photo_facts
+from faststack.inat import gps_guess
+from faststack.inat.photo_facts import read_gps_photo, read_photo_facts
 from faststack.inat.tiles import TileCache, TileFetcher
 from faststack.inat.tuning import HISTORY_FILE, GroupingHistory, pairs_from_groups
+from faststack.io.indexer import JPG_EXTENSIONS, RAW_EXTENSIONS
 from faststack.logging_setup import get_app_data_dir
 from faststack.util.executors import create_daemon_threadpool_executor
 
@@ -148,6 +151,11 @@ TOKEN_TICK_MS = 30_000
 # Batches the dialog was last opened for, kept (until the app exits) so going
 # back to one picks up its cards where they were left.
 MAX_STASHED_BATCHES = 8
+# Files read per folder scan for the GPS guesses (gpsGuesses): a huge folder
+# is read over several openings of the dialog rather than all at once.
+GPS_SCAN_MAX_FILES = 5000
+# An observation placed less precisely than this does not place others.
+GPS_GUESS_MAX_OBS_ACCURACY_M = 5000
 # Vision answers kept (until the app exits) for photo sets no card shows any
 # more; enough for every card of the stashed batches.
 MAX_VISION_CACHE = 1000
@@ -195,6 +203,9 @@ class Card:
     group: ObservationGroup
     manual_location: Optional[tuple[float, float]] = None
     manual_accuracy_m: Optional[int] = None  # the user's own estimate for a map point
+    # Why the manual point is where it is, when it was guessed from the day's
+    # other GPS fixes rather than picked on the map ("" when picked).
+    manual_note: str = ""
     status: str = STATUS_PENDING
     status_text: str = ""
     vision: Optional[VisionResult] = None
@@ -265,6 +276,7 @@ class CardModel(QAbstractListModel):
         "lon",
         "locationSource",
         "accuracyMeters",
+        "locationNote",
         "gpsCount",
         "spreadMeters",
         "spreadWarning",
@@ -414,6 +426,10 @@ class INatUploadController(QObject):
     # Paths of the photos of a card taken out of the batch (removeCard): the
     # app turns their batch flag off.
     photosDropped = Signal(list)
+    # GPS guesses for cards without a location have more to go on (the
+    # folder scan finished) - see gpsGuesses().
+    gpsGuessesChanged = Signal()
+    _gpsScanDone = Signal(int, object)  # seq, {path: (mtime_ns, size, record)}
 
     # card id, token, identify run, result, error
     _identifyDone = Signal(int, int, int, object, str)
@@ -457,6 +473,12 @@ class INatUploadController(QObject):
         # no longer among _opened_keys, so the batch without them resumes.
         # They too stay in _photos for the thumbnail URLs.
         self._dropped: set[str] = set()
+        # Photos beside the batch's in its folders, read for a GPS fix and a
+        # time (gpsGuesses): path -> (mtime_ns, size, record or None). For
+        # every batch, so a folder is read once.
+        self._folder_fixes: dict[str, tuple[int, int, Optional[PhotoRecord]]] = {}
+        self._gps_scan_seq = 0
+        self._gps_scan_busy = False
         # The paths open() was asked for: a photo that could not be read is
         # missing from _photos, and must not stop the same batch resuming.
         self._opened_keys: list[str] = []
@@ -592,6 +614,7 @@ class INatUploadController(QObject):
         self._myObservationsDone.connect(self._on_my_observations_done)
         self._thumbFetched.connect(self._on_thumb_fetched)
         self._existingDone.connect(self._on_existing_done)
+        self._gpsScanDone.connect(self._on_gps_scan_done)
         # Codex runs the CLI, each call a minute or more: two at a time on
         # their own threads, so neither Vision nor an upload waits for them.
         self._codex_executor = create_daemon_threadpool_executor(2, "inat-codex")
@@ -1617,6 +1640,8 @@ class INatUploadController(QObject):
             return loc.source if loc else ""
         if name == "accuracyMeters":
             return card.accuracy_m(loc) or 0
+        if name == "locationNote":
+            return card.manual_note if card.manual_location is not None else ""
         if name == "gpsCount":
             return loc.photos_with_gps if loc else 0
         if name == "spreadMeters":
@@ -1852,6 +1877,7 @@ class INatUploadController(QObject):
         if placed is not None:
             merged.manual_location = placed.manual_location
             merged.manual_accuracy_m = placed.manual_accuracy_m
+            merged.manual_note = placed.manual_note
         self._model.replace(first, [merged])
         for c in chosen[1:]:
             self._model.remove(c)
@@ -2280,6 +2306,30 @@ class INatUploadController(QObject):
                 return card.attach_to
         return None
 
+    _LOCATION_ROLES = (
+        "hasLocation",
+        "lat",
+        "lon",
+        "locationSource",
+        "accuracyMeters",
+        "locationNote",
+        "spreadWarning",
+        "spreadMeters",
+        "gpsCount",
+    )
+
+    def _place(
+        self, card: Card, lat: float, lon: float, accuracy_m: float, note: str = ""
+    ) -> None:
+        card.manual_location = (float(lat), float(lon))
+        card.manual_accuracy_m = (
+            min(int(accuracy_m), MAX_ACCURACY_M)
+            if accuracy_m > 0
+            else DEFAULT_MANUAL_ACCURACY_M
+        )
+        card.manual_note = note
+        self._model.refresh(card, *self._LOCATION_ROLES)
+
     @Slot(int, float, float, int)
     def setLocation(  # noqa: N802
         self, card_id: int, lat: float, lon: float, accuracy_m: int
@@ -2288,23 +2338,7 @@ class INatUploadController(QObject):
         card = self._card(card_id)
         if card is None:
             return
-        card.manual_location = (float(lat), float(lon))
-        card.manual_accuracy_m = (
-            min(int(accuracy_m), MAX_ACCURACY_M)
-            if accuracy_m > 0
-            else DEFAULT_MANUAL_ACCURACY_M
-        )
-        self._model.refresh(
-            card,
-            "hasLocation",
-            "lat",
-            "lon",
-            "locationSource",
-            "accuracyMeters",
-            "spreadWarning",
-            "spreadMeters",
-            "gpsCount",
-        )
+        self._place(card, lat, lon, accuracy_m)
         self.cardsChanged.emit()
 
     @Slot(int)
@@ -2314,18 +2348,231 @@ class INatUploadController(QObject):
             return
         card.manual_location = None
         card.manual_accuracy_m = None
-        self._model.refresh(
-            card,
-            "hasLocation",
-            "lat",
-            "lon",
-            "locationSource",
-            "accuracyMeters",
-            "spreadWarning",
-            "spreadMeters",
-            "gpsCount",
-        )
+        card.manual_note = ""
+        self._model.refresh(card, *self._LOCATION_ROLES)
         self.cardsChanged.emit()
+
+    # ------------------------------------------------------------------
+    # Bulk GPS: guesses for the cards without a location
+
+    @Slot(list)
+    def setLocations(self, rows: list) -> None:  # noqa: N802
+        """Place several cards at once: ``rows`` of {cardId, lat, lon,
+        accuracy, note} - the guesses as the dialog showed them, or one map
+        point for all. A card on iNaturalist (or going to an observation
+        already there) is left as it is."""
+        placed = 0
+        for row in rows:
+            try:
+                card = self._card(int(row["cardId"]))
+                lat, lon = float(row["lat"]), float(row["lon"])
+                accuracy = float(row.get("accuracy") or 0)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if card is None or card.locked or card.attach_to is not None:
+                continue
+            self._place(card, lat, lon, accuracy, str(row.get("note") or ""))
+            placed += 1
+        if placed:
+            self._set_status(
+                f"Placed {placed} observation{'' if placed == 1 else 's'}."
+            )
+            self.cardsChanged.emit()
+
+    @Slot()
+    def scanFoldersForGps(self) -> None:  # noqa: N802
+        """Read the photos beside the batch's, in the same folders, for a
+        time and a GPS fix (in the background; a file read before is not
+        read again unless it changed)."""
+        if self._gps_scan_busy or not self._photos:
+            return
+        folders = sorted({p.path.parent for p in self._photos})
+        in_batch = {p.key for p in self._photos}
+        known = {path: entry[:2] for path, entry in self._folder_fixes.items()}
+        self._gps_scan_seq += 1
+        seq = self._gps_scan_seq
+        self._gps_scan_busy = True
+        self.gpsGuessesChanged.emit()
+        wanted = JPG_EXTENSIONS | RAW_EXTENSIONS | {".tif", ".tiff"}
+
+        def work():
+            found: dict[str, tuple[int, int, Optional[PhotoRecord]]] = {}
+            try:
+                for folder in folders:
+                    try:
+                        entries = sorted(folder.iterdir())
+                    except OSError:
+                        continue
+                    for path in entries:
+                        key = str(path)
+                        if key in in_batch or path.suffix.lower() not in wanted:
+                            continue
+                        try:
+                            st = path.stat()
+                        except OSError:
+                            continue
+                        stamp = (st.st_mtime_ns, st.st_size)
+                        if known.get(key) == stamp:
+                            continue
+                        found[key] = (*stamp, read_gps_photo(path))
+                        if len(found) >= GPS_SCAN_MAX_FILES:
+                            return
+            finally:
+                self._gpsScanDone.emit(seq, found)
+
+        self._executor.submit(work)
+
+    @Slot(int, object)
+    def _on_gps_scan_done(self, seq: int, found) -> None:
+        # Keyed by path, so an answer is good whichever batch asked for it.
+        self._folder_fixes.update(found or {})
+        if seq == self._gps_scan_seq:
+            self._gps_scan_busy = False
+        self.gpsGuessesChanged.emit()
+
+    @Property(bool, notify=gpsGuessesChanged)
+    def gpsScanBusy(self) -> bool:  # noqa: N802
+        return self._gps_scan_busy
+
+    def _gps_fixes(self) -> tuple[list[gps_guess.Fix], dict[str, int]]:
+        """Every place the user is known to have been on the batch's days
+        (real fixes only: no map points or guesses), and how many came from
+        each source."""
+        days = {
+            p.time.date()
+            for p in self._photos
+            if p.taken is not None and p.taken_from_exif
+        }
+        counts = {"batch": 0, "folder": 0, "inat": 0}
+        fixes: list[gps_guess.Fix] = []
+        for p in self._photos:
+            if p.has_gps and p.taken is not None and p.taken_from_exif:
+                fixes.append(gps_guess.Fix(p.time, p.lat, p.lon, p.path.name))
+                counts["batch"] += 1
+        folders = {p.path.parent for p in self._photos}
+        in_batch = {p.key for p in self._photos}
+        beside = [
+            record
+            for path, (_mtime, _size, record) in self._folder_fixes.items()
+            if record is not None
+            and path not in in_batch
+            and record.path.parent in folders
+        ]
+        # A camera's confirmed clock offset applies to its other photos too.
+        beside, _ = self._with_clock(beside)
+        for p in beside:
+            if p.time.date() in days:
+                fixes.append(gps_guess.Fix(p.time, p.lat, p.lon, p.path.name))
+                counts["folder"] += 1
+        for o in self._existing:
+            if o.wall_time is None or not o.has_location:
+                continue
+            accuracy = o.accuracy_m if o.accuracy_m else 30.0
+            if accuracy > GPS_GUESS_MAX_OBS_ACCURACY_M:
+                continue  # too vague to place anything by
+            label = (
+                f"your iNaturalist observation of {o.name}"
+                if o.name
+                else f"your iNaturalist observation {o.id}"
+            )
+            fixes.append(gps_guess.Fix(o.wall_time, o.lat, o.lon, label, accuracy))
+            counts["inat"] += 1
+        return fixes, counts
+
+    def _unconfirmed_clock(self, card: Card) -> Optional[int]:
+        """A clock offset detected (not confirmed) for a camera of the card:
+        its times, and so the guess, may be that far off."""
+        for p in card.group.photos:
+            guess = self._clock.get(p.camera)
+            if guess is not None and guess.source == "detected" and guess.offset_s:
+                return guess.offset_s
+        return None
+
+    @Slot(result="QVariantMap")
+    def gpsGuesses(self) -> dict:  # noqa: N802
+        """{rows, sources} for the bulk GPS dialog: a row per card that would
+        go up without a location, with where it was probably taken."""
+        fixes, counts = self._gps_fixes()
+        warn = self.spreadWarningMeters
+        rows = []
+        for number, card in enumerate(self._model.cards, start=1):
+            if (
+                card.locked
+                or card.attach_to is not None
+                or card.location(warn) is not None
+            ):
+                continue
+            times = [
+                p.time
+                for p in card.group.photos
+                if p.taken is not None and p.taken_from_exif
+            ]
+            when = gps_guess.middle_time(times)
+            row = {
+                "cardId": card.id,
+                "number": number,
+                "name": card.chosen_name,
+                "photoCount": len(card.group.photos),
+                "timeText": f"{when:%Y-%m-%d %H:%M}" if when else "",
+                "hasGuess": False,
+                "lat": 0.0,
+                "lon": 0.0,
+                "accuracy": 0,
+                "explanation": "",
+                "confident": False,
+            }
+            guess = gps_guess.guess_location(when, fixes) if when else None
+            if when is None:
+                row["explanation"] = "Its photos have no EXIF time to go by."
+            elif guess is None:
+                row["explanation"] = (
+                    "No photo or observation with GPS within "
+                    f"{gps_guess.MAX_GAP_S // 3600} h of it that day."
+                )
+            else:
+                explanation = guess.explanation
+                confident = guess.confident
+                offset = self._unconfirmed_clock(card)
+                if offset is not None:
+                    explanation += (
+                        f". The camera clock looks {format_offset(offset)} off:"
+                        " confirm that first for a better guess"
+                    )
+                    confident = False
+                row.update(
+                    hasGuess=True,
+                    lat=guess.lat,
+                    lon=guess.lon,
+                    accuracy=guess.accuracy_m,
+                    explanation=explanation + ".",
+                    confident=confident,
+                )
+            rows.append(row)
+        return {"rows": rows, "sources": self._gps_sources_text(counts)}
+
+    def _gps_sources_text(self, counts: dict[str, int]) -> str:
+        def n(count: int, what: str) -> str:
+            return f"{count} {what}{'' if count == 1 else 's'}"
+
+        bits = [n(counts["batch"], "photo") + " with GPS in this batch"]
+        if self._gps_scan_busy:
+            bits.append("(still reading the other photos in its folder…)")
+        else:
+            bits.append(
+                n(counts["folder"], "other photo")
+                + " with GPS from these days in its folder"
+            )
+        if self._existing_busy:
+            bits.append("(still fetching your iNaturalist observations…)")
+        elif not self._inat_login:
+            bits.append(
+                "no iNaturalist observations: add your token in Settings to use them"
+            )
+        else:
+            bits.append(
+                n(counts["inat"], "iNaturalist observation") + " of yours from these days"
+            )
+        return "Going by " + ", ".join(bits) + "."
 
     @Slot(int, str)
     def setGeoprivacy(self, card_id: int, value: str) -> None:  # noqa: N802
