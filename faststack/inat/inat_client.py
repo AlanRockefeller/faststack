@@ -343,6 +343,58 @@ class INatClient:
             total = len(out)
         return out, total
 
+    def observation_count_near(
+        self, taxon_id: int, lat: float, lng: float, radius_km: int
+    ) -> int:
+        """Verifiable observations of a taxon within ``radius_km`` of a point."""
+        data = self._http.request(
+            "GET",
+            f"{self._base}/observations",
+            query={
+                "taxon_id": int(taxon_id),
+                "lat": round(lat, 3),
+                "lng": round(lng, 3),
+                "radius": radius_km,
+                "verifiable": "true",
+                "per_page": 0,
+            },
+            timeout=30,
+        )
+        try:
+            return int(data.get("total_results") or 0)
+        except (AttributeError, TypeError, ValueError):
+            return 0
+
+    def species_counts_near(
+        self, taxon_id: int, lat: float, lng: float, radius_km: int, per_page: int
+    ) -> list[tuple[str, int]]:
+        """The most-observed species under a taxon near a point, most first."""
+        data = self._http.request(
+            "GET",
+            f"{self._base}/observations/species_counts",
+            query={
+                "taxon_id": int(taxon_id),
+                "lat": round(lat, 3),
+                "lng": round(lng, 3),
+                "radius": radius_km,
+                "verifiable": "true",
+                "per_page": per_page,
+            },
+            timeout=30,
+        )
+        out: list[tuple[str, int]] = []
+        rows = data.get("results", []) if isinstance(data, dict) else []
+        for row in rows:
+            taxon = row.get("taxon") if isinstance(row, dict) else None
+            if not isinstance(taxon, dict) or not taxon.get("name"):
+                continue
+            try:
+                count = int(row.get("count") or 0)
+            except (TypeError, ValueError):
+                count = 0
+            out.append((str(taxon["name"]), count))
+        return out[:per_page]
+
     def observations_between(
         self,
         login: str,

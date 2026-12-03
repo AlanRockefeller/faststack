@@ -86,8 +86,10 @@ Window {
             // them too, once checkToken hears back (onTokenRejected).
             if (uploader && (!uploader.hasInatToken || uploader.tokenSecondsLeft === 0)) settingsPopup.open()
             if (uploader) uploader.checkToken()
+            if (uploader) uploader.refreshCodex()
         } else {
             photoViewer.close()
+            codexWindow.close()
             if (uploader) uploader.releasePhotoCache()
             if (controllerRef) controllerRef.dialog_closed("qml-inat-upload")
         }
@@ -379,6 +381,14 @@ Window {
                 text: "Identify all with MycoMap Vision"
                 enabled: dialog.uploader && !dialog.uploader.busy && dialog.uploader.cardCount > 0
                 onClicked: dialog.uploader.identifyAll()
+            }
+            Button {
+                text: "Identify all with Codex"
+                visible: dialog.uploader !== null && dialog.uploader.codexAvailable
+                enabled: dialog.uploader && !dialog.uploader.uploading && dialog.uploader.cardCount > 0
+                onClicked: dialog.uploader.identifyAllWithCodex()
+                ToolTip.visible: hovered
+                ToolTip.text: "Send each card's photos, date, rough location and notes to your signed-in Codex CLI (two at a time). Cards Codex already identified are skipped."
             }
             Button {
                 text: dialog.uploader && dialog.uploader.selectedCount > 1
@@ -895,6 +905,13 @@ Window {
             style: Text.Outline; styleColor: "black"
             font.pixelSize: 12
         }
+    }
+
+    // Codex chat for one card: follow-ups, Refine ID, apply name / reasoning.
+    // A child of this window, so its application modality does not block it.
+    CodexWindow {
+        id: codexWindow
+        uploader: dialog.uploader
     }
 
     // Toast
@@ -1622,6 +1639,23 @@ Window {
                     enabled: card.status !== "identifying"
                     onClicked: dialog.uploader.identifyCard(card.cardId)
                 }
+                Button {
+                    readonly property string codexState: card.model.codexState
+                    visible: dialog.uploader !== null && dialog.uploader.codexAvailable && !card.attached
+                             && (codexState === "ready" || (card.status !== "uploading" && card.status !== "uploaded"))
+                    // While Codex works on a first answer there is nothing to open yet.
+                    enabled: codexState !== "running" || card.model.codexName !== ""
+                    text: codexState === "running" ? (card.model.codexName ? "Codex working…" : "Asking Codex…")
+                          : (codexState === "ready" ? "Open Codex" : "ID with Codex")
+                    onClicked: {
+                        if (card.model.codexName !== "" || codexState === "ready") codexWindow.openFor(card.cardId)
+                        else dialog.uploader.identifyCardWithCodex(card.cardId)
+                    }
+                    ToolTip.visible: hovered
+                    ToolTip.text: codexState === "ready"
+                                  ? "Codex: " + card.model.codexName + ". Open the chat to ask follow-up questions, refine the ID, or apply its name or reasoning."
+                                  : "Identify this card with your signed-in Codex CLI. Its name is filled in when Codex answers."
+                }
             }
 
             // Photos
@@ -2140,6 +2174,15 @@ Window {
                 color: card.status === "error" ? dialog.errColor
                        : (card.status === "uploaded" ? dialog.okColor
                           : (card.status === "identified" ? "#9ccc65" : dialog.mutedText))
+            }
+            Text {
+                Layout.fillWidth: true
+                visible: card.model.codexState === "error"
+                text: "Codex: " + card.model.codexError
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                font.pixelSize: 12
+                color: dialog.errColor
             }
             Text {
                 Layout.fillWidth: true
