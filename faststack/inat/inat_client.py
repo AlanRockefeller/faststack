@@ -360,10 +360,12 @@ class INatClient:
             },
             timeout=30,
         )
-        try:
-            return int(data.get("total_results") or 0)
-        except (AttributeError, TypeError, ValueError):
-            return 0
+        total = data.get("total_results") if isinstance(data, dict) else None
+        if isinstance(total, bool) or not isinstance(total, int):
+            # Not a count: the caller reports the lookup as failed rather
+            # than passing on "0 records".
+            raise ValueError("iNaturalist returned no observation count")
+        return total
 
     def species_counts_near(
         self, taxon_id: int, lat: float, lng: float, radius_km: int, per_page: int
@@ -388,10 +390,9 @@ class INatClient:
             taxon = row.get("taxon") if isinstance(row, dict) else None
             if not isinstance(taxon, dict) or not taxon.get("name"):
                 continue
-            try:
-                count = int(row.get("count") or 0)
-            except (TypeError, ValueError):
-                count = 0
+            count = row.get("count")
+            if isinstance(count, bool) or not isinstance(count, int):
+                continue  # no count: leave it out rather than say 0
             out.append((str(taxon["name"]), count))
         return out[:per_page]
 

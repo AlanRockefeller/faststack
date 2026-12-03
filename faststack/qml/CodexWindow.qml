@@ -34,7 +34,10 @@ Window {
     readonly property color okColor: "#9ccc65"
 
     function openFor(id) {
-        if (id !== cardId) question.text = ""
+        if (id !== cardId) {
+            question.text = ""
+            sentQuestion = ""
+        }
         cardId = id
         models = uploader ? uploader.codexModels() : []
         reload(true)

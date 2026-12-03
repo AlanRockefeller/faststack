@@ -408,3 +408,103 @@ def test_without_the_cli_nothing_is_sent(qapp, uploader, tmp_path, monkeypatch):
     uploader.identifyCardWithCodex(card.id)
     assert not uploader._codex_inflight
     assert "Install the Codex CLI" in uploader.card_value(card, "codexError")
+
+
+def test_a_name_chosen_while_codex_works_is_kept(qapp, uploader, tmp_path, monkeypatch):
+    import threading
+
+    release = threading.Event()
+
+    def identify(executable, observation, cancel, options):
+        release.wait(5)
+        return _conversation(observation.photos)
+
+    monkeypatch.setattr(codex, "identify_with_codex", identify)
+    assert uploader.open(_photos(tmp_path, 1))
+    card = uploader.cards.cards[0]
+    uploader.identifyCardWithCodex(card.id)
+    uploader.setChosenName(card.id, "Boletus edulis", "species")
+    release.set()
+    _wait(qapp, uploader)
+    assert card.chosen_name == "Boletus edulis"
+    assert card.codex is not None  # still offered in the chat
+    assert not uploader.codexChat(card.id)["nameApplied"]
+
+
+def test_upload_leaves_out_a_card_waiting_for_its_first_codex_answer(
+    qapp, uploader, tmp_path, monkeypatch
+):
+    import threading
+
+    release = threading.Event()
+    monkeypatch.setattr(
+        codex,
+        "identify_with_codex",
+        lambda e, o, c, opt: (release.wait(5), _conversation(o.photos))[1],
+    )
+    from faststack.inat.credentials import INAT_TOKEN
+
+    uploader._credentials.set(INAT_TOKEN, "a.b.c")
+    uploader._token_seconds_left = lambda: -1
+    started = []
+    monkeypatch.setattr(
+        uploader._executor, "submit", lambda fn, *a, **k: started.append(fn)
+    )
+    assert uploader.open(_photos(tmp_path, 1))
+    card = uploader.cards.cards[0]
+    uploader.identifyCardWithCodex(card.id)
+    uploader.uploadAll()
+    assert card.status == ctl.STATUS_PENDING and not started
+    release.set()
+    _wait(qapp, uploader)
+    uploader.uploadAll()  # answered: now it goes, with Codex's name
+    assert started and card.chosen_name == "Amanita muscaria"
+
+
+def test_refine_lookups_for_an_obscured_card_are_coarse():
+    seen = []
+
+    class Client:
+        def resolve_taxon(self, name, rank=""):
+            from faststack.inat.inat_client import Taxon
+
+            return Taxon(1, name, "species")
+
+        def observation_count_near(self, taxon_id, lat, lng, radius):
+            seen.append((lat, lng))
+            return 3
+
+        def species_counts_near(self, *args):
+            return []
+
+    observation = codex.CodexObservation(
+        (), latitude=37.7749, longitude=-122.4194, obscured=True
+    )
+    codex.local_record_counts(
+        observation, _identification(), Client(), codex.CodexCancellation()
+    )
+    assert seen == [(37.8, -122.4)]
+
+
+def test_login_kept_in_the_keyring_is_found(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    assert codex._credentials_store() == ""
+    (tmp_path / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n')
+    assert codex._credentials_store() == "keyring"
+
+
+def test_missing_counts_are_not_zero():
+    from faststack.inat.http import HttpClient, HttpResponse
+    from faststack.inat.inat_client import INatClient
+
+    def transport(method, url, headers, body, timeout):
+        if "species_counts" in url:
+            rows = [{"count": None, "taxon": {"name": "A b"}},
+                    {"count": 0, "taxon": {"name": "A c"}}]
+            return HttpResponse(200, {}, json.dumps({"results": rows}).encode())
+        return HttpResponse(200, {}, b"{}")
+
+    client = INatClient("", HttpClient("test", transport=transport))
+    with pytest.raises(ValueError):
+        client.observation_count_near(1, 1.0, 2.0, 100)
+    assert client.species_counts_near(1, 1.0, 2.0, 100, 15) == [("A c", 0)]

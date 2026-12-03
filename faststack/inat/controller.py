@@ -599,6 +599,8 @@ class INatUploadController(QObject):
         # The name Codex put on a card with these photos (its first answer,
         # or one applied from the chat): what a re-created card gets.
         self._codex_names: dict[frozenset, tuple[str, str]] = {}
+        # The card's name when Codex was asked, per photo set in flight.
+        self._codex_asked_names: dict[frozenset, str] = {}
         # Why the last follow-up or Refine ID failed, per photo set.
         self._codex_chat_errors: dict[frozenset, str] = {}
         self._codexDone.connect(self._on_codex_done)
@@ -1351,7 +1353,9 @@ class INatUploadController(QObject):
             # was open; a name typed here meanwhile stays.
             if not card.locked and card.vision is None and not card.identify_pending:
                 self._apply_cached_vision(card, keep_name=True)
-            if not card.locked and card.codex is None:
+            # The newest conversation for these photos (asked about from
+            # another batch meanwhile), keeping the name chosen here.
+            if not card.locked:
                 self._apply_cached_codex(card, keep_name=True)
         self._model.reset(cards)
         return True
@@ -2298,6 +2302,7 @@ class INatUploadController(QObject):
             return
         card.description = text
         self._model.refresh(card, "description")
+        self.codexChanged.emit(card.id)  # its chat's "in notes" state
 
     @Slot(int, str, str)
     def setChosenName(self, card_id: int, name: str, rank: str) -> None:  # noqa: N802
@@ -2306,7 +2311,11 @@ class INatUploadController(QObject):
         if card is None:
             return
         name = inat_taxon_name(name)
-        if name == card.chosen_name and card.taxon is not None:
+        if (
+            name == card.chosen_name
+            and card.taxon is not None
+            and (not rank or rank == card.chosen_rank)
+        ):
             return
         card.chosen_name = name
         card.chosen_rank = rank
@@ -2314,6 +2323,7 @@ class INatUploadController(QObject):
         self._model.refresh(card, "chosenName", "chosenRank", "taxonLabel")
         if name:
             self._lookup_taxon(card)
+        self.codexChanged.emit(card.id)  # its chat's "is the name" state
 
     @Slot(int, str)
     def suggestTaxa(self, card_id: int, text: str) -> None:  # noqa: N802
@@ -3331,6 +3341,9 @@ class INatUploadController(QObject):
         cancel = self._codex_cancel
         self._codex_inflight[photo_set] = self._codex_inflight.get(photo_set, 0) + 1
         self._codex_chat_errors.pop(photo_set, None)
+        if kind == "identify":
+            # The answer fills the name only if nobody chose one meanwhile.
+            self._codex_asked_names[photo_set] = card.chosen_name
 
         def work():
             try:
@@ -3390,6 +3403,7 @@ class INatUploadController(QObject):
         self._codex_run += 1
         pending = list(self._codex_inflight)
         self._codex_inflight.clear()
+        self._codex_asked_names.clear()
         for photo_set in pending:
             self._refresh_codex_cards(photo_set)
 
@@ -3446,6 +3460,9 @@ class INatUploadController(QObject):
             self._codex_inflight[photo_set] = left
         else:
             self._codex_inflight.pop(photo_set, None)
+        asked_name = (
+            self._codex_asked_names.pop(photo_set, None) if kind == "identify" else None
+        )
         if result is not None:
             self._codex_cache.pop(photo_set, None)  # newest last
             self._codex_cache[photo_set] = result
@@ -3478,6 +3495,7 @@ class INatUploadController(QObject):
                 and name
                 and not card.locked
                 and card.attach_to is None
+                and card.chosen_name in ("", asked_name)
             ):
                 self.setChosenName(
                     card.id, name, result.identification.rank.casefold()
@@ -3549,7 +3567,8 @@ class INatUploadController(QObject):
             "effort": options.effort,
             "canApply": not card.locked and card.attach_to is None,
             "nameApplied": bool(name)
-            and inat_taxon_name(name).casefold() == card.chosen_name.casefold(),
+            and inat_taxon_name(name).casefold() == card.chosen_name.casefold()
+            and identification.rank.casefold() == card.chosen_rank.casefold(),
             "reasoningApplied": bool(reasoning) and reasoning in card.description,
         }
 
@@ -3607,6 +3626,8 @@ class INatUploadController(QObject):
             for c in self._model.cards
             if c.status not in (STATUS_UPLOADING, STATUS_UPLOADED)
             and not c.identify_pending
+            # Codex's first answer is still coming: it would miss the upload.
+            and not (c.codex is None and self._photo_set(c) in self._codex_inflight)
         ]
         if not queue:
             return

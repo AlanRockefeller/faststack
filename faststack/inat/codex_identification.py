@@ -21,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -548,6 +549,7 @@ def _continue_conversation(
     options: CodexRunOptions,
     *,
     refine_instructions: str = "",
+    base_prompt: str = "",
 ) -> CodexConversation:
     first = conversation.turns[0].identification
     history = [
@@ -569,7 +571,7 @@ def _continue_conversation(
             supporting details need revision, return the full updated identification.
             Otherwise return null for identification.""")
     prompt = (
-        conversation.turns[0].prompt
+        (base_prompt or conversation.turns[0].prompt)
         + "\n"
         + dedent("""\
         Continue the identification conversation using the same observation photos.
@@ -666,6 +668,9 @@ def local_record_counts(
 ) -> LocalRecords:
     """Count iNaturalist records near the observation for Codex's candidates."""
     lat, lng = observation.latitude, observation.longitude
+    if lat is not None and lng is not None and observation.obscured:
+        # No finer than Codex was told: about 10 km.
+        lat, lng = round(lat, 1), round(lng, 1)
     if lat is None or lng is None:
         return LocalRecords(
             _LOCAL_RADIUS_KM,
@@ -697,6 +702,8 @@ def local_record_counts(
             if taxon is None:
                 counts.append(LocalRecordCount(name, note="not found in iNaturalist"))
                 continue
+            if cancelled.is_set():
+                raise CodexIdentificationError("Codex identification was cancelled.")
             count = client.observation_count_near(taxon.id, lat, lng, _LOCAL_RADIUS_KM)
         except Exception:  # noqa: BLE001 - one failed lookup should not end refine
             counts.append(LocalRecordCount(name, note="lookup failed"))
@@ -716,7 +723,7 @@ def local_record_counts(
                 genus = primary_taxon
             else:
                 genus = client.resolve_taxon(genus_name, "genus")
-            if genus is not None and genus.rank == "genus":
+            if genus is not None and genus.rank == "genus" and not cancelled.is_set():
                 rows = client.species_counts_near(
                     genus.id, lat, lng, _LOCAL_RADIUS_KM, _MAX_LOCAL_SPECIES
                 )
@@ -768,6 +775,10 @@ def refine_id_with_codex(
                 for crop in dropped
             )
         )
+    listed = consider = ""
+    if records.nearby_relatives:
+        listed = ", and listed the most-recorded species of the suggested genus there"
+        consider = " Consider local species from the list that you did not name before."
     if records.note:
         evidence = dedent("""\
             This turn is a Refine ID request. Local iNaturalist records could not be
@@ -778,14 +789,13 @@ def refine_id_with_codex(
         evidence = dedent(f"""\
             This turn is a Refine ID request. The app queried iNaturalist for verifiable
             observations within {records.radius_km} km of the observation's
-            coordinates, for the current identification and its look-alikes, and listed
-            the most-recorded species of the suggested genus there. The counts are in the
+            coordinates, for the current identification and its look-alikes{listed}. The counts are in the
             last user message. You may use these app-supplied counts as regional evidence
             even though the original guidelines exclude range records. Counts include
             misidentifications and observer bias, and zero records does not prove
             absence, so weigh them with the visual evidence rather than letting them
-            override it. Consider local species from the list that you did not name
-            before. Examine any attached close-up crops for the features you requested.""")
+            override it.{consider} Examine any attached close-up crops for the features
+            you requested.""")
     lookalikes, sources = (
         ("its most likely look-alikes", "the close-ups")
         if records.note
@@ -806,6 +816,9 @@ def refine_id_with_codex(
         cancelled,
         options,
         refine_instructions=instructions,
+        # The card as it is now: its location or notes may have been
+        # corrected since the first answer, and the records are for it.
+        base_prompt=_build_prompt(observation, len(conversation.photos)),
     )
 
 
@@ -902,6 +915,12 @@ def _ask_codex(
         "--output-last-message",
         str(response),
     ]
+    store = _credentials_store()
+    if store:
+        # --ignore-user-config skips config.toml, where a login kept in the
+        # OS keyring is configured: name its store, or the CLI looks only
+        # in auth.json and reports the user signed out.
+        command.extend(("-c", f"cli_auth_credentials_store={json.dumps(store)}"))
     if options.model:
         command.append(f"--model={options.model}")
     if options.effort:
@@ -930,6 +949,17 @@ def _ask_codex(
         )
     except (OSError, ValueError):
         raise CodexIdentificationError("Codex returned an unreadable response.") from None
+
+
+def _credentials_store() -> str:
+    """The `cli_auth_credentials_store` set in the user's Codex config."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    try:
+        with open(home / "config.toml", "rb") as handle:
+            value = tomllib.load(handle).get("cli_auth_credentials_store")
+    except (OSError, ValueError):
+        return ""
+    return value if isinstance(value, str) and value.isidentifier() else ""
 
 
 def _run_codex(
