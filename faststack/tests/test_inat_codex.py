@@ -85,7 +85,12 @@ def test_cli_gets_pixels_only_and_its_answer_is_parsed(tmp_path):
     exif = Image.Exif()
     exif[0x0112] = 6  # rotate 90° CW to view
     exif[0x8825] = {2: (37.0, 46.0, 0.0)}  # a GPS block
-    Image.new("RGB", (4000, 3000), (200, 30, 30)).save(photo, exif=exif.tobytes())
+    from PIL import ImageCms
+
+    srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    Image.new("RGB", (4000, 3000), (200, 30, 30)).save(
+        photo, exif=exif.tobytes(), icc_profile=srgb
+    )
 
     observation = codex.CodexObservation(
         (photo,), "2026-10-20", 37.7749, -122.4194, True, 12, "Under pine"
@@ -164,6 +169,38 @@ def test_refine_without_candidates_says_why():
         observation, _identification(name=""), None, codex.CodexCancellation()
     )
     assert "no candidate" in records.summary()
+
+
+def test_local_records_ask_inaturalist_near_the_observation():
+    from faststack.inat.http import HttpClient, HttpResponse
+    from faststack.inat.inat_client import INatClient
+
+    urls = []
+
+    def transport(method, url, headers, body, timeout):
+        urls.append(url)
+        if "taxa/autocomplete" in url:
+            q = url.split("q=", 1)[1].split("&", 1)[0].replace("+", " ")
+            rank = "genus" if " " not in q else "species"
+            row = {"id": len(q), "name": q, "rank": rank}
+            return HttpResponse(200, {}, json.dumps({"results": [row]}).encode())
+        if "species_counts" in url:
+            rows = [{"count": 9, "taxon": {"name": "Amanita phalloides"}}]
+            return HttpResponse(200, {}, json.dumps({"results": rows}).encode())
+        return HttpResponse(200, {}, b'{"total_results": 42, "results": []}')
+
+    client = INatClient("", HttpClient("test", transport=transport))
+    observation = codex.CodexObservation((), latitude=37.77123, longitude=-122.45)
+    records = codex.local_record_counts(
+        observation, _identification(), client, codex.CodexCancellation()
+    )
+    summary = records.summary()
+    assert "Amanita muscaria (species): 42 verifiable records" in summary
+    assert "Most-recorded Amanita species" in summary
+    assert "Amanita phalloides: 9 verifiable records" in summary
+    counts = [u for u in urls if "/observations?" in u]
+    assert counts and "lat=37.771" in counts[0] and "radius=100" in counts[0]
+    assert "per_page=0" in counts[0] and "verifiable=true" in counts[0]
 
 
 # ----------------------------------------------------------------------
@@ -291,6 +328,41 @@ def test_codex_answer_survives_a_split_and_merge(qapp, uploader, tmp_path, monke
     uploader.identifyAllWithCodex()  # already identified: nothing sent
     _wait(qapp, uploader)
     assert len(calls) == 1
+
+
+def test_recreated_card_gets_the_applied_name_not_an_unapplied_one(
+    qapp, uploader, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        codex, "identify_with_codex", lambda e, o, c, opt: _conversation(o.photos)
+    )
+
+    def refine(executable, observation, conversation, client, cancel, options):
+        turn = codex.CodexIdentificationTurn(
+            "P2", options, _identification("Amanita pantherina"), "Refine ID.", "."
+        )
+        return codex.CodexConversation(conversation.photos, (*conversation.turns, turn))
+
+    monkeypatch.setattr(codex, "refine_id_with_codex", refine)
+    assert uploader.open(_photos(tmp_path, 2))
+    card = uploader.cards.cards[0]
+    uploader.identifyCardWithCodex(card.id)
+    _wait(qapp, uploader)
+    uploader.refineCodex(card.id, "m", "low")
+    _wait(qapp, uploader)
+
+    def split_and_merge():
+        uploader.splitCard(uploader.cards.cards[0].id, 2)
+        for c in uploader.cards.cards:
+            uploader.toggleSelected(c.id)
+        uploader.mergeSelected()
+        return uploader.cards.cards[0]
+
+    merged = split_and_merge()
+    assert merged.codex.identification.name == "Amanita pantherina"
+    assert merged.chosen_name == "Amanita muscaria"  # Refine was never applied
+    uploader.applyCodexName(merged.id)
+    assert split_and_merge().chosen_name == "Amanita pantherina"
 
 
 def test_cancel_drops_the_answer(qapp, uploader, tmp_path, monkeypatch):

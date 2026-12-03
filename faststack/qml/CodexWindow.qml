@@ -49,14 +49,20 @@ Window {
         var before = chat.transcript ? chat.transcript.length : 0
         chat = uploader.codexChat(cardId)
         if (!chat.exists) { close(); return }
-        if (resetOptions) setOptions(chat.model, chat.effort)
+        if (resetOptions) {
+            buildModelEntries()
+            setOptions(chat.model, chat.effort)
+        }
         promptPicker.currentIndex = chat.prompts.length - 1
         if (chat.transcript.length !== before) scrollTimer.restart()
     }
 
     // Model picker entries: the CLI's image-capable models, the one this
     // conversation used if the catalog no longer lists it, then the default.
-    readonly property var modelEntries: {
+    // Built when the window opens: rebuilding them on every answer would put
+    // the pickers back to the first model.
+    property var modelEntries: []
+    function buildModelEntries() {
         var out = []
         var seen = {}
         for (var i = 0; i < models.length; i++) {
@@ -65,7 +71,7 @@ Window {
         }
         if (chat.model && !seen[chat.model]) out.push({ text: chat.model, value: chat.model })
         out.push({ text: "Codex default", value: "" })
-        return out
+        modelEntries = out
     }
     function modelInfo(slug) {
         for (var i = 0; i < models.length; i++) if (models[i].slug === slug) return models[i]

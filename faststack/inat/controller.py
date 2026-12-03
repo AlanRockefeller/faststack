@@ -596,6 +596,9 @@ class INatUploadController(QObject):
         # shows "running" from this, so a card a regroup re-created, or one
         # of a stashed batch, shows it too and gets the answer.
         self._codex_inflight: dict[frozenset, int] = {}
+        # The name Codex put on a card with these photos (its first answer,
+        # or one applied from the chat): what a re-created card gets.
+        self._codex_names: dict[frozenset, tuple[str, str]] = {}
         # Why the last follow-up or Refine ID failed, per photo set.
         self._codex_chat_errors: dict[frozenset, str] = {}
         self._codexDone.connect(self._on_codex_done)
@@ -1348,7 +1351,7 @@ class INatUploadController(QObject):
             # was open; a name typed here meanwhile stays.
             if not card.locked and card.vision is None and not card.identify_pending:
                 self._apply_cached_vision(card, keep_name=True)
-            if not card.locked:
+            if not card.locked and card.codex is None:
                 self._apply_cached_codex(card, keep_name=True)
         self._model.reset(cards)
         return True
@@ -3266,7 +3269,7 @@ class INatUploadController(QObject):
             return
         card.codex = conversation
         card.codex_error = ""
-        name = conversation.identification.name
+        name, rank = self._codex_names.get(self._photo_set(card), ("", ""))
         if (
             name
             and card.attach_to is None
@@ -3274,7 +3277,7 @@ class INatUploadController(QObject):
             and not (keep_name and card.chosen_name)
         ):
             card.chosen_name = inat_taxon_name(name)
-            card.chosen_rank = conversation.identification.rank.casefold()
+            card.chosen_rank = rank
             card.taxon = None
             self._lookup_taxon(card)
 
@@ -3447,7 +3450,13 @@ class INatUploadController(QObject):
             self._codex_cache.pop(photo_set, None)  # newest last
             self._codex_cache[photo_set] = result
             while len(self._codex_cache) > MAX_VISION_CACHE:
+                self._codex_names.pop(next(iter(self._codex_cache)), None)
                 self._codex_cache.pop(next(iter(self._codex_cache)))
+            if kind == "identify":
+                self._codex_names[photo_set] = (
+                    result.identification.name,
+                    result.identification.rank.casefold(),
+                )
         elif kind != "identify":
             self._codex_chat_errors[photo_set] = error
         # Every shown card with these photos gets the answer: a regroup while
@@ -3552,9 +3561,9 @@ class INatUploadController(QObject):
             return
         identification = card.codex.identification
         if identification.name:
-            self.setChosenName(
-                card.id, identification.name, identification.rank.casefold()
-            )
+            rank = identification.rank.casefold()
+            self._codex_names[self._photo_set(card)] = (identification.name, rank)
+            self.setChosenName(card.id, identification.name, rank)
             self.codexChanged.emit(card.id)
 
     @Slot(int)

@@ -11,6 +11,7 @@ thread and keeps the frozen results on its cards.
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import math
@@ -29,7 +30,7 @@ from textwrap import dedent
 from threading import Event, Lock
 from typing import Optional
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageCms, ImageOps
 
 from faststack.inat.inat_client import INatClient
 
@@ -391,8 +392,19 @@ def _load_photo(path: Path, loaded: dict[Path, Image.Image] | None = None) -> Im
     if loaded is not None and path in loaded:
         return loaded[path]
     with Image.open(path) as img:
+        icc = img.info.get("icc_profile")
         img = ImageOps.exif_transpose(img)
         img = img.convert("RGB")
+    if icc:
+        # The attachment carries no profile, so give it sRGB pixels: an
+        # Adobe RGB photo would otherwise reach Codex with dull colours.
+        try:
+            source = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+            img = ImageCms.profileToProfile(
+                img, source, ImageCms.createProfile("sRGB"), outputMode="RGB"
+            )
+        except (ImageCms.PyCMSError, OSError, ValueError):
+            log.debug("Sending %s without colour conversion", path.name)
     if loaded is not None:
         loaded[path] = img
     return img

@@ -37,6 +37,8 @@ Window {
     readonly property color warnColor: "#ffb74d"
     readonly property color errColor: "#ef5350"
 
+    readonly property bool narrowToolbar: width < 1040 && uploader !== null && uploader.codexAvailable
+
     property var controllerRef: typeof controller !== "undefined" ? controller : null
     property var uploader: typeof inatUpload !== "undefined" ? inatUpload : null
 
@@ -378,7 +380,8 @@ Window {
             Layout.fillWidth: true
             spacing: 8
             Button {
-                text: "Identify all with MycoMap Vision"
+                // Shorter with the Codex button beside it in a narrow window.
+                text: dialog.narrowToolbar ? "Identify all with Vision" : "Identify all with MycoMap Vision"
                 enabled: dialog.uploader && !dialog.uploader.busy && dialog.uploader.cardCount > 0
                 onClicked: dialog.uploader.identifyAll()
             }
@@ -393,7 +396,7 @@ Window {
             Button {
                 text: dialog.uploader && dialog.uploader.selectedCount > 1
                       ? "Merge " + dialog.uploader.selectedCount + " selected"
-                      : "Merge selected"
+                      : (dialog.narrowToolbar ? "Merge" : "Merge selected")
                 enabled: dialog.uploader && dialog.uploader.selectedCount > 1
                 onClicked: dialog.uploader.mergeSelected()
             }
@@ -1595,11 +1598,14 @@ Window {
                     font.bold: true
                 }
                 Text {
+                    // Shrinks (with "…") before the buttons on its right are pushed out.
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 40
+                    elide: Text.ElideRight
                     text: card.model.photoCount + (card.model.photoCount === 1 ? " photo" : " photos") + " · " + card.model.dateText
                     color: dialog.mutedText
                     font.pixelSize: 13
                 }
-                Item { Layout.fillWidth: true }
 
                 // Split: tiny dropdown for how many observations are in here
                 Text { text: "Split into"; color: dialog.mutedText; font.pixelSize: 12; visible: card.model.canSplit && card.pickedKeys.length === 0 }
