@@ -1070,7 +1070,13 @@ Window {
         objectName: "gpsDialog"
         property var rows: []
         property string sources: ""
-        property var ticked: ({})   // card id -> true/false, kept across refreshes
+        // The user's own ticks (card id -> true/false). A row the user has
+        // not touched is ticked when its guess is confident: that can change
+        // as the folder scan and iNaturalist answer.
+        property var ticked: ({})
+        function isTicked(row) {
+            return ticked[row.cardId] !== undefined ? ticked[row.cardId] : row.confident
+        }
         title: rows.length + (rows.length === 1 ? " observation has" : " observations have") + " no location"
         modal: true
         anchors.centerIn: parent
@@ -1081,18 +1087,8 @@ Window {
         function refresh() {
             if (!dialog.uploader) return
             var answer = dialog.uploader.gpsGuesses()
-            var was = ticked
-            var now = {}
-            for (var i = 0; i < answer.rows.length; i++) {
-                var row = answer.rows[i]
-                // A card seen before keeps the user's tick; a new one starts
-                // ticked when its guess is a confident one.
-                now[row.cardId] = was[row.cardId] !== undefined ? was[row.cardId] : row.confident
-            }
-            ticked = now
             rows = answer.rows
             sources = answer.sources
-            if (rows.length === 0) close()
         }
         function setTick(cardId, on) {
             var copy = Object.assign({}, ticked)
@@ -1100,7 +1096,7 @@ Window {
             ticked = copy
         }
         function tickedRows(withGuessOnly) {
-            return rows.filter(function(r) { return ticked[r.cardId] === true && (!withGuessOnly || r.hasGuess) })
+            return rows.filter(function(r) { return isTicked(r) && (!withGuessOnly || r.hasGuess) })
         }
         onAboutToShow: {
             ticked = ({})
@@ -1113,13 +1109,23 @@ Window {
             enabled: gpsDialog.visible
             function onGpsGuessesChanged() { gpsDialog.refresh() }
             function onExistingChanged() { gpsDialog.refresh() }
-            function onCardsChanged() { gpsDialog.refresh() }
+            function onCardsChanged() {
+                gpsDialog.refresh()
+                if (gpsDialog.rows.length === 0) gpsDialog.close()  // all placed
+            }
         }
 
         contentItem: ColumnLayout {
             spacing: 10
             Text {
                 Layout.fillWidth: true
+                visible: gpsDialog.rows.length === 0
+                text: "Every observation that can still be changed has a location."
+                color: dialog.textColor
+            }
+            Text {
+                Layout.fillWidth: true
+                visible: gpsDialog.rows.length > 0
                 text: "Guessed from where your other photos and iNaturalist observations were at the time, the nearest ones before and after. "
                       + "Ticked guesses are the close ones; check the others before using them."
                 color: dialog.textColor
@@ -1150,7 +1156,7 @@ Window {
                             spacing: 8
                             CheckBox {
                                 Layout.alignment: Qt.AlignTop
-                                checked: gpsDialog.ticked[gpsRow.modelData.cardId] === true
+                                checked: gpsDialog.isTicked(gpsRow.modelData)
                                 onToggled: gpsDialog.setTick(gpsRow.modelData.cardId, checked)
                             }
                             ColumnLayout {

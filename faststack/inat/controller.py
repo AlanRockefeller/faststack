@@ -2475,9 +2475,26 @@ class INatUploadController(QObject):
                 if o.name
                 else f"your iNaturalist observation {o.id}"
             )
-            fixes.append(gps_guess.Fix(o.wall_time, o.lat, o.lon, label, accuracy))
+            fixes.append(
+                gps_guess.Fix(
+                    o.wall_time,
+                    o.lat,
+                    o.lon,
+                    label,
+                    accuracy,
+                    camera_clock=o.camera_clock,
+                )
+            )
             counts["inat"] += 1
         return fixes, counts
+
+    def _corrected_clock(self, card: Card) -> bool:
+        """A camera of the card has a confirmed clock offset: its photos'
+        times are local, an observation timed by a camera clock may not be."""
+        return any(
+            (guess := self._clock.get(p.camera)) is not None and guess.corrects_times
+            for p in card.group.photos
+        )
 
     def _unconfirmed_clock(self, card: Card) -> Optional[int]:
         """A clock offset detected (not confirmed) for a camera of the card:
@@ -2537,6 +2554,14 @@ class INatUploadController(QObject):
                     explanation += (
                         f". The camera clock looks {format_offset(offset)} off:"
                         " confirm that first for a better guess"
+                    )
+                    confident = False
+                if any(f.camera_clock for f in guess.used) and self._corrected_clock(
+                    card
+                ):
+                    explanation += (
+                        ". That observation's time may be a camera clock, not local"
+                        " time"
                     )
                     confident = False
                 row.update(

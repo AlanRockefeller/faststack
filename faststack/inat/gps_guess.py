@@ -40,6 +40,9 @@ class Fix:
     lon: float
     label: str  # "IMG_1234.ORF", "your iNaturalist observation of Amanita"
     accuracy_m: float = 10.0
+    # An observation whose time was sent as a bare camera-style string: it
+    # may be a camera's clock rather than local time.
+    camera_clock: bool = False
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,7 @@ class Guess:
     accuracy_m: int
     explanation: str
     confident: bool
+    used: tuple[Fix, ...] = ()  # the fixes it rests on
 
 
 def _round_accuracy(meters: float) -> int:
@@ -89,6 +93,7 @@ def _one_sided(fix: Fix, when: datetime, prefix: str = "") -> Guess:
         accuracy_m=accuracy,
         explanation=prefix + "Where " + _side(fix, when) + " was taken",
         confident=not prefix and accuracy <= CONFIDENT_M,
+        used=(fix,),
     )
 
 
@@ -128,9 +133,12 @@ def guess_location(when: datetime, fixes: Iterable[Fix]) -> Optional[Guess]:
     share = gap_before / (gap_before + gap_after)
     lat = before.lat + (after.lat - before.lat) * share
     lon = before.lon + (after.lon - before.lon) * share
+    # The route between the two is unknown: the further apart they are, the
+    # further from the straight line the photos may have been taken.
     accuracy = _round_accuracy(
         max(before.accuracy_m, after.accuracy_m)
         + DRIFT_M_PER_S * min(gap_before, gap_after)
+        + apart * min(share, 1 - share)
     )
     return Guess(
         lat=lat,
@@ -141,6 +149,7 @@ def guess_location(when: datetime, fixes: Iterable[Fix]) -> Optional[Guess]:
             f"{_fmt_distance(apart)} apart"
         ),
         confident=accuracy <= CONFIDENT_M,
+        used=(before, after),
     )
 
 

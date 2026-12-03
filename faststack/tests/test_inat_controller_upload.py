@@ -1190,3 +1190,28 @@ def test_set_locations_places_shown_values_and_skips_locked(qapp, tmp_path):
     up.setLocation(first.id, 45.0, -122.0, 50)
     assert up.card_value(first, "locationNote") == ""
     up.shutdown()
+
+
+def test_camera_clock_observation_is_not_trusted_for_a_corrected_camera(
+    qapp, tmp_path
+):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    batch = _gps_jpg(tmp_path / "B.jpg", "2026:11:01 10:30:00", make="Cam")
+    assert up.open([batch])
+    up._existing = [
+        ctl.ExistingObservation(
+            id=2,
+            wall_time=ctl.datetime(2026, 11, 1, 10, 25),
+            lat=45.0,
+            lon=-122.0,
+            accuracy_m=8,
+            camera_clock=True,
+        )
+    ]
+    assert _row(up, batch)["confident"]
+    camera = up._photos[0].camera
+    up._clock = {camera: ctl.OffsetGuess(offset_s=3600, source="confirmed")}
+    row = _row(up, batch)
+    assert row["hasGuess"] and not row["confident"]
+    assert "camera clock" in row["explanation"]
+    up.shutdown()
