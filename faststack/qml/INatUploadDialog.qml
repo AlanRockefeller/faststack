@@ -933,6 +933,62 @@ Window {
         Timer { id: toastTimer; interval: 4000 }
     }
 
+    // Confirm before the ✕ of a card takes it out of the upload and batch.
+    Dialog {
+        id: removeCardDialog
+        objectName: "removeCardDialog"
+        property int cardId: -1
+        property int number: 0
+        property int photoCount: 0
+        property var photoKeys: []
+        function openFor(cardId, number, photoCount, photoKeys) {
+            removeCardDialog.cardId = cardId
+            removeCardDialog.number = number
+            removeCardDialog.photoCount = photoCount
+            removeCardDialog.photoKeys = photoKeys
+            open()
+        }
+        title: "Remove observation " + number + "?"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(480, dialog.width - 40)
+        closePolicy: Popup.CloseOnEscape
+        background: Rectangle { color: "#2a2a2a"; radius: 8; border.color: dialog.cardBorder; border.width: 1 }
+        onOpened: keepButton.forceActiveFocus()
+        contentItem: ColumnLayout {
+            spacing: 10
+            Text {
+                Layout.fillWidth: true
+                text: (removeCardDialog.photoCount === 1 ? "Its photo is" : "Its " + removeCardDialog.photoCount + " photos are")
+                      + " taken out of this upload and out of the batch. The files are not touched."
+                color: dialog.textColor
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                Button {
+                    id: keepButton
+                    text: "Keep it"
+                    onClicked: removeCardDialog.close()
+                }
+                Button {
+                    objectName: "confirmRemoveCard"
+                    text: "Remove"
+                    onClicked: {
+                        var keys = removeCardDialog.photoKeys
+                        removeCardDialog.close()
+                        var picked = dialog.selectedPhotos
+                        if (keys.some(function(k) { return picked[k] === true }))
+                            dialog.setPhotoSelection(Object.keys(picked).filter(function(k) { return keys.indexOf(k) < 0 }),
+                                                    keys.indexOf(dialog.selectionAnchor) < 0 ? dialog.selectionAnchor : "")
+                        dialog.uploader.removeCard(removeCardDialog.cardId)
+                    }
+                }
+            }
+        }
+    }
+
     // An upload run ended with observations that did not (fully) go up.
     Dialog {
         id: uploadFailedDialog
@@ -1661,6 +1717,31 @@ Window {
                     ToolTip.text: codexState === "ready"
                                   ? "Codex: " + card.model.codexName + ". Open the chat to ask follow-up questions, refine the ID, or apply its name or reasoning."
                                   : "Identify this card with your signed-in Codex CLI. Its name is filled in when Codex answers."
+                }
+                // Take this card out of the upload and the batch (asks first).
+                ToolButton {
+                    id: removeCardButton
+                    objectName: "removeCardButton"
+                    visible: !card.model.locked && dialog.uploader !== null && !dialog.uploader.uploading
+                    implicitWidth: 26; implicitHeight: 26
+                    padding: 0
+                    text: "✕"
+                    font.pixelSize: 14
+                    background: Rectangle {
+                        radius: 4
+                        color: removeCardButton.hovered ? "#c62828" : "transparent"
+                        border.color: removeCardButton.hovered ? "#c62828" : dialog.cardBorder
+                        border.width: 1
+                    }
+                    contentItem: Text {
+                        text: removeCardButton.text; font: removeCardButton.font
+                        color: removeCardButton.hovered ? "white" : dialog.mutedText
+                        horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                    }
+                    onClicked: removeCardDialog.openFor(card.cardId, card.index + 1, card.model.photoCount,
+                                                        card.model.photos.map(function(p) { return p.key }))
+                    ToolTip.visible: hovered
+                    ToolTip.text: "Remove this observation from the upload and its photos from the batch (the files are not touched)"
                 }
             }
 

@@ -984,6 +984,71 @@ def test_rebuilt_batch_keeps_its_left_out_photos(qapp, tmp_path):
     up.shutdown()
 
 
+def test_removed_card_leaves_upload_and_batch_for_good(qapp, tmp_path):
+    transport = ScriptedTransport()
+    up = _make_controller(qapp, transport, tmp_path)
+    paths = _photos(tmp_path, 4)
+    assert up.open(paths)
+    up.splitOffPhotos(up._model.cards[0].id, [paths[2], paths[3]])
+    assert up.cardCount == 2
+    up.removePhotos([paths[0]])  # left out: "Put back" may return it
+    dropped = []
+    up.photosDropped.connect(dropped.append)
+    gone = next(c for c in up._model.cards if paths[2] in {p.key for p in c.group.photos})
+    up.removeCard(gone.id)
+    assert dropped == [[paths[2], paths[3]]]
+    assert up.cardCount == 1 and up.removedCount == 1
+    assert up._opened_keys == [paths[0], paths[1]]
+
+    # Neither "Put back" nor a slider regroup brings the card back.
+    up.restoreRemoved()
+    up.setThresholds(30.0, 50.0)
+    up.setThresholds(3600.0, 1000.0)
+    keys = {p.key for c in up._model.cards for p in c.group.photos}
+    assert keys == {paths[0], paths[1]}
+
+    up.uploadAll()
+    _pump(qapp, up)
+    sent = sorted(name for _, name, _ in transport.placed)
+    assert sent == ["IMG_0.jpg", "IMG_1.jpg"]
+    up.shutdown()
+
+
+def test_batch_without_a_removed_card_resumes_on_reopen(qapp, tmp_path):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    paths = _photos(tmp_path, 4)
+    assert up.open(paths)
+    up.splitOffPhotos(up._model.cards[0].id, [paths[3]])
+    up.splitOffPhotos(up._model.cards[0].id, [paths[2]])
+    up.removePhotos([paths[1]])
+    assert up.cardCount == 3
+    up.removeCard(up._model.cards[2].id)  # photo 3
+    # The app reopens with what is still batched: the manual split and the
+    # left-out photo are as they were left.
+    assert up.open([paths[0], paths[1], paths[2]])
+    assert up.cardCount == 2 and up.removedCount == 1
+    assert [[p.key for p in c.group.photos] for c in up._model.cards] == [
+        [paths[0]],
+        [paths[2]],
+    ]
+    up.shutdown()
+
+
+def test_uploaded_card_cannot_be_removed(qapp, tmp_path):
+    up = _make_controller(qapp, ScriptedTransport(), tmp_path)
+    paths = _photos(tmp_path, 2)
+    assert up.open(paths)
+    up.uploadAll()
+    _pump(qapp, up)
+    card = up._model.cards[0]
+    assert card.locked
+    dropped = []
+    up.photosDropped.connect(dropped.append)
+    up.removeCard(card.id)
+    assert up.cardCount == 1 and dropped == []
+    up.shutdown()
+
+
 def test_left_out_photo_uploaded_elsewhere_is_not_put_back_as_new(qapp, tmp_path):
     transport = ScriptedTransport()
     up = _make_controller(qapp, transport, tmp_path)

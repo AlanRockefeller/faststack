@@ -159,6 +159,7 @@ MAX_VISION_CACHE = 1000
 _BATCH_STATE_ATTRS = (
     "_photos",
     "_removed",
+    "_dropped",
     "_opened_keys",
     "_uploaded_paths",
     "_manual_edits",
@@ -410,6 +411,9 @@ class INatUploadController(QObject):
     uploadCardFinished = Signal(int)  # card id; the dialog scrolls it into view
     # Observations uploaded, then one {cardId, number, name, message} per failure.
     uploadFailed = Signal(int, list)
+    # Paths of the photos of a card taken out of the batch (removeCard): the
+    # app turns their batch flag off.
+    photosDropped = Signal(list)
 
     # card id, token, identify run, result, error
     _identifyDone = Signal(int, int, int, object, str)
@@ -448,6 +452,11 @@ class INatUploadController(QObject):
         # Keys of the photos left out of this upload (removed from their
         # cards). They stay in _photos, whose order the thumbnail URLs use.
         self._removed: set[str] = set()
+        # Keys of the photos of cards taken out of the batch altogether
+        # (removeCard): not left out, so "Put back" does not return them, and
+        # no longer among _opened_keys, so the batch without them resumes.
+        # They too stay in _photos for the thumbnail URLs.
+        self._dropped: set[str] = set()
         # The paths open() was asked for: a photo that could not be read is
         # missing from _photos, and must not stop the same batch resuming.
         self._opened_keys: list[str] = []
@@ -1165,6 +1174,7 @@ class INatUploadController(QObject):
             if wanted is not None
             else set()
         )
+        self._dropped = set()
         self._opened_keys = keys
         self._uploaded_paths = []
         self._manual_edits = False
@@ -1428,7 +1438,9 @@ class INatUploadController(QObject):
             [
                 p
                 for p in self._photos
-                if p.key not in claimed and p.key not in self._removed
+                if p.key not in claimed
+                and p.key not in self._removed
+                and p.key not in self._dropped
             ],
             time_gap_s=self._time_gap_s,
             distance_m=self._distance_m,
@@ -1952,6 +1964,34 @@ class INatUploadController(QObject):
             "(the files are not touched)."
         )
         self.cardsChanged.emit()
+
+    @Slot(int)
+    def removeCard(self, card_id: int) -> None:  # noqa: N802
+        """Take a card's photos out of the batch; the files are not touched.
+
+        The card goes away, its photos are not offered again by a regroup or
+        by "Put back", and photosDropped asks the app to turn their batch
+        flag off. A card already on iNaturalist stays.
+        """
+        if self._upload_active:
+            return  # the upload is reading the cards' photos
+        card = self._card(card_id)
+        if card is None or card.locked:
+            return
+        keys = {p.key for p in card.group.photos}
+        paths = [str(p.path) for p in card.group.sorted_photos()]
+        card.token += 1  # an answer still on its way has no card to land on
+        self._dropped |= keys
+        self._removed -= keys
+        self._opened_keys = [k for k in self._opened_keys if k not in keys]
+        self._model.remove(card)
+        count = len(paths)
+        self._set_status(
+            f"Took {count} photo{'' if count == 1 else 's'} out of the batch "
+            "(the files are not touched)."
+        )
+        self.cardsChanged.emit()
+        self.photosDropped.emit(paths)
 
     @Slot()
     def restoreRemoved(self) -> None:  # noqa: N802
