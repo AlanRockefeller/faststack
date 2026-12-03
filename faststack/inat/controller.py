@@ -3365,6 +3365,16 @@ class INatUploadController(QObject):
     @Slot(int)
     def identifyCardWithCodex(self, card_id: int) -> None:  # noqa: N802
         """Ask Codex for an identification of the card's photos (from scratch)."""
+        self._identify_with_codex(card_id, None)
+
+    @Slot(int, str, str)
+    def restartCodex(self, card_id: int, model: str, effort: str) -> None:  # noqa: N802
+        """Start over from the chat, with the model and effort picked there."""
+        self._identify_with_codex(card_id, codex.CodexRunOptions(model, effort))
+
+    def _identify_with_codex(
+        self, card_id: int, options: Optional[codex.CodexRunOptions]
+    ) -> None:
         card = self._card(card_id)
         if card is None or card.locked or card.attach_to is not None:
             return
@@ -3379,7 +3389,8 @@ class INatUploadController(QObject):
         card.codex_error = ""
         executable = self._codex_path
         observation = self._codex_observation(card)
-        options = codex.default_codex_options(codex.codex_models())
+        if options is None:
+            options = codex.default_codex_options(codex.codex_models())
         self._submit_codex(
             card,
             "identify",

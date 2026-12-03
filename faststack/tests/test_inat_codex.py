@@ -375,14 +375,19 @@ def test_cancel_drops_the_answer(qapp, uploader, tmp_path, monkeypatch):
         return _conversation(observation.photos)
 
     monkeypatch.setattr(codex, "identify_with_codex", identify)
+    delivered = []
+    uploader._codexDone.connect(lambda *args: delivered.append(args))
     assert uploader.open(_photos(tmp_path, 1))
     card = uploader.cards.cards[0]
     uploader.identifyCardWithCodex(card.id)
     uploader.cancelIdentify()  # the dialog closed
     assert uploader.card_value(card, "codexState") == ""
     release.set()
-    time.sleep(0.2)
-    qapp.processEvents()
+    deadline = time.time() + 5
+    while not delivered and time.time() < deadline:  # the stale answer arrives
+        qapp.processEvents()
+        time.sleep(0.01)
+    assert delivered and delivered[0][3] is not None  # an answer, not an error
     assert card.codex is None and card.chosen_name == ""
 
 
@@ -508,3 +513,19 @@ def test_missing_counts_are_not_zero():
     with pytest.raises(ValueError):
         client.observation_count_near(1, 1.0, 2.0, 100)
     assert client.species_counts_near(1, 1.0, 2.0, 100, 15) == [("A c", 0)]
+
+
+def test_start_over_uses_the_chat_model(qapp, uploader, tmp_path, monkeypatch):
+    used = []
+    monkeypatch.setattr(
+        codex,
+        "identify_with_codex",
+        lambda e, o, c, opt: (used.append(opt), _conversation(o.photos))[1],
+    )
+    assert uploader.open(_photos(tmp_path, 1))
+    card = uploader.cards.cards[0]
+    uploader.identifyCardWithCodex(card.id)
+    _wait(qapp, uploader)
+    uploader.restartCodex(card.id, "gpt-x", "high")
+    _wait(qapp, uploader)
+    assert used == [codex.CodexRunOptions("", ""), codex.CodexRunOptions("gpt-x", "high")]

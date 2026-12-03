@@ -111,7 +111,7 @@ Window {
 
     function send() {
         var text = question.text.trim()
-        if (!text || chat.busy || !chat.hasConversation) return
+        if (!text || chat.busy || !chat.hasConversation || !chat.canApply) return
         sentQuestion = text
         uploader.askCodex(cardId, text, currentModel(), currentEffort())
     }
@@ -270,7 +270,7 @@ Window {
                     }
                     Button {
                         text: "Refine ID"
-                        enabled: win.chat.hasConversation === true && !win.chat.busy
+                        enabled: win.chat.hasConversation === true && win.chat.canApply === true && !win.chat.busy
                         onClicked: win.uploader.refineCodex(win.cardId, win.currentModel(), win.currentEffort())
                         ToolTip.visible: hovered
                         ToolTip.text: "Check which of Codex's candidates iNaturalist has records of near this observation, add the close-up crops Codex asked for, and ask Codex to revise the identification."
@@ -278,7 +278,8 @@ Window {
                     Button {
                         text: "Send"
                         highlighted: true
-                        enabled: win.chat.hasConversation === true && !win.chat.busy && question.text.trim() !== ""
+                        enabled: win.chat.hasConversation === true && win.chat.canApply === true
+                                 && !win.chat.busy && question.text.trim() !== ""
                         onClicked: win.send()
                         ToolTip.visible: hovered
                         ToolTip.text: "Send the follow-up (Ctrl+Enter)"
@@ -337,7 +338,7 @@ Window {
                 flat: true
                 text: "Start over"
                 enabled: win.chat.canApply === true && !win.chat.busy
-                onClicked: win.uploader.identifyCardWithCodex(win.cardId)
+                onClicked: win.uploader.restartCodex(win.cardId, win.currentModel(), win.currentEffort())
                 ToolTip.visible: hovered
                 ToolTip.text: "Ask Codex for a fresh identification of these photos. Its answer replaces this conversation."
             }
