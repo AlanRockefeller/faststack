@@ -13012,6 +13012,42 @@ class AppController(
             return False
         return True
 
+    def _on_inat_photos_dropped(self, dropped_paths) -> None:
+        """A card was taken out of the iNaturalist upload: unbatch its photos.
+
+        A photo that is not batched (the dialog was opened on the current
+        image alone) or not shown (filtered out) is left as it is.
+        """
+        lookup = getattr(self, "_inat_upload_catalogue", {}) or {}
+        indices: set[int] = set()
+        for raw in dropped_paths:
+            path = Path(lookup.get(str(raw), str(raw)))
+            idx = self._path_to_index.get(self._key(path))
+            if idx is not None:
+                indices.add(idx)
+        indices &= self._get_batch_indices()
+        if not indices:
+            return
+        new_batches: list[list[int]] = []
+        for start, end in self.batches:
+            run_start = None
+            for idx in range(start, end + 1):
+                if idx in indices:
+                    if run_start is not None:
+                        new_batches.append([run_start, idx - 1])
+                        run_start = None
+                elif run_start is None:
+                    run_start = idx
+            if run_start is not None:
+                new_batches.append([run_start, end])
+        self.batches = new_batches
+        if not self._finalize_batch_state(reapply_filter=True):
+            return
+        log.info("Removed %d photo(s) from the batch (iNaturalist).", len(indices))
+        self.update_status_message(
+            f"Removed {len(indices)} photo(s) from the batch", 4000
+        )
+
     def _on_inat_upload_finished(self, uploaded_paths, all_done: bool) -> None:
         """Mark the photos uploaded in the sidecar, like an accepted drag.
 
@@ -18985,6 +19021,7 @@ def main(
     )
     controller._inat_upload = inat_upload
     inat_upload.uploadFinished.connect(controller._on_inat_upload_finished)
+    inat_upload.photosDropped.connect(controller._on_inat_photos_dropped)
     inat_photo_provider = CardPhotoProvider(inat_upload.photo_path)
     inat_upload.release_photo_cache = inat_photo_provider.clear_large
     engine.addImageProvider("inatphoto", inat_photo_provider)

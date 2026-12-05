@@ -343,6 +343,59 @@ class INatClient:
             total = len(out)
         return out, total
 
+    def observation_count_near(
+        self, taxon_id: int, lat: float, lng: float, radius_km: int
+    ) -> int:
+        """Verifiable observations of a taxon within ``radius_km`` of a point."""
+        data = self._http.request(
+            "GET",
+            f"{self._base}/observations",
+            query={
+                "taxon_id": int(taxon_id),
+                "lat": round(lat, 3),
+                "lng": round(lng, 3),
+                "radius": radius_km,
+                "verifiable": "true",
+                "per_page": 0,
+            },
+            timeout=30,
+        )
+        total = data.get("total_results") if isinstance(data, dict) else None
+        if isinstance(total, bool) or not isinstance(total, int):
+            # Not a count: the caller reports the lookup as failed rather
+            # than passing on "0 records".
+            raise ValueError("iNaturalist returned no observation count")
+        return total
+
+    def species_counts_near(
+        self, taxon_id: int, lat: float, lng: float, radius_km: int, per_page: int
+    ) -> list[tuple[str, int]]:
+        """The most-observed species under a taxon near a point, most first."""
+        data = self._http.request(
+            "GET",
+            f"{self._base}/observations/species_counts",
+            query={
+                "taxon_id": int(taxon_id),
+                "lat": round(lat, 3),
+                "lng": round(lng, 3),
+                "radius": radius_km,
+                "verifiable": "true",
+                "per_page": per_page,
+            },
+            timeout=30,
+        )
+        out: list[tuple[str, int]] = []
+        rows = data.get("results", []) if isinstance(data, dict) else []
+        for row in rows:
+            taxon = row.get("taxon") if isinstance(row, dict) else None
+            if not isinstance(taxon, dict) or not taxon.get("name"):
+                continue
+            count = row.get("count")
+            if isinstance(count, bool) or not isinstance(count, int):
+                continue  # no count: leave it out rather than say 0
+            out.append((str(taxon["name"]), count))
+        return out[:per_page]
+
     def observations_between(
         self,
         login: str,

@@ -33,6 +33,7 @@ from PySide6.QtCore import (
 )
 
 from faststack.inat import images
+from faststack.inat import codex_identification as codex
 from faststack.inat.credentials import INAT_TOKEN, MYCOMAP_KEY, CredentialStore
 from faststack.inat.grouping import (
     Location,
@@ -72,6 +73,7 @@ from faststack.inat.matching import (
     OffsetGuess,
     describe_offset,
     detect_offsets,
+    format_offset,
     fetch_window,
     match_card,
     offset_for_pair,
@@ -83,9 +85,11 @@ from faststack.inat.mycomap_vision import (
     client_ref_for,
 )
 from faststack.inat.mycomap_vision import describe_error as describe_vision_error
-from faststack.inat.photo_facts import read_photo_facts
+from faststack.inat import gps_guess
+from faststack.inat.photo_facts import read_gps_photo, read_photo_facts
 from faststack.inat.tiles import TileCache, TileFetcher
 from faststack.inat.tuning import HISTORY_FILE, GroupingHistory, pairs_from_groups
+from faststack.io.indexer import JPG_EXTENSIONS, RAW_EXTENSIONS
 from faststack.logging_setup import get_app_data_dir
 from faststack.util.executors import create_daemon_threadpool_executor
 
@@ -147,6 +151,11 @@ TOKEN_TICK_MS = 30_000
 # Batches the dialog was last opened for, kept (until the app exits) so going
 # back to one picks up its cards where they were left.
 MAX_STASHED_BATCHES = 8
+# Files read per folder scan for the GPS guesses (gpsGuesses): a huge folder
+# is read over several openings of the dialog rather than all at once.
+GPS_SCAN_MAX_FILES = 5000
+# An observation placed less precisely than this does not place others.
+GPS_GUESS_MAX_OBS_ACCURACY_M = 5000
 # Vision answers kept (until the app exits) for photo sets no card shows any
 # more; enough for every card of the stashed batches.
 MAX_VISION_CACHE = 1000
@@ -158,6 +167,7 @@ MAX_VISION_CACHE = 1000
 _BATCH_STATE_ATTRS = (
     "_photos",
     "_removed",
+    "_dropped",
     "_opened_keys",
     "_uploaded_paths",
     "_manual_edits",
@@ -193,6 +203,9 @@ class Card:
     group: ObservationGroup
     manual_location: Optional[tuple[float, float]] = None
     manual_accuracy_m: Optional[int] = None  # the user's own estimate for a map point
+    # Why the manual point is where it is, when it was guessed from the day's
+    # other GPS fixes rather than picked on the map ("" when picked).
+    manual_note: str = ""
     status: str = STATUS_PENDING
     status_text: str = ""
     vision: Optional[VisionResult] = None
@@ -224,6 +237,10 @@ class Card:
     # another card's (two cards adding to one): the place its first photo
     # went to. A part card of it keeps those places.
     attach_base: Optional[int] = None
+    # Codex's identification and the chat about it (frozen data, so a
+    # stashed batch's deepcopy is cheap), or why the last request failed.
+    codex: Optional[codex.CodexConversation] = None
+    codex_error: str = ""
 
     @property
     def locked(self) -> bool:
@@ -259,6 +276,7 @@ class CardModel(QAbstractListModel):
         "lon",
         "locationSource",
         "accuracyMeters",
+        "locationNote",
         "gpsCount",
         "spreadMeters",
         "spreadWarning",
@@ -283,6 +301,9 @@ class CardModel(QAbstractListModel):
         "canSplitByVision",
         "existingMatches",
         "attachedObs",
+        "codexState",
+        "codexName",
+        "codexError",
     ]
 
     def __init__(self, controller: "INatUploadController"):
@@ -402,6 +423,13 @@ class INatUploadController(QObject):
     uploadCardFinished = Signal(int)  # card id; the dialog scrolls it into view
     # Observations uploaded, then one {cardId, number, name, message} per failure.
     uploadFailed = Signal(int, list)
+    # Paths of the photos of a card taken out of the batch (removeCard): the
+    # app turns their batch flag off.
+    photosDropped = Signal(list)
+    # GPS guesses for cards without a location have more to go on (the
+    # folder scan finished) - see gpsGuesses().
+    gpsGuessesChanged = Signal()
+    _gpsScanDone = Signal(int, object)  # seq, {path: (mtime_ns, size, record)}
 
     # card id, token, identify run, result, error
     _identifyDone = Signal(int, int, int, object, str)
@@ -426,6 +454,11 @@ class INatUploadController(QObject):
     existingChanged = Signal()
     _existingDone = Signal(int, object, str)  # seq, (observations, complete), error
 
+    codexAvailableChanged = Signal()
+    codexChanged = Signal(int)  # card id; its Codex window shows it again
+    # run, photo set, kind ("identify" / "followup" / "refine"), conversation, error
+    _codexDone = Signal(int, object, str, object, str)
+
     def __init__(self, config, parent: Optional[QObject] = None, user_agent: str = ""):
         super().__init__(parent)
         self._config = config
@@ -435,6 +468,17 @@ class INatUploadController(QObject):
         # Keys of the photos left out of this upload (removed from their
         # cards). They stay in _photos, whose order the thumbnail URLs use.
         self._removed: set[str] = set()
+        # Keys of the photos of cards taken out of the batch altogether
+        # (removeCard): not left out, so "Put back" does not return them, and
+        # no longer among _opened_keys, so the batch without them resumes.
+        # They too stay in _photos for the thumbnail URLs.
+        self._dropped: set[str] = set()
+        # Photos beside the batch's in its folders, read for a GPS fix and a
+        # time (gpsGuesses): path -> (mtime_ns, size, record or None). For
+        # every batch, so a folder is read once.
+        self._folder_fixes: dict[str, tuple[int, int, Optional[PhotoRecord]]] = {}
+        self._gps_scan_seq = 0
+        self._gps_scan_busy = False
         # The paths open() was asked for: a photo that could not be read is
         # missing from _photos, and must not stop the same batch resuming.
         self._opened_keys: list[str] = []
@@ -570,6 +614,28 @@ class INatUploadController(QObject):
         self._myObservationsDone.connect(self._on_my_observations_done)
         self._thumbFetched.connect(self._on_thumb_fetched)
         self._existingDone.connect(self._on_existing_done)
+        self._gpsScanDone.connect(self._on_gps_scan_done)
+        # Codex runs the CLI, each call a minute or more: two at a time on
+        # their own threads, so neither Vision nor an upload waits for them.
+        self._codex_executor = create_daemon_threadpool_executor(2, "inat-codex")
+        self._codex_cancel = codex.CodexCancellation()
+        self._codex_run = 0  # moves on with every cancelCodex()
+        self._codex_path: Optional[str] = codex.find_codex()
+        # Codex's conversation per photo set, for every batch, as for Vision:
+        # a regroup or a split that gives back the same photos keeps it.
+        self._codex_cache: dict[frozenset, codex.CodexConversation] = {}
+        # Photo sets with a Codex request in flight (and how many). A card
+        # shows "running" from this, so a card a regroup re-created, or one
+        # of a stashed batch, shows it too and gets the answer.
+        self._codex_inflight: dict[frozenset, int] = {}
+        # The name Codex put on a card with these photos (its first answer,
+        # or one applied from the chat): what a re-created card gets.
+        self._codex_names: dict[frozenset, tuple[str, str]] = {}
+        # The card's name when Codex was asked, per photo set in flight.
+        self._codex_asked_names: dict[frozenset, str] = {}
+        # Why the last follow-up or Refine ID failed, per photo set.
+        self._codex_chat_errors: dict[frozenset, str] = {}
+        self._codexDone.connect(self._on_codex_done)
         self._token_warned_for = ""  # the token the "expires soon" toast was for
         self._token_timer = QTimer(self)
         self._token_timer.setInterval(TOKEN_TICK_MS)
@@ -616,9 +682,11 @@ class INatUploadController(QObject):
     def shutdown(self) -> None:
         self._cancel_upload.set()
         self._cancel_identify.set()
+        self._codex_cancel.cancel()
         for executor in (
             self._executor,
             self._identify_executor,
+            self._codex_executor,
             self._suggest_executor,
             self._thumb_executor,
         ):
@@ -1129,6 +1197,7 @@ class INatUploadController(QObject):
             if wanted is not None
             else set()
         )
+        self._dropped = set()
         self._opened_keys = keys
         self._uploaded_paths = []
         self._manual_edits = False
@@ -1317,6 +1386,10 @@ class INatUploadController(QObject):
             # was open; a name typed here meanwhile stays.
             if not card.locked and card.vision is None and not card.identify_pending:
                 self._apply_cached_vision(card, keep_name=True)
+            # The newest conversation for these photos (asked about from
+            # another batch meanwhile), keeping the name chosen here.
+            if not card.locked:
+                self._apply_cached_codex(card, keep_name=True)
         self._model.reset(cards)
         return True
 
@@ -1388,7 +1461,9 @@ class INatUploadController(QObject):
             [
                 p
                 for p in self._photos
-                if p.key not in claimed and p.key not in self._removed
+                if p.key not in claimed
+                and p.key not in self._removed
+                and p.key not in self._dropped
             ],
             time_gap_s=self._time_gap_s,
             distance_m=self._distance_m,
@@ -1481,6 +1556,7 @@ class INatUploadController(QObject):
         )
         self._next_card_id += 1
         self._apply_cached_vision(card)
+        self._apply_cached_codex(card)
         return card
 
     @staticmethod
@@ -1533,6 +1609,16 @@ class INatUploadController(QObject):
                 fmt = "%H:%M" if own.date() == when.date() else "%Y-%m-%d %H:%M"
                 text += f" (camera clock {own.strftime(fmt)})"
             return text
+        if name == "codexState":
+            if self._photo_set(card) in self._codex_inflight:
+                return "running"
+            if card.codex is not None:
+                return "ready"
+            return "error" if card.codex_error else ""
+        if name == "codexName":
+            return card.codex.identification.headline() if card.codex else ""
+        if name == "codexError":
+            return card.codex_error
         if name == "existingMatches":
             if card.locked:
                 return []
@@ -1554,6 +1640,8 @@ class INatUploadController(QObject):
             return loc.source if loc else ""
         if name == "accuracyMeters":
             return card.accuracy_m(loc) or 0
+        if name == "locationNote":
+            return card.manual_note if card.manual_location is not None else ""
         if name == "gpsCount":
             return loc.photos_with_gps if loc else 0
         if name == "spreadMeters":
@@ -1705,7 +1793,11 @@ class INatUploadController(QObject):
         if card.status in (STATUS_IDENTIFIED, STATUS_IDENTIFYING, STATUS_ERROR):
             card.status = STATUS_PENDING
             card.status_text = ""
+        card.codex = None
+        card.codex_error = ""
         self._apply_cached_vision(card)
+        self._apply_cached_codex(card)
+        self.codexChanged.emit(card.id)
 
     # ------------------------------------------------------------------
     # Grouping edits
@@ -1785,6 +1877,7 @@ class INatUploadController(QObject):
         if placed is not None:
             merged.manual_location = placed.manual_location
             merged.manual_accuracy_m = placed.manual_accuracy_m
+            merged.manual_note = placed.manual_note
         self._model.replace(first, [merged])
         for c in chosen[1:]:
             self._model.remove(c)
@@ -1897,6 +1990,34 @@ class INatUploadController(QObject):
             "(the files are not touched)."
         )
         self.cardsChanged.emit()
+
+    @Slot(int)
+    def removeCard(self, card_id: int) -> None:  # noqa: N802
+        """Take a card's photos out of the batch; the files are not touched.
+
+        The card goes away, its photos are not offered again by a regroup or
+        by "Put back", and photosDropped asks the app to turn their batch
+        flag off. A card already on iNaturalist stays.
+        """
+        if self._upload_active:
+            return  # the upload is reading the cards' photos
+        card = self._card(card_id)
+        if card is None or card.locked:
+            return
+        keys = {p.key for p in card.group.photos}
+        paths = [str(p.path) for p in card.group.sorted_photos()]
+        card.token += 1  # an answer still on its way has no card to land on
+        self._dropped |= keys
+        self._removed -= keys
+        self._opened_keys = [k for k in self._opened_keys if k not in keys]
+        self._model.remove(card)
+        count = len(paths)
+        self._set_status(
+            f"Took {count} photo{'' if count == 1 else 's'} out of the batch "
+            "(the files are not touched)."
+        )
+        self.cardsChanged.emit()
+        self.photosDropped.emit(paths)
 
     @Slot()
     def restoreRemoved(self) -> None:  # noqa: N802
@@ -2185,6 +2306,30 @@ class INatUploadController(QObject):
                 return card.attach_to
         return None
 
+    _LOCATION_ROLES = (
+        "hasLocation",
+        "lat",
+        "lon",
+        "locationSource",
+        "accuracyMeters",
+        "locationNote",
+        "spreadWarning",
+        "spreadMeters",
+        "gpsCount",
+    )
+
+    def _place(
+        self, card: Card, lat: float, lon: float, accuracy_m: float, note: str = ""
+    ) -> None:
+        card.manual_location = (float(lat), float(lon))
+        card.manual_accuracy_m = (
+            min(int(accuracy_m), MAX_ACCURACY_M)
+            if accuracy_m > 0
+            else DEFAULT_MANUAL_ACCURACY_M
+        )
+        card.manual_note = note
+        self._model.refresh(card, *self._LOCATION_ROLES)
+
     @Slot(int, float, float, int)
     def setLocation(  # noqa: N802
         self, card_id: int, lat: float, lon: float, accuracy_m: int
@@ -2193,23 +2338,7 @@ class INatUploadController(QObject):
         card = self._card(card_id)
         if card is None:
             return
-        card.manual_location = (float(lat), float(lon))
-        card.manual_accuracy_m = (
-            min(int(accuracy_m), MAX_ACCURACY_M)
-            if accuracy_m > 0
-            else DEFAULT_MANUAL_ACCURACY_M
-        )
-        self._model.refresh(
-            card,
-            "hasLocation",
-            "lat",
-            "lon",
-            "locationSource",
-            "accuracyMeters",
-            "spreadWarning",
-            "spreadMeters",
-            "gpsCount",
-        )
+        self._place(card, lat, lon, accuracy_m)
         self.cardsChanged.emit()
 
     @Slot(int)
@@ -2219,18 +2348,256 @@ class INatUploadController(QObject):
             return
         card.manual_location = None
         card.manual_accuracy_m = None
-        self._model.refresh(
-            card,
-            "hasLocation",
-            "lat",
-            "lon",
-            "locationSource",
-            "accuracyMeters",
-            "spreadWarning",
-            "spreadMeters",
-            "gpsCount",
-        )
+        card.manual_note = ""
+        self._model.refresh(card, *self._LOCATION_ROLES)
         self.cardsChanged.emit()
+
+    # ------------------------------------------------------------------
+    # Bulk GPS: guesses for the cards without a location
+
+    @Slot(list)
+    def setLocations(self, rows: list) -> None:  # noqa: N802
+        """Place several cards at once: ``rows`` of {cardId, lat, lon,
+        accuracy, note} - the guesses as the dialog showed them, or one map
+        point for all. A card on iNaturalist (or going to an observation
+        already there) is left as it is."""
+        placed = 0
+        for row in rows:
+            try:
+                card = self._card(int(row["cardId"]))
+                lat, lon = float(row["lat"]), float(row["lon"])
+                accuracy = float(row.get("accuracy") or 0)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if card is None or card.locked or card.attach_to is not None:
+                continue
+            self._place(card, lat, lon, accuracy, str(row.get("note") or ""))
+            placed += 1
+        if placed:
+            self._set_status(
+                f"Placed {placed} observation{'' if placed == 1 else 's'}."
+            )
+            self.cardsChanged.emit()
+
+    @Slot()
+    def scanFoldersForGps(self) -> None:  # noqa: N802
+        """Read the photos beside the batch's, in the same folders, for a
+        time and a GPS fix (in the background; a file read before is not
+        read again unless it changed)."""
+        if self._gps_scan_busy or not self._photos:
+            return
+        folders = sorted({p.path.parent for p in self._photos})
+        in_batch = {p.key for p in self._photos}
+        known = {path: entry[:2] for path, entry in self._folder_fixes.items()}
+        self._gps_scan_seq += 1
+        seq = self._gps_scan_seq
+        self._gps_scan_busy = True
+        self.gpsGuessesChanged.emit()
+        wanted = JPG_EXTENSIONS | RAW_EXTENSIONS | {".tif", ".tiff"}
+
+        def work():
+            found: dict[str, tuple[int, int, Optional[PhotoRecord]]] = {}
+            try:
+                for folder in folders:
+                    try:
+                        entries = sorted(folder.iterdir())
+                    except OSError:
+                        continue
+                    for path in entries:
+                        key = str(path)
+                        if key in in_batch or path.suffix.lower() not in wanted:
+                            continue
+                        try:
+                            st = path.stat()
+                        except OSError:
+                            continue
+                        stamp = (st.st_mtime_ns, st.st_size)
+                        if known.get(key) == stamp:
+                            continue
+                        found[key] = (*stamp, read_gps_photo(path))
+                        if len(found) >= GPS_SCAN_MAX_FILES:
+                            return
+            finally:
+                self._gpsScanDone.emit(seq, found)
+
+        self._executor.submit(work)
+
+    @Slot(int, object)
+    def _on_gps_scan_done(self, seq: int, found) -> None:
+        # Keyed by path, so an answer is good whichever batch asked for it.
+        self._folder_fixes.update(found or {})
+        if seq == self._gps_scan_seq:
+            self._gps_scan_busy = False
+        self.gpsGuessesChanged.emit()
+
+    @Property(bool, notify=gpsGuessesChanged)
+    def gpsScanBusy(self) -> bool:  # noqa: N802
+        return self._gps_scan_busy
+
+    def _gps_fixes(self) -> tuple[list[gps_guess.Fix], dict[str, int]]:
+        """Every place the user is known to have been on the batch's days
+        (real fixes only: no map points or guesses), and how many came from
+        each source."""
+        days = {
+            p.time.date()
+            for p in self._photos
+            if p.taken is not None and p.taken_from_exif
+        }
+        counts = {"batch": 0, "folder": 0, "inat": 0}
+        fixes: list[gps_guess.Fix] = []
+        for p in self._photos:
+            if p.has_gps and p.taken is not None and p.taken_from_exif:
+                fixes.append(gps_guess.Fix(p.time, p.lat, p.lon, p.path.name))
+                counts["batch"] += 1
+        folders = {p.path.parent for p in self._photos}
+        in_batch = {p.key for p in self._photos}
+        beside = [
+            record
+            for path, (_mtime, _size, record) in self._folder_fixes.items()
+            if record is not None
+            and path not in in_batch
+            and record.path.parent in folders
+        ]
+        # A camera's confirmed clock offset applies to its other photos too.
+        beside, _ = self._with_clock(beside)
+        for p in beside:
+            if p.time.date() in days:
+                fixes.append(gps_guess.Fix(p.time, p.lat, p.lon, p.path.name))
+                counts["folder"] += 1
+        for o in self._existing:
+            if o.wall_time is None or not o.has_location:
+                continue
+            accuracy = o.accuracy_m if o.accuracy_m else 30.0
+            if accuracy > GPS_GUESS_MAX_OBS_ACCURACY_M:
+                continue  # too vague to place anything by
+            label = (
+                f"your iNaturalist observation of {o.name}"
+                if o.name
+                else f"your iNaturalist observation {o.id}"
+            )
+            fixes.append(
+                gps_guess.Fix(
+                    o.wall_time,
+                    o.lat,
+                    o.lon,
+                    label,
+                    accuracy,
+                    camera_clock=o.camera_clock,
+                )
+            )
+            counts["inat"] += 1
+        return fixes, counts
+
+    def _corrected_clock(self, card: Card) -> bool:
+        """A camera of the card has a confirmed clock offset: its photos'
+        times are local, an observation timed by a camera clock may not be."""
+        return any(
+            (guess := self._clock.get(p.camera)) is not None and guess.corrects_times
+            for p in card.group.photos
+        )
+
+    def _unconfirmed_clock(self, card: Card) -> Optional[int]:
+        """A clock offset detected (not confirmed) for a camera of the card:
+        its times, and so the guess, may be that far off."""
+        for p in card.group.photos:
+            guess = self._clock.get(p.camera)
+            if guess is not None and guess.source == "detected" and guess.offset_s:
+                return guess.offset_s
+        return None
+
+    @Slot(result="QVariantMap")
+    def gpsGuesses(self) -> dict:  # noqa: N802
+        """{rows, sources} for the bulk GPS dialog: a row per card that would
+        go up without a location, with where it was probably taken."""
+        fixes, counts = self._gps_fixes()
+        warn = self.spreadWarningMeters
+        rows = []
+        for number, card in enumerate(self._model.cards, start=1):
+            if (
+                card.locked
+                or card.attach_to is not None
+                or card.location(warn) is not None
+            ):
+                continue
+            times = [
+                p.time
+                for p in card.group.photos
+                if p.taken is not None and p.taken_from_exif
+            ]
+            when = gps_guess.middle_time(times)
+            row = {
+                "cardId": card.id,
+                "number": number,
+                "name": card.chosen_name,
+                "photoCount": len(card.group.photos),
+                "timeText": f"{when:%Y-%m-%d %H:%M}" if when else "",
+                "hasGuess": False,
+                "lat": 0.0,
+                "lon": 0.0,
+                "accuracy": 0,
+                "explanation": "",
+                "confident": False,
+            }
+            guess = gps_guess.guess_location(when, fixes) if when else None
+            if when is None:
+                row["explanation"] = "Its photos have no EXIF time to go by."
+            elif guess is None:
+                row["explanation"] = (
+                    "No photo or observation with GPS within "
+                    f"{gps_guess.MAX_GAP_S // 3600} h of it that day."
+                )
+            else:
+                explanation = guess.explanation
+                confident = guess.confident
+                offset = self._unconfirmed_clock(card)
+                if offset is not None:
+                    explanation += (
+                        f". The camera clock looks {format_offset(offset)} off:"
+                        " confirm that first for a better guess"
+                    )
+                    confident = False
+                if any(f.camera_clock for f in guess.used) and self._corrected_clock(
+                    card
+                ):
+                    explanation += (
+                        ". That observation's time may be a camera clock, not local"
+                        " time"
+                    )
+                    confident = False
+                row.update(
+                    hasGuess=True,
+                    lat=guess.lat,
+                    lon=guess.lon,
+                    accuracy=guess.accuracy_m,
+                    explanation=explanation + ".",
+                    confident=confident,
+                )
+            rows.append(row)
+        return {"rows": rows, "sources": self._gps_sources_text(counts)}
+
+    def _gps_sources_text(self, counts: dict[str, int]) -> str:
+        def n(count: int, what: str) -> str:
+            return f"{count} {what}{'' if count == 1 else 's'}"
+
+        bits = [n(counts["batch"], "photo") + " with GPS in this batch"]
+        if self._gps_scan_busy:
+            bits.append("(still reading the other photos in its folder…)")
+        else:
+            bits.append(
+                n(counts["folder"], "other photo")
+                + " with GPS from these days in its folder"
+            )
+        if self._existing_busy:
+            bits.append("(still fetching your iNaturalist observations…)")
+        elif not self._inat_login:
+            bits.append(
+                "no iNaturalist observations: add your token in Settings to use them"
+            )
+        else:
+            bits.append(
+                n(counts["inat"], "iNaturalist observation") + " of yours from these days"
+            )
+        return "Going by " + ", ".join(bits) + "."
 
     @Slot(int, str)
     def setGeoprivacy(self, card_id: int, value: str) -> None:  # noqa: N802
@@ -2247,6 +2614,7 @@ class INatUploadController(QObject):
             return
         card.description = text
         self._model.refresh(card, "description")
+        self.codexChanged.emit(card.id)  # its chat's "in notes" state
 
     @Slot(int, str, str)
     def setChosenName(self, card_id: int, name: str, rank: str) -> None:  # noqa: N802
@@ -2255,7 +2623,11 @@ class INatUploadController(QObject):
         if card is None:
             return
         name = inat_taxon_name(name)
-        if name == card.chosen_name and card.taxon is not None:
+        if (
+            name == card.chosen_name
+            and card.taxon is not None
+            and (not rank or rank == card.chosen_rank)
+        ):
             return
         card.chosen_name = name
         card.chosen_rank = rank
@@ -2263,6 +2635,7 @@ class INatUploadController(QObject):
         self._model.refresh(card, "chosenName", "chosenRank", "taxonLabel")
         if name:
             self._lookup_taxon(card)
+        self.codexChanged.emit(card.id)  # its chat's "is the name" state
 
     @Slot(int, str)
     def suggestTaxa(self, card_id: int, text: str) -> None:  # noqa: N802
@@ -3031,6 +3404,7 @@ class INatUploadController(QObject):
         self._cancel_identify.set()
         self._cancel_identify = threading.Event()  # for the next batch of calls
         self._identify_run += 1
+        self.cancelCodex()
         for card in self._model.cards:
             if not card.identify_pending:
                 continue
@@ -3196,6 +3570,359 @@ class INatUploadController(QObject):
             self.setChosenName(card.id, result.suggested_name, result.suggested_rank)
 
     # ------------------------------------------------------------------
+    # Codex: identification by the signed-in Codex CLI, and a chat about it
+
+    @Property(bool, notify=codexAvailableChanged)
+    def codexAvailable(self) -> bool:  # noqa: N802
+        return self._codex_path is not None
+
+    @Slot()
+    def refreshCodex(self) -> None:  # noqa: N802
+        """Look for the CLI again (the dialog opened): it may be new or gone."""
+        path = codex.find_codex()
+        if path != self._codex_path:
+            self._codex_path = path
+            self.codexAvailableChanged.emit()
+
+    def _apply_cached_codex(self, card: Card, keep_name: bool = False) -> None:
+        """Reuse Codex's conversation for the same photo set, as for Vision."""
+        conversation = self._codex_cache.get(self._photo_set(card))
+        if conversation is None:
+            return
+        card.codex = conversation
+        card.codex_error = ""
+        name, rank = self._codex_names.get(self._photo_set(card), ("", ""))
+        if (
+            name
+            and card.attach_to is None
+            and not card.locked
+            and not (keep_name and card.chosen_name)
+        ):
+            card.chosen_name = inat_taxon_name(name)
+            card.chosen_rank = rank
+            card.taxon = None
+            self._lookup_taxon(card)
+
+    def _codex_observation(self, card: Card) -> codex.CodexObservation:
+        """What Codex is told about a card (read here, on the GUI thread)."""
+        loc = card.location(float(self.spreadWarningMeters))
+        observed, _ = self._observed_at(card, exif_only=False)
+        suggestions: tuple[str, ...] = ()
+        if card.vision is not None:
+            suggestions = tuple(
+                f"{c.name} ({c.rank}, {c.confidence_pct}%)"
+                for c in card.vision.choices()[:5]
+            )
+        return codex.CodexObservation(
+            photos=tuple(p.path for p in card.group.sorted_photos()),
+            observed_on=observed.strftime("%Y-%m-%d") if observed else "",
+            latitude=loc.lat if loc else None,
+            longitude=loc.lon if loc else None,
+            obscured=card.geoprivacy != "open",
+            accuracy_m=card.accuracy_m(loc),
+            notes=card.description,
+            current_name=card.chosen_name,
+            vision_suggestions=suggestions,
+        )
+
+    def _refresh_codex_cards(self, photo_set: frozenset) -> None:
+        for card in self._model.cards:
+            if self._photo_set(card) == photo_set:
+                self._model.refresh(card, "codexState", "codexName", "codexError")
+                self.codexChanged.emit(card.id)
+
+    def _codex_ready(self, card: Optional[Card]) -> bool:
+        """The card can be sent to Codex now: the CLI is there, nothing for
+        its photos is in flight, and it is not on iNaturalist already."""
+        if card is None or card.locked or card.attach_to is not None:
+            return False
+        if self._photo_set(card) in self._codex_inflight:
+            return False
+        if self._codex_path is None:
+            self.refreshCodex()
+        return self._codex_path is not None
+
+    def _submit_codex(
+        self,
+        card: Card,
+        kind: str,
+        task: Callable[[codex.CodexCancellation], codex.CodexConversation],
+    ) -> None:
+        photo_set = self._photo_set(card)
+        run = self._codex_run
+        cancel = self._codex_cancel
+        self._codex_inflight[photo_set] = self._codex_inflight.get(photo_set, 0) + 1
+        self._codex_chat_errors.pop(photo_set, None)
+        if kind == "identify":
+            # The answer fills the name only if nobody chose one meanwhile.
+            self._codex_asked_names[photo_set] = card.chosen_name
+
+        def work():
+            try:
+                result = task(cancel)
+            except codex.CodexIdentificationError as exc:
+                self._codexDone.emit(run, photo_set, kind, None, str(exc))
+                return
+            except Exception:
+                log.exception("Codex identification failed")
+                self._codexDone.emit(
+                    run, photo_set, kind, None, "Codex identification failed."
+                )
+                return
+            self._codexDone.emit(run, photo_set, kind, result, "")
+
+        self._codex_executor.submit(work)
+        self._refresh_codex_cards(photo_set)
+
+    @Slot(int)
+    def identifyCardWithCodex(self, card_id: int) -> None:  # noqa: N802
+        """Ask Codex for an identification of the card's photos (from scratch)."""
+        self._identify_with_codex(card_id, None)
+
+    @Slot(int, str, str)
+    def restartCodex(self, card_id: int, model: str, effort: str) -> None:  # noqa: N802
+        """Start over from the chat, with the model and effort picked there."""
+        self._identify_with_codex(card_id, codex.CodexRunOptions(model, effort))
+
+    def _identify_with_codex(
+        self, card_id: int, options: Optional[codex.CodexRunOptions]
+    ) -> None:
+        card = self._card(card_id)
+        if card is None or card.locked or card.attach_to is not None:
+            return
+        if not self._codex_ready(card):
+            if self._codex_path is None:
+                card.codex_error = (
+                    "Install the Codex CLI on your PATH and sign in (codex login) "
+                    "to identify with Codex."
+                )
+                self._refresh_codex_cards(self._photo_set(card))
+            return
+        card.codex_error = ""
+        executable = self._codex_path
+        observation = self._codex_observation(card)
+        if options is None:
+            options = codex.default_codex_options(codex.codex_models())
+        self._submit_codex(
+            card,
+            "identify",
+            lambda cancel: codex.identify_with_codex(
+                executable, observation, cancel, options
+            ),
+        )
+
+    @Slot()
+    def identifyAllWithCodex(self) -> None:  # noqa: N802
+        """Ask Codex about every card it has not identified yet."""
+        for card in list(self._model.cards):
+            if card.codex is None and self._codex_ready(card):
+                self.identifyCardWithCodex(card.id)
+
+    @Slot()
+    def cancelCodex(self) -> None:  # noqa: N802
+        """Stop every Codex request (the dialog closed); answers are dropped."""
+        self._codex_cancel.cancel()
+        self._codex_cancel = codex.CodexCancellation()
+        self._codex_run += 1
+        pending = list(self._codex_inflight)
+        self._codex_inflight.clear()
+        self._codex_asked_names.clear()
+        for photo_set in pending:
+            self._refresh_codex_cards(photo_set)
+
+    @Slot(int, str, str, str)
+    def askCodex(  # noqa: N802
+        self, card_id: int, question: str, model: str, effort: str
+    ) -> None:
+        """A follow-up question in the card's Codex chat."""
+        card = self._card(card_id)
+        question = question.strip()
+        if not question or card is None or card.codex is None:
+            return
+        if not self._codex_ready(card):
+            return
+        executable = self._codex_path
+        conversation = card.codex
+        options = codex.CodexRunOptions(model, effort)
+        self._submit_codex(
+            card,
+            "followup",
+            lambda cancel: codex.follow_up_with_codex(
+                executable, conversation, question, cancel, options
+            ),
+        )
+
+    @Slot(int, str, str)
+    def refineCodex(self, card_id: int, model: str, effort: str) -> None:  # noqa: N802
+        """Refine ID: check the candidates against iNaturalist records near
+        the card, add the close-ups Codex asked for and ask it again."""
+        card = self._card(card_id)
+        if card is None or card.codex is None or not self._codex_ready(card):
+            return
+        executable = self._codex_path
+        conversation = card.codex
+        observation = self._codex_observation(card)
+        options = codex.CodexRunOptions(model, effort)
+        client = INatClient("", self._http)
+        self._submit_codex(
+            card,
+            "refine",
+            lambda cancel: codex.refine_id_with_codex(
+                executable, observation, conversation, client, cancel, options
+            ),
+        )
+
+    @Slot(int, object, str, object, str)
+    def _on_codex_done(
+        self, run: int, photo_set, kind: str, result, error: str
+    ) -> None:
+        if run != self._codex_run:
+            return  # cancelled; cancelCodex() already let the cards go
+        left = self._codex_inflight.get(photo_set, 0) - 1
+        if left > 0:
+            self._codex_inflight[photo_set] = left
+        else:
+            self._codex_inflight.pop(photo_set, None)
+        asked_name = (
+            self._codex_asked_names.pop(photo_set, None) if kind == "identify" else None
+        )
+        if result is not None:
+            self._codex_cache.pop(photo_set, None)  # newest last
+            self._codex_cache[photo_set] = result
+            while len(self._codex_cache) > MAX_VISION_CACHE:
+                self._codex_names.pop(next(iter(self._codex_cache)), None)
+                self._codex_cache.pop(next(iter(self._codex_cache)))
+            if kind == "identify":
+                self._codex_names[photo_set] = (
+                    result.identification.name,
+                    result.identification.rank.casefold(),
+                )
+        elif kind != "identify":
+            self._codex_chat_errors[photo_set] = error
+        # Every shown card with these photos gets the answer: a regroup while
+        # Codex worked may have replaced the card that asked.
+        for card in list(self._model.cards):
+            if self._photo_set(card) != photo_set:
+                continue
+            if result is None:
+                if kind == "identify":
+                    card.codex_error = error
+                continue
+            card.codex = result
+            card.codex_error = ""
+            name = result.identification.name
+            # The first answer is put in the name field; later ones (a
+            # follow-up, Refine ID) only when the user applies them.
+            if (
+                kind == "identify"
+                and name
+                and not card.locked
+                and card.attach_to is None
+                and card.chosen_name in ("", asked_name)
+            ):
+                self.setChosenName(
+                    card.id, name, result.identification.rank.casefold()
+                )
+        self._refresh_codex_cards(photo_set)
+
+    @Slot(result=list)
+    def codexModels(self) -> list:  # noqa: N802
+        """Image-capable models the CLI offers, for the chat's model picker."""
+        return [
+            {
+                "slug": m.slug,
+                "efforts": list(m.efforts),
+                "defaultEffort": m.default_effort,
+            }
+            for m in codex.codex_models()
+        ]
+
+    @Slot(int, result="QVariantMap")
+    def codexChat(self, card_id: int) -> dict:  # noqa: N802
+        """Everything the Codex window shows for a card."""
+        card = self._card(card_id)
+        if card is None:
+            return {"exists": False}
+        conversation = card.codex
+        photo_set = self._photo_set(card)
+        transcript = []
+        prompts = []
+        if conversation is not None:
+            for index, turn in enumerate(conversation.turns):
+                settings = turn.options.label()
+                label = f"Follow-up {index}" if index else "Initial identification"
+                prompts.append({"label": f"{label} · {settings}", "text": turn.prompt})
+                if index:
+                    transcript.append({"who": "You", "text": turn.question})
+                    answer = turn.reply
+                    if turn.identification != conversation.turns[index - 1].identification:
+                        answer += (
+                            "\n\nUpdated identification\n"
+                            + turn.identification.display_text()
+                        )
+                else:
+                    answer = turn.identification.display_text()
+                transcript.append({"who": f"Codex · {settings}", "text": answer})
+            options = conversation.turns[-1].options
+        else:
+            options = codex.default_codex_options(codex.codex_models())
+        identification = conversation.identification if conversation else None
+        name = identification.name if identification else ""
+        reasoning = identification.reasoning() if identification else ""
+        photos = card.group.sorted_photos()
+        when, _ = self._observed_at(card, exif_only=False)
+        title = f"{len(photos)} photo" + ("" if len(photos) == 1 else "s")
+        if when is not None:
+            title += " · " + when.strftime("%Y-%m-%d %H:%M")
+        return {
+            "exists": True,
+            "title": title,
+            "hasConversation": conversation is not None,
+            "busy": photo_set in self._codex_inflight,
+            "error": self._codex_chat_errors.get(photo_set, "") or card.codex_error,
+            "name": name,
+            "rank": identification.rank if identification else "",
+            "headline": identification.headline() if identification else "",
+            "reasoning": reasoning,
+            "transcript": transcript,
+            "prompts": prompts,
+            "model": options.model,
+            "effort": options.effort,
+            "canApply": not card.locked and card.attach_to is None,
+            "nameApplied": bool(name)
+            and inat_taxon_name(name).casefold() == card.chosen_name.casefold()
+            and identification.rank.casefold() == card.chosen_rank.casefold(),
+            "reasoningApplied": bool(reasoning) and reasoning in card.description,
+        }
+
+    @Slot(int)
+    def applyCodexName(self, card_id: int) -> None:  # noqa: N802
+        """Put Codex's current identification in the card's name field."""
+        card = self._card(card_id)
+        if card is None or card.codex is None or card.locked or card.attach_to is not None:
+            return
+        identification = card.codex.identification
+        if identification.name:
+            rank = identification.rank.casefold()
+            self._codex_names[self._photo_set(card)] = (identification.name, rank)
+            self.setChosenName(card.id, identification.name, rank)
+            self.codexChanged.emit(card.id)
+
+    @Slot(int)
+    def applyCodexReasoning(self, card_id: int) -> None:  # noqa: N802
+        """Add Codex's write-up to the card's notes (never replacing them)."""
+        card = self._card(card_id)
+        if card is None or card.codex is None or card.locked or card.attach_to is not None:
+            return
+        reasoning = card.codex.identification.reasoning()
+        if not reasoning or reasoning in card.description:
+            return
+        addition = f"{reasoning} (Suggested by Codex.)"
+        current = card.description.rstrip()
+        self.setDescription(card.id, f"{current} {addition}" if current else addition)
+        self.codexChanged.emit(card.id)
+
+    # ------------------------------------------------------------------
     # Upload
 
     @Slot()
@@ -3222,6 +3949,8 @@ class INatUploadController(QObject):
             for c in self._model.cards
             if c.status not in (STATUS_UPLOADING, STATUS_UPLOADED)
             and not c.identify_pending
+            # Codex's first answer is still coming: it would miss the upload.
+            and not (c.codex is None and self._photo_set(c) in self._codex_inflight)
         ]
         if not queue:
             return
