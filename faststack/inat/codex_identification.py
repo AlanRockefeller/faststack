@@ -616,8 +616,17 @@ def follow_up_with_codex(
     question: str,
     cancelled: CodexCancellation,
     options: CodexRunOptions,
+    observation: Optional[CodexObservation] = None,
 ) -> CodexConversation:
-    return _continue_conversation(executable, conversation, question, cancelled, options)
+    """Ask Codex a follow-up. Given the card's ``observation``, the prompt
+    carries its context as it is now (a location or notes corrected since
+    the first answer), not the context the first answer was given."""
+    base_prompt = (
+        _build_prompt(observation, len(conversation.photos)) if observation else ""
+    )
+    return _continue_conversation(
+        executable, conversation, question, cancelled, options, base_prompt=base_prompt
+    )
 
 
 @dataclass(frozen=True)

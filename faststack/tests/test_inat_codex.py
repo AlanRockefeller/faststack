@@ -279,7 +279,7 @@ def test_follow_up_answer_waits_for_apply(qapp, uploader, tmp_path, monkeypatch)
         codex, "identify_with_codex", lambda e, o, c, opt: _conversation(o.photos)
     )
 
-    def follow_up(executable, conversation, question, cancel, options):
+    def follow_up(executable, conversation, question, cancel, options, observation):
         turn = codex.CodexIdentificationTurn(
             "P2", options, _identification("Amanita pantherina"), question, "Brown."
         )
@@ -529,3 +529,65 @@ def test_start_over_uses_the_chat_model(qapp, uploader, tmp_path, monkeypatch):
     uploader.restartCodex(card.id, "gpt-x", "high")
     _wait(qapp, uploader)
     assert used == [codex.CodexRunOptions("", ""), codex.CodexRunOptions("gpt-x", "high")]
+
+
+def test_follow_up_sends_the_cards_context_as_it_is_now(monkeypatch):
+    # The first answer was for a card in California; its location and notes
+    # were corrected since. A follow-up gives Codex the corrected context.
+    sent = []
+
+    def ask(executable, folder, attachments, prompt, options, cancelled, **kw):
+        sent.append(prompt)
+        return kw["current"], "Noted."
+
+    monkeypatch.setattr(codex, "_ask_codex", ask)
+    california = codex.CodexObservation((), latitude=37.77, longitude=-122.42)
+    oregon = codex.CodexObservation(
+        (), latitude=44.05, longitude=-123.09, notes="Under Douglas fir"
+    )
+    first = codex.CodexConversation(
+        (),
+        (
+            codex.CodexIdentificationTurn(
+                codex._build_prompt(california, 0),
+                codex.CodexRunOptions("m", "medium"),
+                _identification(),
+            ),
+        ),
+    )
+    options = codex.CodexRunOptions("m", "low")
+    later = codex.follow_up_with_codex(
+        "codex", first, "Any look-alikes?", codex.CodexCancellation(), options, oregon
+    )
+    assert "[44.0, -123.1]" in sent[0] and "Douglas fir" in sent[0]
+    assert "-122.4" not in sent[0]
+    # The first turn's record of what was sent is unchanged.
+    assert "-122.4" in later.turns[0].prompt
+    # With no observation, the first prompt is still the context.
+    codex.follow_up_with_codex(
+        "codex", first, "And now?", codex.CodexCancellation(), options
+    )
+    assert "-122.4" in sent[1]
+
+
+def test_ask_codex_uses_the_cards_current_location(
+    qapp, uploader, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        codex, "identify_with_codex", lambda e, o, c, opt: _conversation(o.photos)
+    )
+    seen = []
+
+    def follow_up(executable, conversation, question, cancel, options, observation):
+        seen.append(observation)
+        return conversation
+
+    monkeypatch.setattr(codex, "follow_up_with_codex", follow_up)
+    assert uploader.open(_photos(tmp_path, 1))
+    card = uploader.cards.cards[0]
+    uploader.identifyCardWithCodex(card.id)
+    _wait(qapp, uploader)
+    uploader.setLocation(card.id, 44.05, -123.09, 30)
+    uploader.askCodex(card.id, "Any look-alikes?", "m", "low")
+    _wait(qapp, uploader)
+    assert (seen[0].latitude, seen[0].longitude) == (44.05, -123.09)
