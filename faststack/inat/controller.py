@@ -3743,12 +3743,13 @@ class INatUploadController(QObject):
             return
         executable = self._codex_path
         conversation = card.codex
+        observation = self._codex_observation(card)
         options = codex.CodexRunOptions(model, effort)
         self._submit_codex(
             card,
             "followup",
             lambda cancel: codex.follow_up_with_codex(
-                executable, conversation, question, cancel, options
+                executable, conversation, question, cancel, options, observation
             ),
         )
 
