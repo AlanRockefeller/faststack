@@ -27,6 +27,7 @@ from faststack.io.arguments import parse_external_arguments
 from faststack.io.child_process import launch_with_relayed_output
 from faststack.io.executable_validator import validate_executable_path
 from faststack.io.exif_restore import DonorTags, donor_tags, frame_of, restore_exif
+from faststack.imaging.editor import create_backup_file
 from faststack.io.indexer import RAW_EXTENSIONS
 
 log = logging.getLogger(__name__)
@@ -45,11 +46,20 @@ def is_photocraft_editor(editor_path: str) -> bool:
     return Path(editor_path).stem.lower() == "photocraft"
 
 
+# Undo entry for a JPG the image editor saved over; app.py restores its backup.
+IMAGE_EDITOR_EDIT_ACTION = "image_editor_edit"
+
+
 @dataclass
 class PhotoshopHandoffState:
     jpg_path: Path
     baseline_fingerprint: Optional[tuple[int, int, int, int, int]]
     launched_at: float
+    # The JPG as it was before the handoff (like a FastStack save's backup),
+    # and the edit metadata then, for Ctrl+Z once the editor saves over it.
+    backup_path: Optional[Path] = None
+    metadata_path: Optional[Path] = None
+    metadata_before: Optional[dict] = None
 
 
 @dataclass
@@ -159,6 +169,9 @@ class ImageEditorHandoffMixin:
     def _track_photoshop_handoff(
         self,
         jpg_path: Path,
+        backup_path: Optional[Path] = None,
+        metadata_path: Optional[Path] = None,
+        metadata_before: Optional[dict] = None,
     ) -> None:
         """Remember the JPG that Photoshop is expected to overwrite."""
         key = self._key(jpg_path)
@@ -168,7 +181,28 @@ class ImageEditorHandoffMixin:
             jpg_path=jpg_path,
             baseline_fingerprint=self._file_state_fingerprint(jpg_path),
             launched_at=time.monotonic(),
+            backup_path=backup_path,
+            metadata_path=metadata_path,
+            metadata_before=metadata_before,
         )
+
+    def _pending_handoff_backup(
+        self, jpg_path: Path
+    ) -> Optional[PhotoshopHandoffState]:
+        """An earlier handoff of this JPG that the editor has not saved over
+        yet, with its backup still there: pressing P again reuses it rather
+        than making another identical backup."""
+        handoffs = getattr(self, "_photoshop_handoffs", None) or {}
+        state = handoffs.get(self._key(jpg_path))
+        if (
+            state is None
+            or state.backup_path is None
+            or time.monotonic() - state.launched_at > _PHOTOSHOP_HANDOFF_MAX_AGE_SECONDS
+            or not state.backup_path.is_file()
+            or self._file_state_fingerprint(jpg_path) != state.baseline_fingerprint
+        ):
+            return None
+        return state
 
     def _consume_photoshop_overwrites(self, changed_paths: set) -> list[Path]:
         """Return Photoshop handoffs whose JPG now differs from their baseline."""
@@ -195,6 +229,21 @@ class ImageEditorHandoffMixin:
                 continue
             overwritten.append(state.jpg_path)
             self._photoshop_handoffs.pop(key, None)
+            if state.backup_path is not None and state.backup_path.is_file():
+                # Like a FastStack save: Ctrl+Z puts the backup back.
+                self.undo_history.append(
+                    (
+                        IMAGE_EDITOR_EDIT_ACTION,
+                        self._build_edit_undo_data(
+                            state.jpg_path,
+                            state.backup_path,
+                            metadata_path=state.metadata_path,
+                            metadata_before=state.metadata_before,
+                            sidecar=self.sidecar,
+                        ),
+                        time.time(),
+                    )
+                )
         return overwritten
 
     def _persist_photoshop_overwrite_batches(self, paths: list[Path]) -> int:
@@ -656,6 +705,37 @@ class ImageEditorHandoffMixin:
             self._develop_raw_then_open_image_editor(image_file, confirm_unsaved)
             return
 
+        # The editor saves over the JPG: back it up first, as a FastStack
+        # save does (name-backup.jpg, then -backup2, ...), so the original
+        # survives and Ctrl+Z can restore it once the editor has saved.
+        created_backup: Optional[Path] = None
+        backup_path: Optional[Path] = None
+        metadata_before: Optional[dict] = None
+        if jpg_path.is_file():
+            pending = self._pending_handoff_backup(jpg_path)
+            if pending is not None:
+                backup_path = pending.backup_path
+                metadata_before = pending.metadata_before
+            else:
+                metadata_before = self._capture_metadata_snapshot(
+                    self.sidecar, image_file.path
+                )
+                created_backup = backup_path = create_backup_file(jpg_path)
+                if backup_path is None:
+                    self.update_status_message(
+                        f"Could not back up {jpg_path.name}, so the image "
+                        "editor was not opened."
+                    )
+                    return
+                log.info("Backed up %s to %s before the image editor", jpg_path, backup_path)
+
+        def remove_unused_backup() -> None:
+            if created_backup is not None:
+                try:
+                    created_backup.unlink(missing_ok=True)
+                except OSError:
+                    log.warning("Could not remove unused backup %s", created_backup)
+
         try:
             # Build command list safely
             command = [photoshop_exe]
@@ -670,6 +750,7 @@ class ImageEditorHandoffMixin:
                     self.update_status_message(
                         "Invalid image editor arguments configured"
                     )
+                    remove_unused_backup()
                     return
 
             # Add the file path as the last argument
@@ -689,7 +770,12 @@ class ImageEditorHandoffMixin:
             # Photoshop owns the image after handoff. Do not queue a competing
             # FastStack save; retire dirty in-memory edits so navigation or app
             # shutdown cannot write them over Photoshop's later JPEG output.
-            self._track_photoshop_handoff(jpg_path)
+            self._track_photoshop_handoff(
+                jpg_path,
+                backup_path=backup_path,
+                metadata_path=image_file.path if backup_path else None,
+                metadata_before=metadata_before,
+            )
             self._track_exif_restore(jpg_path, current_image_path)
             retired_pending_saves = self._retire_pending_saves_for_photoshop(
                 image_file.path,
@@ -728,10 +814,12 @@ class ImageEditorHandoffMixin:
         except FileNotFoundError as e:
             self.update_status_message(f"Image editor executable not found: {e}")
             log.exception("Image editor executable not found")
+            remove_unused_backup()
             # Don't mark as edited if launch failed
             return
         except (OSError, subprocess.SubprocessError) as e:
             self.update_status_message(f"Failed to open in image editor: {e}")
             log.exception("Error launching image editor")
+            remove_unused_backup()
             # Don't mark as edited if launch failed
             return

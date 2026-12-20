@@ -345,8 +345,11 @@ def _apply_strokes(
         region = out[cy0 - y0 : cy1 - y0, cx0 - x0 : cx1 - x0]
         if stroke.mode == STROKE_ERASE:
             region *= 1.0 - c
-        else:
+        elif stroke.build_up:
             region += c
+        else:
+            # Fill up to one coat: never strengthens what is already painted.
+            np.maximum(region, c, out=region)
     return LayerDensity(y0, y1, x0, x1, out)
 
 

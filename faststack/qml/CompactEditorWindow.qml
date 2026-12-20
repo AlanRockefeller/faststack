@@ -2141,6 +2141,40 @@ Window {
                     }
                 }
 
+                // Dodge & burn only: overlapping strokes add coats, or fill to one coat.
+                CheckBox {
+                    id: brushBuildUpToggle
+                    visible: !compactEditor.stackMode && !compactEditor.haloMode
+                    Layout.fillWidth: true
+                    text: "Build up"
+                    padding: 0
+                    focusPolicy: Qt.NoFocus
+                    checked: compactEditor.uiStateRef ? compactEditor.uiStateRef.brushBuildUp : false
+                    onToggled: {
+                        if (compactEditor.controllerRef) compactEditor.controllerRef.set_brush_build_up(checked)
+                        checked = Qt.binding(function() { return compactEditor.uiStateRef ? compactEditor.uiStateRef.brushBuildUp : false })
+                    }
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 500
+                    ToolTip.text: "On: each stroke adds another coat, so painting over a spot again strengthens it.\nOff: strokes fill up to one coat, so you can touch up a mask's edge without strengthening what is already painted."
+                    indicator: Rectangle {
+                        implicitWidth: 12; implicitHeight: 12
+                        x: 0; y: (brushBuildUpToggle.height - height) / 2
+                        radius: 2
+                        color: brushBuildUpToggle.checked ? compactEditor.panelAccent : "transparent"
+                        border.color: brushBuildUpToggle.checked ? compactEditor.panelAccent : "#6a6866"
+                        border.width: 1
+                    }
+                    contentItem: Text {
+                        text: brushBuildUpToggle.text
+                        leftPadding: 16
+                        elide: Text.ElideRight
+                        font.pixelSize: 10
+                        color: brushBuildUpToggle.checked ? "#e8e6e3" : "#9a9795"
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+
                 Text {
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap

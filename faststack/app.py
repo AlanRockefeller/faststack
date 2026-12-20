@@ -1162,11 +1162,11 @@ class AppController(
         # input paths can produce a non-contiguous selection (e.g. pressing B
         # on images 3, 10, 22 yields [[3,3], [10,10], [22,22]]); semantically
         # this is still ONE selection. All batch-aware operations
-        # (delete_batch_images, drag-and-drop, batch_auto_levels, toggle_* flag
-        # helpers, get_batch_count_for_current_image) treat self.batches as the
-        # union of all ranges. Do not add per-range semantics without also
-        # updating every consumer — see _get_user_flag_toggle_indices for the
-        # canonical pattern.
+        # (delete_batch_images, drag-and-drop, batch_auto_levels,
+        # get_batch_count_for_current_image) treat self.batches as the union
+        # of all ranges. Do not add per-range semantics without also updating
+        # every consumer. Flag toggles (F, D, uploaded, ...) are deliberately
+        # NOT batch-aware: they only change the current image.
         self.batches: List[List[int]] = []
 
         self._filter_string: str = ""  # Default filter
@@ -1387,6 +1387,10 @@ class AppController(
         # Swap what the left and right buttons do in the image view, the
         # thumbnail grid and the map picker (left-handed use).
         self.swap_mouse_buttons = config.getboolean("core", "swap_mouse_buttons", False)
+        # Dodge & burn strokes add coats (True) or fill up to one coat.
+        self.ui_state.brushBuildUp = config.getboolean(
+            "core", "brush_build_up", False
+        )
         self.auto_level_midtone_target = config.getfloat(
             "core", "auto_level_midtone_target", 0.38
         )
@@ -6456,61 +6460,35 @@ class AppController(
         """Get current loupe view index (for thumbnail model)."""
         return self.current_index
 
-    def _get_user_flag_toggle_indices(self) -> List[int]:
-        """Return target indices for user-facing flag toggles.
-
-        ``self.batches`` is a single non-contiguous selection (see the
-        attribute comment on ``self.batches``). When the current image is part
-        of that selection, apply the toggle to the entire selection —
-        matching the behavior of ``delete_batch_images``, drag-and-drop, and
-        ``batch_auto_levels``. Otherwise, only toggle the current image.
-        """
-        if not self.image_files or not (
-            0 <= self.current_index < len(self.image_files)
-        ):
-            return []
-
-        in_any_batch = any(
-            start <= self.current_index <= end for start, end in self.batches
-        )
-        if in_any_batch:
-            max_index = len(self.image_files)
-            return sorted(
-                idx for idx in self._get_batch_indices() if 0 <= idx < max_index
-            )
-
-        return [self.current_index]
-
     def _toggle_user_flag(
         self,
         *,
         flag_attr: str,
         date_attr: Optional[str] = None,
-        single_on_status: str,
-        single_off_status: str,
-        batch_on_status: str,
-        batch_off_status: str,
+        on_status: str,
+        off_status: str,
     ) -> bool:
-        """Toggle a user-facing flag for the current image or active batch.
+        """Toggle a user-facing flag on the current image only.
 
-        The current image determines the new state. When batch mode is active,
-        that state is applied uniformly across all batched images.
+        Flags are never applied to the whole batch: the batch is a working
+        selection (for delete, drag, stacking), and flagging every image in it
+        by accident is easy and hard to undo.
         """
-        indices = self._get_user_flag_toggle_indices()
-        if not indices:
+        if not self.image_files or not (
+            0 <= self.current_index < len(self.image_files)
+        ):
             return False
 
         current_path = self.image_files[self.current_index].path
-        current_meta = self.sidecar.get_metadata(current_path)
-        new_value = not bool(getattr(current_meta, flag_attr, False))
-        today = datetime.now().strftime("%Y-%m-%d") if date_attr else None
-
-        for idx in indices:
-            image_path = self.image_files[idx].path
-            meta = self.sidecar.get_metadata(image_path)
-            setattr(meta, flag_attr, new_value)
-            if date_attr is not None:
-                setattr(meta, date_attr, today if new_value else None)
+        meta = self.sidecar.get_metadata(current_path)
+        new_value = not bool(getattr(meta, flag_attr, False))
+        setattr(meta, flag_attr, new_value)
+        if date_attr is not None:
+            setattr(
+                meta,
+                date_attr,
+                datetime.now().strftime("%Y-%m-%d") if new_value else None,
+            )
 
         metadata_saved = self._persist_sidecar()
         self._metadata_cache_index = (-1, -1)
@@ -6523,62 +6501,38 @@ class AppController(
 
         if not metadata_saved:
             return False
-        if len(indices) == 1:
-            self.update_status_message(
-                single_on_status if new_value else single_off_status
-            )
-        else:
-            self.update_status_message(
-                (batch_on_status if new_value else batch_off_status).format(
-                    count=len(indices)
-                )
-            )
-
-        log.info(
-            "Set %s=%s for %d %s (current=%s)",
-            flag_attr,
-            new_value,
-            len(indices),
-            "image" if len(indices) == 1 else "images",
-            current_path,
-        )
+        self.update_status_message(on_status if new_value else off_status)
+        log.info("Set %s=%s for %s", flag_attr, new_value, current_path)
         return True
 
     def toggle_uploaded(self):
-        """Toggle uploaded flag for current image or active batch."""
+        """Toggle uploaded flag for the current image."""
         return self._toggle_user_flag(
             flag_attr="uploaded",
             date_attr="uploaded_date",
-            single_on_status="Marked as uploaded",
-            single_off_status="Marked as not uploaded",
-            batch_on_status="Marked {count} images as uploaded",
-            batch_off_status="Marked {count} images as not uploaded",
+            on_status="Marked as uploaded",
+            off_status="Marked as not uploaded",
         )
 
     def toggle_todo(self):
-        """Toggle todo flag for current image or active batch."""
+        """Toggle todo flag for the current image."""
         return self._toggle_user_flag(
             flag_attr="todo",
             date_attr="todo_date",
-            single_on_status="Marked as todo",
-            single_off_status="Marked as not todo",
-            batch_on_status="Marked {count} images as todo",
-            batch_off_status="Marked {count} images as not todo",
+            on_status="Marked as todo",
+            off_status="Marked as not todo",
         )
 
     def toggle_edited(self):
-        """Toggle edited flag for current image or active batch."""
+        """Toggle edited flag for the current image."""
         return self._toggle_user_flag(
             flag_attr="edited",
             date_attr="edited_date",
-            single_on_status="Marked as edited",
-            single_off_status="Marked as not edited",
-            batch_on_status="Marked {count} images as edited",
-            batch_off_status="Marked {count} images as not edited",
+            on_status="Marked as edited",
+            off_status="Marked as not edited",
         )
 
-    # Restacked is pipeline-managed (set after Helicon success), so keep it
-    # single-image and non-batch-aware.
+    # Restacked is pipeline-managed (set after Helicon success).
     def toggle_restacked(self):
         """Toggle restacked flag for current image."""
         if not self.image_files or self.current_index >= len(self.image_files):
@@ -6608,24 +6562,20 @@ class AppController(
         log.info("Toggled restacked flag to %s for %s", meta.restacked, image_path)
 
     def toggle_favorite(self):
-        """Toggle favorite flag for current image or active batch."""
+        """Toggle favorite flag for the current image."""
         return self._toggle_user_flag(
             flag_attr="favorite",
-            single_on_status="Favorited",
-            single_off_status="Unfavorited",
-            batch_on_status="Favorited {count} images",
-            batch_off_status="Unfavorited {count} images",
+            on_status="Favorited",
+            off_status="Unfavorited",
         )
 
     def toggle_stacked(self):
-        """Toggle stacked flag for current image or active batch."""
+        """Toggle stacked flag for the current image."""
         return self._toggle_user_flag(
             flag_attr="stacked",
             date_attr="stacked_date",
-            single_on_status="Marked as stacked",
-            single_off_status="Marked as not stacked",
-            batch_on_status="Marked {count} images as stacked",
-            batch_off_status="Marked {count} images as not stacked",
+            on_status="Marked as stacked",
+            off_status="Marked as not stacked",
         )
 
     def get_current_metadata(self) -> Dict:
@@ -8023,6 +7973,13 @@ class AppController(
 
     def set_rawtherapee_path(self, path):
         config.set("rawtherapee", "exe", path)
+        config.save()
+
+    def get_rawtherapee_editor_path(self):
+        return config.get("rawtherapee", "editor_exe", fallback="")
+
+    def set_rawtherapee_editor_path(self, path):
+        config.set("rawtherapee", "editor_exe", path.strip())
         config.save()
 
     def get_raw_source_dir(self):
@@ -11668,6 +11625,8 @@ class AppController(
             "crop",
             # W; RAW_WHITE_BALANCE_ACTION in controller/raw_white_balance.py
             "raw_white_balance",
+            # P; IMAGE_EDITOR_EDIT_ACTION in controller/image_editor_handoff.py
+            "image_editor_edit",
         }:
             try:
                 (
@@ -11716,6 +11675,10 @@ class AppController(
                         self.update_status_message("Undid auto adjust")
                     elif action_type == "raw_white_balance":
                         self.update_status_message("Undid RAW white balance")
+                    elif action_type == "image_editor_edit":
+                        self.update_status_message(
+                            "Undid image editor save (backup restored)"
+                        )
                     else:
                         self.update_status_message("Undid crop")
             except (FileNotFoundError, OSError, shutil.Error) as e:
@@ -12283,13 +12246,25 @@ class AppController(
             self.update_status_message("No RAW file exists for the current image.")
             return
 
-        executable = self._configured_rawtherapee_executable()
+        editor = str(config.get("rawtherapee", "editor_exe", fallback="") or "")
+        editor = os.path.expanduser(os.path.expandvars(editor.strip('" ')))
+        if editor:
+            # An editor set on its own (a RawTherapee fork, say) wins; RAW
+            # develop and W keep using the CLI in "exe".
+            if not Path(editor).is_file():
+                self.update_status_message(
+                    f"RawTherapee editor not found: {editor}. Check Settings."
+                )
+                return
+            executable = editor
+        else:
+            executable = self._configured_rawtherapee_executable()
         # Development uses the CLI binary; interactive editing needs its GUI sibling.
-        if executable:
+        if executable and not editor:
             path = Path(executable)
             if path.stem.lower() == "rawtherapee-cli":
                 executable = str(path.with_name(f"rawtherapee{path.suffix}"))
-        if not executable or not Path(executable).is_file():
+        if not editor and (not executable or not Path(executable).is_file()):
             executable = shutil.which("rawtherapee") or shutil.which("rawtherapee.exe")
         if not executable:
             self.update_status_message("RawTherapee editor not found. Check Settings.")
@@ -14456,6 +14431,11 @@ class AppController(
             radius=float(self.ui_state.brushRadius),
             hardness=float(self.ui_state.brushHardness),
             mode=STROKE_ERASE if erase else STROKE_PAINT,
+            # Stack paint and halo are capped at full strength anyway; only
+            # dodge & burn coats can build up.
+            build_up=(
+                self.ui_state.brushTool != "local" or bool(self.ui_state.brushBuildUp)
+            ),
         )
         for layer_id in layer_ids:
             mask = self.image_editor._mask_assets.setdefault(layer_id, MaskData())
@@ -14606,6 +14586,13 @@ class AppController(
     @Slot(float)
     def set_brush_hardness(self, hardness: float):
         self.ui_state.brushHardness = min(1.0, max(0.0, float(hardness)))
+
+    @Slot(bool)
+    def set_brush_build_up(self, value: bool):
+        """Dodge & burn: overlapping strokes add up, or fill to one coat."""
+        self.ui_state.brushBuildUp = bool(value)
+        config.set("core", "brush_build_up", "true" if value else "false")
+        config.save()
 
     @Slot()
     def toggle_local_overlay(self):

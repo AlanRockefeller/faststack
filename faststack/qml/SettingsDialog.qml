@@ -45,6 +45,7 @@ Window {
     property string imageEditorPath: ""
     property var imageEditorHistory: []
     property string rawtherapeePath: ""
+    property string rawtherapeeEditorPath: ""
     property string mainPhotoDir: ""
     property string rawSourceDir: ""
     property string secondaryRawSourceDir: ""
@@ -161,6 +162,7 @@ Window {
         settingsDialog.setLoaderProperty(focusStackerField, "text", settingsDialog.focusStackerPath)
         imageEditorField.editText = settingsDialog.imageEditorPath
         settingsDialog.setLoaderProperty(rawtherapeeField, "text", settingsDialog.rawtherapeePath)
+        settingsDialog.setLoaderProperty(rawtherapeeEditorField, "text", settingsDialog.rawtherapeeEditorPath)
         settingsDialog.setLoaderProperty(mainPhotoDirField, "text", settingsDialog.mainPhotoDir)
         settingsDialog.setLoaderProperty(rawSourceDirField, "text", settingsDialog.rawSourceDir)
         settingsDialog.setLoaderProperty(additionalRawSourceDirsField, "text", settingsDialog.additionalRawSourceDirs)
@@ -182,6 +184,7 @@ Window {
             settingsDialog.imageEditorPath = settingsDialog.uiStateRef.get_image_editor_path()
             settingsDialog.imageEditorHistory = settingsDialog.uiStateRef.get_image_editor_history()
             settingsDialog.rawtherapeePath = settingsDialog.uiStateRef.get_rawtherapee_path()
+            settingsDialog.rawtherapeeEditorPath = settingsDialog.uiStateRef.get_rawtherapee_editor_path()
             settingsDialog.mainPhotoDir = settingsDialog.uiStateRef.get_main_photo_dir()
             settingsDialog.rawSourceDir = settingsDialog.uiStateRef.get_raw_source_dir()
             settingsDialog.secondaryRawSourceDir = settingsDialog.uiStateRef.get_secondary_raw_source_dir()
@@ -257,6 +260,7 @@ Window {
         state.set_focus_stacker_path(settingsDialog.focusStackerPath)
         state.set_image_editor_path(settingsDialog.imageEditorPath)
         state.set_rawtherapee_path(settingsDialog.rawtherapeePath)
+        state.set_rawtherapee_editor_path(settingsDialog.rawtherapeeEditorPath)
         state.set_main_photo_dir(settingsDialog.mainPhotoDir)
         state.set_raw_source_dir(settingsDialog.rawSourceDir)
         state.set_secondary_raw_source_dir(settingsDialog.secondaryRawSourceDir)
@@ -662,7 +666,7 @@ Window {
                         }
 
                         // RawTherapee Path
-                        Label { text: "RawTherapee Path"; color: "#aaaaaa"; font.pixelSize: 12; Layout.topMargin: 5 }
+                        Label { text: "RawTherapee CLI Path (RAW develop, W)"; color: "#aaaaaa"; font.pixelSize: 12; Layout.topMargin: 5 }
                         RowLayout {
                             Layout.fillWidth: true
                             Loader {
@@ -694,6 +698,42 @@ Window {
                                 text: "✔"
                                 color: "#4ade80"
                                 visible: settingsDialog.pathIsExecutable(settingsDialog.rawtherapeePath)
+                            }
+                        }
+
+                        // RawTherapee Editor (R)
+                        Label { text: "RawTherapee Editor for R (optional; empty = GUI next to the CLI)"; color: "#aaaaaa"; font.pixelSize: 12; Layout.topMargin: 5 }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Loader {
+                                id: rawtherapeeEditorField
+                                sourceComponent: styledTextField
+                                Layout.fillWidth: true
+                                onLoaded: {
+                                    settingsDialog.setLoaderProperty(rawtherapeeEditorField, "text", settingsDialog.rawtherapeeEditorPath)
+                                    settingsDialog.connectLoaderSignal(rawtherapeeEditorField, "textEdited", function() {
+                                        settingsDialog.rawtherapeeEditorPath = settingsDialog.loaderProperty(rawtherapeeEditorField, "text", settingsDialog.rawtherapeeEditorPath)
+                                    })
+                                }
+                            }
+                            Button {
+                                id: rawtherapeeEditorBrowseButton
+                                text: "Browse"
+                                flat: true
+                                onClicked: {
+                                    var path = settingsDialog.openFileDialog(settingsDialog.loaderProperty(rawtherapeeEditorField, "text", settingsDialog.rawtherapeeEditorPath))
+                                    if (path) {
+                                        settingsDialog.rawtherapeeEditorPath = path
+                                        settingsDialog.setLoaderProperty(rawtherapeeEditorField, "text", path)
+                                    }
+                                }
+                                background: Rectangle { color: rawtherapeeEditorBrowseButton.pressed ? "#20ffffff" : "#10ffffff"; radius: 4 }
+                                contentItem: Text { text: rawtherapeeEditorBrowseButton.text; color: settingsDialog.textColor; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                            }
+                            Label {
+                                text: "✔"
+                                color: "#4ade80"
+                                visible: settingsDialog.pathIsExecutable(settingsDialog.rawtherapeeEditorPath)
                             }
                         }
 

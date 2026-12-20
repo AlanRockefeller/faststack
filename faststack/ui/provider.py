@@ -768,6 +768,7 @@ class UIState(QObject):
     is_brush_mode_changed = Signal(bool)
     brush_radius_changed = Signal(float)
     brush_hardness_changed = Signal(float)
+    brush_build_up_changed = Signal(bool)
     brush_crop_scale_changed = Signal()
     brush_pan_held_changed = Signal(bool)
     # White balance picker (the compact editor's "Pick" button)
@@ -873,6 +874,8 @@ class UIState(QObject):
         self._is_brush_mode = False
         self._brush_radius = 0.03
         self._brush_hardness = 0.5
+        # Dodge & burn: overlapping strokes add up (True) or fill to one coat.
+        self._brush_build_up = False
         self._brush_crop_scale = [1.0, 1.0]
         self._brush_pan_held = False
         # White balance picker: on while the next click on the photo sets
@@ -1565,6 +1568,14 @@ class UIState(QObject):
     @Slot(str)
     def set_rawtherapee_path(self, path):
         self.app_controller.set_rawtherapee_path(path)
+
+    @Slot(result=str)
+    def get_rawtherapee_editor_path(self):
+        return self.app_controller.get_rawtherapee_editor_path()
+
+    @Slot(str)
+    def set_rawtherapee_editor_path(self, path):
+        self.app_controller.set_rawtherapee_editor_path(path)
 
     @Slot(result=str)
     def get_raw_source_dir(self):
@@ -2552,6 +2563,17 @@ class UIState(QObject):
         if self._brush_hardness != new_value:
             self._brush_hardness = new_value
             self.brush_hardness_changed.emit(new_value)
+
+    @Property(bool, notify=brush_build_up_changed)
+    def brushBuildUp(self) -> bool:
+        return self._brush_build_up
+
+    @brushBuildUp.setter
+    def brushBuildUp(self, new_value: bool):
+        new_value = bool(new_value)
+        if self._brush_build_up != new_value:
+            self._brush_build_up = new_value
+            self.brush_build_up_changed.emit(new_value)
 
     @Property("QVariantList", notify=brush_crop_scale_changed)
     def brushCropScale(self) -> list:
