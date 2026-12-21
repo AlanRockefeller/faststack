@@ -14092,28 +14092,35 @@ class AppController(
         self._show_raw_mode_arrival(self.current_index)
 
     def _show_raw_mode_arrival(self, index: int) -> None:
-        """A JPG photo that opens in RAW mode: say so (what is edited is not
-        the JPG on disk) and, with the editor closed (nothing else loads it),
-        render the RAW for the loupe."""
-        img = self.image_files[index]
-        if (
-            self.current_edit_source_mode != "raw"
-            or img.path.suffix.lower() not in JPG_EXTENSIONS
-        ):
+        """A photo that opens in RAW mode: with the editor closed (nothing
+        else loads it), render the RAW for the loupe. A JPG photo also says so
+        (what is edited is not the JPG on disk). A RAW-only photo is rendered
+        once it has a develop; an undeveloped one keeps its own preview
+        (arriving never starts RawTherapee)."""
+        if self.current_edit_source_mode != "raw":
             return
-        self.update_status_message(
-            "Editing the RAW (Actions > Edit JPG for the JPG).", timeout=3000
-        )
+        suffix = self.image_files[index].path.suffix.lower()
+        raw_only = suffix not in JPG_EXTENSIONS
+        if raw_only and suffix not in RAW_EXTENSIONS:
+            return
+        if not raw_only:
+            self.update_status_message(
+                "Editing the RAW (Actions > Edit JPG for the JPG).", timeout=3000
+            )
         if not self.ui_state.isEditorOpen:
-            self._schedule_raw_arrival_load(index)
+            self._schedule_raw_arrival_load(index, needs_develop_check=raw_only)
 
     # Arrowing through photos only loads the one you stop on.
     _RAW_ARRIVAL_LOAD_DELAY_MS = 200
 
-    def _schedule_raw_arrival_load(self, index: int) -> None:
+    def _schedule_raw_arrival_load(
+        self, index: int, *, needs_develop_check: bool = False
+    ) -> None:
         """A photo that opened in RAW mode with the editor closed loads its
         develop in the background (debounced), so the loupe shows the RAW's
-        render instead of the JPG. The compact editor loads it itself."""
+        render instead of the JPG. The compact editor loads it itself.
+        needs_develop_check: load only if the develop exists (a RAW-only
+        photo, whose load would otherwise develop it)."""
         self._raw_arrival_load_token += 1
         token = self._raw_arrival_load_token
 
@@ -14124,6 +14131,10 @@ class AppController(
                 or self.current_index != index
                 or self.current_edit_source_mode != "raw"
                 or self.ui_state.isEditorOpen
+            ):
+                return
+            if needs_develop_check and not self.is_valid_raw_scene(
+                self.image_files[index].raw_scene_path
             ):
                 return
             self.load_image_for_editing_preview()
