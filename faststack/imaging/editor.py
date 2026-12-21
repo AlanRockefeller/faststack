@@ -2549,6 +2549,14 @@ class ImageEditor:
                         srgb_u8=srgb_u8_stride,  # Source (Pre-Edit) State
                         pre_exposure_linear=pre_exposure_linear_stride,
                     )
+                    if scene_look is not None:
+                        # Light above display white in a scene develop is
+                        # headroom the RAW kept, not source clipping.
+                        analysis_state = {
+                            **analysis_state,
+                            "clipped_pct": 0.0,
+                            "source_clipped_pct": 0.0,
+                        }
 
                     cached_analysis_shape = arr.shape[:2]
                     with self._lock:
@@ -3647,15 +3655,16 @@ class ImageEditor:
             # Scene develop: its linear light, sRGB-encoded (white balance
             # acts on that light, before the look). Light above 1.0 is
             # highlight detail the RAW kept, not clipping: scale the spot down
-            # (white balance uses only its colour ratios).
+            # (white balance uses only its colour ratios), to 0.9: sRGB 243,
+            # under the picker's clipping cut (250).
             finite = pixels[np.isfinite(pixels).all(axis=1)]
             # A high percentile, not the maximum: one specular pixel must not
             # push the rest towards black (it is left out as clipped instead).
             peak = (
                 float(np.percentile(finite.max(axis=1), 98)) if finite.size else 0.0
             )
-            if peak > 0.98:
-                pixels = pixels * np.float32(0.98 / peak)
+            if peak > 0.9:
+                pixels = pixels * np.float32(0.9 / peak)
             pixels = srgb_encode_extended(np.clip(pixels, 0.0, 1.0))
         return pixels
 

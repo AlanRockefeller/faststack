@@ -48,7 +48,15 @@ _FIT_LONG_EDGE = 1200
 # colour-opposed highlight reconstruction so blown channels get plausible
 # values above 1.0 instead of a flat cap. The DCP look table is perceptual
 # (it bends values as well as hues), so it is off to keep the data linear.
-SCENE_PROFILE = """[Exposure]
+# Crop and resize are off whatever the user's profile or arguments say: the
+# develop is the RAW's whole frame at full size, trimmed to the camera JPG's.
+SCENE_PROFILE = """[Crop]
+Enabled=false
+
+[Resize]
+Enabled=false
+
+[Exposure]
 Auto=false
 Compensation=0
 Brightness=0

@@ -880,7 +880,7 @@ Window {
                       "• <i>Brush dodge &amp; burn on top</i> (or <i>New strokes</i>) goes back to ordinary dodge &amp; burn; click the Background layer to change it again.<br><br>" +
                       "<b>Painting</b><br>" +
                       "• Left-drag: paint one coat<br>" +
-                      "• Paint over the same spot again to build it up (2 coats = twice the recipe)<br>" +
+                      "• Painting over the same spot again adds nothing: strokes fill to one coat. With <i>Build up</i> on, each stroke adds a coat (2 coats = twice the recipe)<br>" +
                       "• Right-drag or Alt+drag: erase from the selected / last-painted layer<br>" +
                       "• Hardness: how soft the brush edge is (inner ring on the cursor = full strength)<br><br>" +
                       "<b>Keys</b><br>" +

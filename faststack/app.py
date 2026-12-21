@@ -117,7 +117,10 @@ from faststack.inat.providers import (
     ObservationThumbProvider,
     TileImageProvider,
 )
-from faststack.io.executable_validator import validate_executable_path
+from faststack.io.executable_validator import (
+    resolve_app_bundle,
+    validate_executable_path,
+)
 from faststack.io.utils import normalize_path_key, resolve_configured_path
 from faststack.imaging.cache import (
     ByteLRUCache,
@@ -1478,7 +1481,11 @@ class AppController(
                     current_key and current_key in self._saving_keys
                 )
                 keep_preview = (
-                    save_in_progress or self._is_current_live_edit_session_dirty()
+                    save_in_progress
+                    or self._is_current_live_edit_session_dirty()
+                    # RAW mode: the loupe shows this render (the decoded file
+                    # is the JPG), so the develop stays loaded.
+                    or self._loupe_shows_scene_render()
                 )
                 if save_in_progress:
                     log.debug(
@@ -1486,7 +1493,10 @@ class AppController(
                         current_key,
                     )
                 elif keep_preview:
-                    log.debug("Editor closed with unsaved live edits; keeping preview")
+                    log.debug(
+                        "Editor closed with unsaved live edits or the RAW on "
+                        "screen; keeping preview"
+                    )
                 else:
                     log.debug("Editor closed with a clean session; releasing buffers")
                     self.image_editor.clear()
@@ -12320,6 +12330,8 @@ class AppController(
 
         editor = str(config.get("rawtherapee", "editor_exe", fallback="") or "")
         editor = os.path.expanduser(os.path.expandvars(editor.strip('" ')))
+        # A macOS .app picked in Settings is its bundle directory.
+        editor = resolve_app_bundle(editor)
         if editor:
             # An editor set on its own (a RawTherapee fork, say) wins; RAW
             # develop and W keep using the CLI in "exe".
@@ -18363,10 +18375,8 @@ class AppController(
 
         image_file = self.image_files[index]
         filepath = str(image_file.path)
-        if (
-            image_file.raw_pair is None
-            and image_file.path.suffix.lower() in RAW_EXTENSIONS
-        ):
+        suffix = image_file.path.suffix.lower()
+        if suffix in RAW_EXTENSIONS and suffix not in JPG_EXTENSIONS:
             # A RAW-only photo is edited through its RAW develop, which is
             # never written; its edits save to the developed JPG from the
             # editor. Batch auto levels leaves it alone.

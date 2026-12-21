@@ -657,16 +657,54 @@ class SavePipelineMixin:
 
     def _leave_seeded_raw_geometry_unsaved(self) -> None:
         """After the editor session was set up: a RAW session seeded with the
-        JPG's crop is not saved yet (the developed JPG does not have it), so
-        leaving the photo or saving writes it."""
-        if not getattr(self, "_raw_geometry_seeded", False):
-            return
+        JPG's crop is not saved yet (the developed JPG does not have it), and
+        nor is one whose RAW was developed again after its developed JPG was
+        written (Re-develop RAW, finished after leaving the photo). Leaving
+        the photo or saving writes the developed JPG."""
+        seeded = getattr(self, "_raw_geometry_seeded", False)
         self._raw_geometry_seeded = False
+        if seeded:
+            message = "Editing the RAW, with the JPG's crop."
+        elif self._developed_jpg_predates_scene():
+            message = (
+                "The RAW was developed again: its edits are saved to the "
+                "developed JPG when you leave the photo or save."
+            )
+        else:
+            return
         with self.image_editor._lock:
             self.image_editor._edits_rev += 1
-        self.update_status_message(
-            "Editing the RAW, with the JPG's crop.", timeout=4000
-        )
+        self.update_status_message(message, timeout=4000)
+
+    def _developed_jpg_predates_scene(self) -> bool:
+        """RAW mode with saved RAW edits last written to the developed JPG
+        before the develop they replay on was made. Told by the recipe's save
+        time, not the JPG's: a save keeps the file times it replaces."""
+        editor = self.image_editor
+        if (
+            self.current_edit_source_mode != "raw"
+            or not getattr(editor, "is_scene_source", False)
+            or not editor.current_filepath
+            or not 0 <= self.current_index < len(self.image_files)
+        ):
+            return False
+        scene = Path(editor.current_filepath)
+        metadata_path = self._raw_recipe_metadata_path(scene)
+        if (
+            metadata_path is None
+            or not self._current_live_session_has_meaningful_edits()
+        ):
+            return False
+        saved = self._saved_recipe_time(Path(metadata_path), raw=True)
+        if not saved:
+            return False
+        try:
+            saved_ts = datetime.fromisoformat(saved).timestamp()
+            # saved_at has whole seconds: a save in the develop's own second
+            # is not older than it.
+            return scene.stat().st_mtime - saved_ts > 1.0
+        except (OSError, ValueError):
+            return False
 
     def _loupe_shows_scene_render(self) -> bool:
         """RAW mode: the loupe shows the editor's render of the scene develop,
@@ -1118,6 +1156,13 @@ class SavePipelineMixin:
                     if save_image_path is not None
                     and raw_recipe is not None
                     and self._key(raw_recipe) != self._key(save_image_path)
+                    else None
+                ),
+                # Every RAW mode save's photo, to stay on after the save (a
+                # RAW-only photo's developed JPG is a photo of its own).
+                "save_raw_photo_path": (
+                    str(save_image_path)
+                    if save_image_path is not None and raw_recipe is not None
                     else None
                 ),
                 "started_from_restore_override": started_from_restore_override,
@@ -1714,7 +1759,10 @@ class SavePipelineMixin:
                             "background save replaced the live editor session",
                             clear_editor=False,
                         )
-                        self.image_editor.clear()
+                        if not self._loupe_shows_scene_render():
+                            # (RAW mode keeps the develop and its render: the
+                            # loupe shows it, and it is what was just saved.)
+                            self.image_editor.clear()
 
                     # Also clear variant override if we started from one
                     if save_result.get("started_from_restore_override"):
@@ -1797,7 +1845,9 @@ class SavePipelineMixin:
                 # Only the saved file's pixels changed; invalidate it alone
                 # instead of clearing the whole decode cache.
                 self._reindex_after_save(
-                    save_result.get("save_image_path") or saved_path
+                    save_result.get("save_image_path")
+                    or save_result.get("save_raw_photo_path")
+                    or saved_path
                 )
                 self._invalidate_decoded_path(saved_path, force=True)
                 self.prefetcher.update_prefetch(self.current_index)
