@@ -14,6 +14,7 @@ place; RAW mode saves its edits to <stem>-developed.jpg.
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -239,6 +240,26 @@ def _fit_size(width: int, height: int) -> tuple[int, int]:
     return max(16, round(width * scale)), max(16, round(height * scale))
 
 
+def _reference_in_srgb(img: Image.Image, icc: Optional[bytes]) -> Image.Image:
+    """img (RGB) in sRGB: converted from an embedded profile that is not
+    sRGB (Adobe RGB, say), so the look is fitted to the colours the JPG
+    shows. Without a profile it is taken as sRGB, as the loupe does."""
+    if not icc:
+        return img
+    try:
+        from PIL import ImageCms
+
+        source = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+        if "srgb" in (ImageCms.getProfileDescription(source) or "").lower():
+            return img
+        return ImageCms.profileToProfile(
+            img, source, ImageCms.createProfile("sRGB"), outputMode="RGB"
+        )
+    except Exception as e:  # unreadable profile: the codes as they are
+        log.warning("Could not convert the reference to sRGB (%s); using it as is", e)
+        return img
+
+
 def _load_reference_rgb(path: Path) -> np.ndarray:
     """A JPG or TIFF reference as displayed, sRGB codes in [0, 1]."""
     path = Path(path)
@@ -253,7 +274,9 @@ def _load_reference_rgb(path: Path) -> np.ndarray:
             return data.astype(np.float32) / 255.0
         return np.clip(data.astype(np.float32), 0.0, 1.0)
     with Image.open(path) as img:
+        icc = img.info.get("icc_profile")
         upright = ImageOps.exif_transpose(img).convert("RGB")
+        upright = _reference_in_srgb(upright, icc)
         return np.asarray(upright, dtype=np.float32) / 255.0
 
 
