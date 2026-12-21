@@ -49,6 +49,9 @@ def is_photocraft_editor(editor_path: str) -> bool:
 # Undo entry for a JPG the image editor saved over; app.py restores its backup.
 IMAGE_EDITOR_EDIT_ACTION = "image_editor_edit"
 
+# _track_photoshop_handoff's default: fingerprint the JPG when it is called.
+_SAMPLE_NOW = object()
+
 
 @dataclass
 class PhotoshopHandoffState:
@@ -172,14 +175,21 @@ class ImageEditorHandoffMixin:
         backup_path: Optional[Path] = None,
         metadata_path: Optional[Path] = None,
         metadata_before: Optional[dict] = None,
+        baseline_fingerprint: Any = _SAMPLE_NOW,
     ) -> None:
-        """Remember the JPG that Photoshop is expected to overwrite."""
+        """Remember the JPG that Photoshop is expected to overwrite.
+
+        baseline_fingerprint: the JPG as sampled before the editor was
+        started (an editor that saves at once must not match it; None: there
+        was no JPG); sampled now when not given."""
         key = self._key(jpg_path)
         if not key:
             return
+        if baseline_fingerprint is _SAMPLE_NOW:
+            baseline_fingerprint = self._file_state_fingerprint(jpg_path)
         self._photoshop_handoffs[key] = PhotoshopHandoffState(
             jpg_path=jpg_path,
-            baseline_fingerprint=self._file_state_fingerprint(jpg_path),
+            baseline_fingerprint=baseline_fingerprint,
             launched_at=time.monotonic(),
             backup_path=backup_path,
             metadata_path=metadata_path,
@@ -757,6 +767,10 @@ class ImageEditorHandoffMixin:
             # Convert to string but keep it as a list element (not shell-interpolated)
             command.append(str(current_image_path.resolve()))
 
+            # The JPG as the backup has it, sampled before the editor can
+            # write: a save that lands before the handoff is tracked still
+            # differs from it, so Ctrl+Z is offered for it.
+            baseline = self._file_state_fingerprint(jpg_path)
             # SECURITY: launch_with_relayed_output never uses a shell (user
             # input stays a plain argv). The editor's output is relayed as
             # "[<editor>]" lines and it keeps running if FastStack exits first.
@@ -775,6 +789,7 @@ class ImageEditorHandoffMixin:
                 backup_path=backup_path,
                 metadata_path=image_file.path if backup_path else None,
                 metadata_before=metadata_before,
+                baseline_fingerprint=baseline,
             )
             self._track_exif_restore(jpg_path, current_image_path)
             retired_pending_saves = self._retire_pending_saves_for_photoshop(
