@@ -438,6 +438,8 @@ class DepthSelectMixin:
             base = editor.float_image
             if base is None or cancelled():
                 return None
+            # A RAW scene develop is linear light: estimate on its rendering.
+            base = editor.display_rgb_for_analysis(base)
             return compute_depth_map(
                 base, ai_depth.get_estimator().estimate, cancelled=cancelled
             )

@@ -125,7 +125,7 @@ def _write_worker_output(cmd, contents=b"tiff"):
     Path(cmd[cmd.index("-o") + 1]).write_bytes(contents)
 
 
-def test_success_is_queued_to_controller_thread_and_loads_current(qt_app, tmp_path):
+def test_success_is_queued_to_controller_thread(qt_app, tmp_path):
     jpg = tmp_path / "image.jpg"
     raw = tmp_path / "image.CR2"
     jpg.write_bytes(b"jpg")
@@ -152,7 +152,9 @@ def test_success_is_queued_to_controller_thread_and_loads_current(qt_app, tmp_pa
         _wait_for_completion(controller)
 
     assert controller.status_messages[-1] == "RAW Development complete."
-    controller.load_image_for_editing.assert_called_once()
+    # The hand-over TIFF is the image editor's (P), not RAW mode's source:
+    # without a pending hand-over its completion only reports.
+    controller.load_image_for_editing.assert_not_called()
     assert len(emissions) == 1
     assert emissions[0].success is True
     assert handler_threads[-1] == main_thread

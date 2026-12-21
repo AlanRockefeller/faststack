@@ -388,11 +388,11 @@ Window {
                     spacing: 8
 
                     Button {
-                        text: (imageEditorDialog.uiStateRef && imageEditorDialog.uiStateRef.isRawDeveloping) ? "Developing RAW..." : ((imageEditorDialog.uiStateRef && imageEditorDialog.uiStateRef.isRawActive && imageEditorDialog.uiStateRef.hasWorkingTif) ? "RAW Loaded" : (imageEditorDialog.uiStateRef && imageEditorDialog.uiStateRef.hasWorkingTif ? "Load RAW" : "Develop RAW"))
+                        text: (imageEditorDialog.uiStateRef && imageEditorDialog.uiStateRef.isRawDeveloping) ? "Developing RAW..." : ((imageEditorDialog.uiStateRef && imageEditorDialog.uiStateRef.isRawActive && imageEditorDialog.uiStateRef.hasRawDevelop) ? "RAW Loaded" : (imageEditorDialog.uiStateRef && imageEditorDialog.uiStateRef.hasRawDevelop ? "Load RAW" : "Develop RAW"))
                         Layout.fillWidth: true
                         Layout.preferredHeight: imageEditorDialog.secondaryButtonHeight
                         font.pixelSize: 12
-                        enabled: imageEditorDialog.uiStateRef ? (!imageEditorDialog.uiStateRef.isRawDeveloping && !(imageEditorDialog.uiStateRef.isRawActive && imageEditorDialog.uiStateRef.hasWorkingTif)) : false
+                        enabled: imageEditorDialog.uiStateRef ? (!imageEditorDialog.uiStateRef.isRawDeveloping && !(imageEditorDialog.uiStateRef.isRawActive && imageEditorDialog.uiStateRef.hasRawDevelop)) : false
                         onClicked: {
                             if (imageEditorDialog.uiStateRef) imageEditorDialog.uiStateRef.enableRawEditing()
                             imageEditorDialog.updatePulse++

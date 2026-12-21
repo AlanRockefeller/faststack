@@ -34,7 +34,10 @@ def _linear_to_srgb(x: np.ndarray) -> np.ndarray:
 # np.where + power versions above cost ~60ms per megapixel-scale call; the
 # quantized lookups below are ~3x faster. 65536 entries keeps the worst-case
 # round-trip error under 0.03 of one u8 step, far below the 8-bit
-# quantization every render goes through afterwards. Keep the exact versions
+# quantization every render goes through afterwards. The linear -> sRGB
+# table is indexed by the square root of its input, so its entries crowd
+# into the shadows where sRGB is steepest: evenly spaced in linear light it
+# merged most deep-shadow levels of a 16-bit output. Keep the exact versions
 # for tiny inputs where exactness is free (e.g. building 256-entry save LUTs).
 _TRANSFER_LUT_SIZE = 65536
 # Headroom shoulder caps linear values at 1.0 + max_overshoot (0.05); leave
@@ -73,23 +76,23 @@ def _linear_to_srgb_fast(x: np.ndarray) -> np.ndarray:
 
     Covers [0, 1.06]; inputs above that clamp to the last entry, which is
     indistinguishable from the exact version after the caller clips display
-    output to [0, 1].
+    output to [0, 1]. Negative inputs map to 0.
     """
     global _linear_to_srgb_lut
     lut = _linear_to_srgb_lut
     if lut is None:
-        xs = np.linspace(
-            0.0, _LINEAR_TO_SRGB_DOMAIN, _TRANSFER_LUT_SIZE, dtype=np.float64
+        roots = np.linspace(0.0, 1.0, _TRANSFER_LUT_SIZE, dtype=np.float64)
+        lut = _linear_to_srgb(roots * roots * _LINEAR_TO_SRGB_DOMAIN).astype(
+            np.float32
         )
-        lut = _linear_to_srgb(xs).astype(np.float32)
         _linear_to_srgb_lut = lut
-    idx = np.clip(
-        x * np.float32((_TRANSFER_LUT_SIZE - 1) / _LINEAR_TO_SRGB_DOMAIN)
-        + np.float32(0.5),
-        0,
-        _TRANSFER_LUT_SIZE - 1,
-    ).astype(np.uint16)
-    return lut[idx]
+    scaled = np.maximum(x, np.float32(0.0))
+    scaled *= np.float32(1.0 / _LINEAR_TO_SRGB_DOMAIN)
+    np.sqrt(scaled, out=scaled)
+    scaled *= np.float32(_TRANSFER_LUT_SIZE - 1)
+    scaled += np.float32(0.5)
+    np.minimum(scaled, np.float32(_TRANSFER_LUT_SIZE - 1), out=scaled)
+    return lut[scaled.astype(np.uint16)]
 
 
 def _srgb_u8_exact_to_linear(x: np.ndarray) -> np.ndarray:

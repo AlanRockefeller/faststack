@@ -1226,6 +1226,16 @@ class UIState(QObject):
             return False
         return files[idx].has_working_tif
 
+    @Property(bool, notify=metadataChanged)
+    def hasRawDevelop(self):
+        """True when the current photo's RAW has a scene develop (RAW mode's
+        <stem>-linear.tif)."""
+        files = self.app_controller.image_files
+        idx = self.app_controller.current_index
+        if not files or not (0 <= idx < len(files)):
+            return False
+        return files[idx].has_raw_scene
+
     @Slot()
     def enableRawEditing(self):
         """Switches to RAW editing mode."""
@@ -1252,7 +1262,7 @@ class UIState(QObject):
 
     @Slot()
     def developRaw(self):
-        # Legacy support
+        """Develop RAW / Re-develop RAW (actions menu)."""
         self.app_controller.develop_raw_for_current_image()
 
     @Property(str, notify=stackSummaryChanged)
@@ -1276,10 +1286,21 @@ class UIState(QObject):
 
         if self.app_controller.current_edit_source_mode == "raw":
             if self.isRawDeveloping:
-                return "Editing: RAW (developing working .tif...)"
-            if self.hasWorkingTif:
-                return "Editing: RAW (writes working .tif + creates -developed.jpg; original JPG untouched)"
+                return "Editing: RAW (developing...)"
+            if self.hasRawDevelop:
+                return "Editing: RAW (saves -developed.jpg; the RAW develop and the original JPG are untouched)"
             return "Editing: RAW selected (develop RAW before saving)"
+        controller = self.app_controller
+        files = controller.image_files
+        idx = controller.current_index
+        if (
+            self.isRawDeveloping
+            and files
+            and 0 <= idx < len(files)
+            and getattr(controller, "_pending_raw_switch_key", None)
+            == controller._key(files[idx].path)
+        ):
+            return "Editing: JPEG (will overwrite JPG; switches to the RAW when it is developed)"
         return "Editing: JPEG (will overwrite JPG)"
 
     @Property(str, notify=statusMessageChanged)

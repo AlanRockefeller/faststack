@@ -58,8 +58,11 @@ _RAW_READ_BYTES = 1024 * 1024  # cameras write their EXIF near the start
 _JPEG_EXTENSIONS = {".jpg", ".jpeg", ".jpe"}
 SOURCE_EXTENSIONS = RAW_EXTENSIONS | _JPEG_EXTENSIONS | {".tif", ".tiff"}
 _MAX_SIBLINGS = 8
-# "-backup", "-backup2", "-backup-1", "-working": copies FastStack keeps.
-_DERIVED_SUFFIX_RE = re.compile(r"-(?:backup(?:-?\d+)?|working)$", re.IGNORECASE)
+# "-backup", "-backup2", "-backup-1", "-working", "-linear": copies FastStack
+# keeps.
+_DERIVED_SUFFIX_RE = re.compile(
+    r"-(?:backup(?:-?\d+)?|working|linear)$", re.IGNORECASE
+)
 _MAX_APP1_PAYLOAD = 65533  # a JPEG segment's length field counts itself
 
 

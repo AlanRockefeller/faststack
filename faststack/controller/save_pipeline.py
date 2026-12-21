@@ -25,6 +25,10 @@ from PySide6.QtCore import (
 from faststack.imaging.cache import (
     build_cache_key,
 )
+from faststack.imaging import raw_scene
+from faststack.imaging.editor import fit_scale_in_box
+from faststack.io.indexer import JPG_EXTENSIONS
+from faststack.imaging.optional_deps import get_cv2
 from faststack.imaging.stack_paint import (
     stack_layers,
 )
@@ -220,23 +224,112 @@ class SavePipelineMixin:
         except Exception:
             log.exception("Failed to write pending edit state for %s", metadata_path)
 
+    def _raw_recipe_metadata_path(self, active_path: Optional[Path]) -> Optional[Path]:
+        """Sidecar entry of a RAW mode recipe (active_path the current photo's
+        scene develop), else None.
+
+        A photo with a JPG keeps the JPG's recipe in its own entry, so the RAW
+        one goes in the developed JPG's entry. A RAW-only photo has no JPG
+        recipe, and its developed JPG is listed as a photo of its own (whose
+        entry a JPEG edit of it uses): its RAW recipe stays in its own entry.
+        """
+        raw_output = self._raw_scene_output_for(active_path)
+        if raw_output is None:
+            return None
+        photo = self.image_files[self.current_index].path
+        if photo.suffix.lower() in JPG_EXTENSIONS:
+            return raw_output
+        return photo
+
+    def _pending_request_dict_key(self, context: dict[str, Any]) -> Optional[str]:
+        """Key a save request is remembered under: the photo's, or for a RAW
+        mode save the developed JPG's (its own recipe slot), so a JPEG save
+        and a RAW save of one photo never replace each other."""
+        metadata_path = context.get("save_metadata_path")
+        if context.get("save_image_path") and metadata_path:
+            try:
+                return self._key(Path(metadata_path))
+            except (OSError, TypeError, ValueError):
+                pass
+        return context.get("save_image_key")
+
     def _remember_pending_edit_save_request(self, request: dict[str, Any]) -> None:
-        save_image_key = request.get("context", {}).get("save_image_key")
-        if save_image_key:
-            self._pending_edit_save_requests[save_image_key] = request
+        request_key = self._pending_request_dict_key(request.get("context", {}))
+        if request_key:
+            self._pending_edit_save_requests[request_key] = request
 
     def _forget_pending_edit_save_request(
         self, save_image_key: Optional[str], request_id: Optional[str]
     ) -> None:
-        if not save_image_key or not request_id:
+        """Forget the request with request_id (looked for under save_image_key
+        first, then under every key: RAW mode requests use their own)."""
+        if not request_id:
             return
-        request = self._pending_edit_save_requests.get(save_image_key)
-        if request is None:
-            return
-        if request.get("context", {}).get("save_request_id") == request_id:
-            self._pending_edit_save_requests.pop(save_image_key, None)
+        candidates = [save_image_key] if save_image_key else []
+        candidates += [
+            key for key in list(self._pending_edit_save_requests) if key != save_image_key
+        ]
+        for key in candidates:
+            request = self._pending_edit_save_requests.get(key)
+            if (
+                request is not None
+                and request.get("context", {}).get("save_request_id") == request_id
+            ):
+                self._pending_edit_save_requests.pop(key, None)
+                return
+
+    def _raw_scene_output_for(self, active_path: Optional[Path]) -> Optional[Path]:
+        """RAW mode: the developed JPG that edits of active_path are saved to
+        when active_path is the current photo's scene develop, else None.
+
+        Its sidecar entry (the developed JPG's own key) holds the RAW recipe,
+        so the JPG's recipe in the photo's entry is never replaced by it.
+        """
+        if active_path is None or not 0 <= self.current_index < len(self.image_files):
+            return None
+        image_file = self.image_files[self.current_index]
+        try:
+            if self._key(Path(active_path)) != self._key(image_file.raw_scene_path):
+                return None
+        except (OSError, TypeError, ValueError):
+            return None
+        return image_file.developed_jpg_path
+
+    def _recipe_source_fits_mode(
+        self,
+        edit_state: dict[str, Any],
+        active_path: Path,
+        raw_output: Optional[Path],
+    ) -> bool:
+        """A RAW recipe (its source a scene develop) is only replayed in RAW
+        mode, and RAW mode only replays RAW recipes. They meet when a RAW-only
+        photo's developed JPG is opened as a JPG: it shares the recipe's
+        sidecar entry."""
+        source = edit_state.get("source_path")
+        if not source:
+            return raw_output is None
+        try:
+            source_path = Path(source)
+            if not source_path.is_absolute():
+                source_path = self.image_dir / source_path
+            if raw_output is not None:
+                return self._key(source_path) == self._key(active_path)
+            return not source_path.name.lower().endswith(raw_scene.SCENE_SUFFIX)
+        except (OSError, TypeError, ValueError):
+            return False
+
+    def _pending_request_key(self, metadata_path: Path) -> Optional[str]:
+        """Key of _pending_edit_save_requests for the recipe entry at
+        metadata_path (see _pending_request_dict_key)."""
+        try:
+            return self._key(metadata_path)
+        except (OSError, TypeError, ValueError):
+            return None
 
     def _pending_edit_metadata_path(self, fallback: Optional[Path]) -> Optional[Path]:
+        raw_recipe = self._raw_recipe_metadata_path(fallback)
+        if raw_recipe is not None:
+            return raw_recipe
         if 0 <= self.current_index < len(self.image_files):
             return self.image_files[self.current_index].path
         return fallback
@@ -295,6 +388,7 @@ class SavePipelineMixin:
             return False
 
         restored_source = np.array(source_arr, dtype=np.float32, copy=True)
+        bit_depth = int(snapshot.get("bit_depth") or self.image_editor.bit_depth)
         restored_original = self._float_source_to_pil(restored_source)
         main_exif = snapshot.get("main_exif")
         if main_exif:
@@ -303,13 +397,31 @@ class SavePipelineMixin:
         if source_icc_bytes:
             restored_original.info["icc_profile"] = source_icc_bytes
 
-        thumb = restored_original.copy()
-        thumb.thumbnail(self.image_editor.preview_master_box)
         # Editor preview masters stay in source space. The display-only ICC or
         # saturation transform is applied after edits during preview rendering.
-        preview_u8 = np.asarray(thumb.convert("RGB"), dtype=np.uint8)
-        restored_preview = preview_u8.astype(np.float32)
-        restored_preview *= np.float32(1.0 / 255.0)
+        cv2 = get_cv2()
+        if bit_depth != 8 and cv2 is not None:
+            # From the float source: an 8-bit thumbnail would throw away the
+            # depth (and a scene develop's values above 1.0).
+            h, w = restored_source.shape[:2]
+            scale = fit_scale_in_box(w, h, self.image_editor.preview_master_box)
+            if scale < 1.0:
+                restored_preview = np.ascontiguousarray(
+                    cv2.resize(
+                        restored_source,
+                        (max(1, round(w * scale)), max(1, round(h * scale))),
+                        interpolation=cv2.INTER_AREA,
+                    ),
+                    dtype=np.float32,
+                )
+            else:
+                restored_preview = restored_source.copy()
+        else:
+            thumb = restored_original.copy()
+            thumb.thumbnail(self.image_editor.preview_master_box)
+            preview_u8 = np.asarray(thumb.convert("RGB"), dtype=np.uint8)
+            restored_preview = preview_u8.astype(np.float32)
+            restored_preview *= np.float32(1.0 / 255.0)
 
         with self.image_editor._lock:
             self.image_editor.current_filepath = Path(
@@ -323,9 +435,7 @@ class SavePipelineMixin:
             self.image_editor.original_image = restored_original
             self.image_editor.float_image = restored_source
             self.image_editor.float_preview = restored_preview
-            self.image_editor.bit_depth = int(
-                snapshot.get("bit_depth") or self.image_editor.bit_depth
-            )
+            self.image_editor.bit_depth = bit_depth
             self.image_editor.current_mtime = float(
                 snapshot.get("current_mtime") or self.image_editor.current_mtime
             )
@@ -345,9 +455,10 @@ class SavePipelineMixin:
             metadata_key = self._key(metadata_path)
         except (OSError, TypeError, ValueError):
             metadata_key = None
+        request_key = self._pending_request_key(metadata_path)
         request = (
-            self._pending_edit_save_requests.get(metadata_key)
-            if metadata_key is not None
+            self._pending_edit_save_requests.get(request_key)
+            if request_key is not None
             else None
         )
         if request is not None:
@@ -372,20 +483,29 @@ class SavePipelineMixin:
         if edit_state.get("status") not in ("pending_save", "saved"):
             return None
 
+        # RAW mode saves a scene develop's edits to the developed JPG.
+        raw_output = self._raw_scene_output_for(active_path)
+        expected_target = raw_output or active_path
+        if not self._recipe_source_fits_mode(edit_state, active_path, raw_output):
+            return None
         target_path = edit_state.get("target_path")
         if target_path:
             try:
-                if self._key(Path(target_path)) != self._key(active_path):
+                if self._key(Path(target_path)) != self._key(expected_target):
                     return None
             except (OSError, TypeError, ValueError):
                 return None
-        if not self._edit_state_has_replayable_source(edit_state, active_path):
+        if not self._edit_state_has_replayable_source(edit_state, expected_target):
             log.info(
                 "Ignoring edit state with non-replayable source for %s",
                 active_path,
             )
             return None
-        if not self._saved_edit_state_matches_target(edit_state, active_path):
+        if raw_output is None and not self._saved_edit_state_matches_target(
+            edit_state, expected_target
+        ):
+            # (RAW mode always renders from the unchanged scene develop: a
+            # developed JPG deleted or changed elsewhere keeps its recipe.)
             log.info(
                 "Ignoring saved edit state for %s: the file changed after "
                 "FastStack saved it (external editor?)",
@@ -398,12 +518,9 @@ class SavePipelineMixin:
         metadata_path = self._pending_edit_metadata_path(active_path)
         request = None
         if metadata_path is not None:
-            try:
-                metadata_key = self._key(metadata_path)
-            except (OSError, TypeError, ValueError):
-                metadata_key = None
-            if metadata_key is not None:
-                request = self._pending_edit_save_requests.get(metadata_key)
+            request_key = self._pending_request_key(metadata_path)
+            if request_key is not None:
+                request = self._pending_edit_save_requests.get(request_key)
         if request is not None:
             snapshot_path = request.get("snapshot", {}).get("filepath_snapshot")
             if snapshot_path:
@@ -413,7 +530,10 @@ class SavePipelineMixin:
                 except (OSError, TypeError, ValueError):
                     request = None
 
-        if request is not None:
+        if request is not None and self._raw_scene_output_for(active_path) is None:
+            # A JPEG save may already have replaced the file on disk; the
+            # request holds the pixels it started from. (A scene develop is
+            # never written by a save: what was loaded is the source.)
             self._restore_source_buffer_from_pending_request(request, active_path)
 
         edit_state = self._get_pending_edit_state_for_loaded_path(active_path)
@@ -758,10 +878,42 @@ class SavePipelineMixin:
             return None
 
         save_target_path = self._get_save_target_path_for_current_view()
+        # RAW mode: a scene develop is never written; its edits are saved to
+        # the developed JPG, with no -backup copy (the edits replay from the
+        # unchanged develop).
+        # (Whatever the mode says: the editor holding the photo's scene
+        # develop is RAW mode, and the develop must never be written.)
+        raw_output = (
+            self._raw_scene_output_for(self.image_editor.current_filepath)
+            if not self.view_override_path
+            else None
+        )
+        if raw_output is not None:
+            save_target_path = raw_output
         raw_target = save_target_path or self.image_editor.current_filepath
+        if raw_target and raw_scene.is_scene_tiff(Path(raw_target)):
+            # Never write a scene develop (its edits go to the developed JPG);
+            # reaching this means the editor is out of step with the photo.
+            log.error("Refusing to save over the RAW develop %s", raw_target)
+            self._last_save_prepare_error = "the RAW develop is never overwritten"
+            self.update_status_message(
+                "Not saved: reopen the photo in RAW mode and save again.",
+                timeout=6000,
+            )
+            return None
         effective_target = str(Path(raw_target).resolve()) if raw_target else None
 
-        write_sidecar = self.current_edit_source_mode == "raw"
+        # The developed JPG beside a saved file: only for the old RAW mode's
+        # -working.tif source (a photo without a RAW in a stale RAW mode
+        # saves like a JPG).
+        write_sidecar = (
+            self.current_edit_source_mode == "raw"
+            and raw_output is None
+            and self.image_editor.current_filepath is not None
+            and Path(self.image_editor.current_filepath).stem.lower().endswith(
+                "-working"
+            )
+        )
         dev_path = None
         if write_sidecar and 0 <= self.current_index < len(self.image_files):
             dev_path = self.image_files[self.current_index].developed_jpg_path
@@ -782,6 +934,7 @@ class SavePipelineMixin:
                 write_developed_jpg=write_sidecar,
                 developed_path=dev_path,
                 save_target_path=save_target_path,
+                no_backup=raw_output is not None,
             )
             current_image_path = self._current_image_path()
             if (
@@ -809,10 +962,18 @@ class SavePipelineMixin:
             self.update_status_message(self._last_save_prepare_error, timeout=5000)
             return None
 
-        save_metadata_path = (
+        save_image_path = (
             self.image_files[self.current_index].path
             if 0 <= self.current_index < len(self.image_files)
-            else save_target_path or self.image_editor.current_filepath
+            else None
+        )
+        raw_recipe = (
+            self._raw_recipe_metadata_path(self.image_editor.current_filepath)
+            if raw_output is not None
+            else None
+        )
+        save_metadata_path = raw_recipe or (
+            save_image_path or save_target_path or self.image_editor.current_filepath
         )
         started_from_restore_override = (
             bool(self.view_override_path)
@@ -839,6 +1000,15 @@ class SavePipelineMixin:
                 "save_directory_key": self._key(self.image_dir),
                 "save_metadata_path": (
                     str(save_metadata_path) if save_metadata_path else None
+                ),
+                # The photo itself (for its edited flag and the batch) when
+                # the recipe lives in another entry (RAW mode).
+                "save_image_path": (
+                    str(save_image_path)
+                    if save_image_path is not None
+                    and raw_recipe is not None
+                    and self._key(raw_recipe) != self._key(save_image_path)
+                    else None
                 ),
                 "started_from_restore_override": started_from_restore_override,
                 "save_sidecar": self.sidecar,
@@ -1311,11 +1481,15 @@ class SavePipelineMixin:
         save_revision = save_result.get("save_revision")
 
         reported_result = save_result.get("result")
+        request_snapshot = (save_result.get("request") or {}).get("snapshot") or {}
+        # RAW mode's saves have no backup on purpose: the developed JPG is
+        # rebuilt from the unchanged scene develop.
+        backup_expected = not request_snapshot.get("no_backup")
         valid_result = (
             isinstance(reported_result, tuple)
             and len(reported_result) == 2
             and reported_result[0] is not None
-            and reported_result[1] is not None
+            and (reported_result[1] is not None or not backup_expected)
         )
         if save_result.get("success") and not valid_result:
             # A save is not successful until both the output and its backup
@@ -1466,6 +1640,13 @@ class SavePipelineMixin:
                     # user has moved on to the next image.
                     background=True,
                 )
+                save_image_path = save_result.get("save_image_path")
+                if save_image_path:
+                    # RAW mode: the recipe is in the developed JPG's entry;
+                    # the photo still shows as edited.
+                    self._mark_image_edited_in_sidecar(
+                        save_sidecar, Path(save_image_path), background=True
+                    )
                 save_directory_key = save_result.get("save_directory_key")
                 current_directory_key = self._key(self.image_dir)
                 should_record_undo = backup_path and (
@@ -1505,7 +1686,9 @@ class SavePipelineMixin:
                 # Still viewing the saved image — pin index and force sync.
                 # Only the saved file's pixels changed; invalidate it alone
                 # instead of clearing the whole decode cache.
-                self._reindex_after_save(saved_path)
+                self._reindex_after_save(
+                    save_result.get("save_image_path") or saved_path
+                )
                 self._invalidate_decoded_path(saved_path, force=True)
                 self.prefetcher.update_prefetch(self.current_index)
                 self.sync_ui_state()
@@ -1526,7 +1709,9 @@ class SavePipelineMixin:
             # Auto-add to batch if enabled
             if saved_path:
                 auto_add_path = (
-                    Path(save_result["save_metadata_path"])
+                    Path(save_result["save_image_path"])
+                    if save_result.get("save_image_path")
+                    else Path(save_result["save_metadata_path"])
                     if save_result.get("save_metadata_path")
                     else Path(saved_path)
                 )
