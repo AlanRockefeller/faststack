@@ -16,7 +16,7 @@ Todo: More testing Linux / Mac. Create Windows .exe. Write better documentation 
 - Highlights in RAW mode brings back the texture of nearly blown parts. Thin bright things against a darker background (white legs, hairs, twigs) got darker but came out flat, because the slider took their fine texture for part of the bright region and compressed it along with it. On a moth's nearly white legs, −100 now keeps about 2.4 times as much texture at the same brightness. JPGs are unchanged.
 - Editor: the last step of every edit, converting linear light back to display values, now keeps full 16-bit precision in the shadows (all 655 of the darkest 1% of levels survive a round trip, where 49 did; the largest error is 1 level in 65535, was 7). JPGs look the same to within a level.
 - Developed JPGs from RAW mode are saved at JPEG quality 95 (was 90).
-- Batch auto levels no longer skips photos while the editor is in RAW mode; batch photos are always levelled as JPGs.
+- Batch auto levels no longer skips photos while the editor is in RAW mode; batch photos are always levelled as JPGs. RAW-only photos are skipped: their edits go to the developed JPG from the editor, and a batch save would have written over the RAW develop.
 - Pick (white balance) in RAW mode: highlights the RAW kept above white are no longer taken for clipped, and a single specular glint in the ring no longer skews the result.
 - A RAW without a JPG that is the photo shown at startup can be edited (it used to fail with "cannot identify image file" until you moved to another photo and back).
 - Going back to a 16-bit photo (a RAW develop or a TIFF) while its save is still running no longer gives the editor an 8-bit preview of it.

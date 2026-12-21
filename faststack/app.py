@@ -4404,8 +4404,9 @@ class AppController(
         self._metadata_cache_index = (-1, -1)  # Invalidate cache
         # Stack paint availability follows the current image on every path
         # that changes it (startup restore, rescans, deletes); a no-op when
-        # the image did not change.
+        # the image did not change. So does the edit mode (RAW or JPG).
         self._refresh_stack_inputs()
+        self._follow_current_photo_edit_mode()
 
         # Keep the editor preview reachable at the new generation so callers
         # that bump ui_refresh_generation for non-image reasons (batch toggle,
@@ -5712,15 +5713,7 @@ class AppController(
             self.current_edit_source_mode = new_mode
             self.editSourceModeChanged.emit(new_mode)
         self.rawDevelopmentStateChanged.emit()
-        if new_mode == "raw" and img.path.suffix.lower() in JPG_EXTENSIONS:
-            # What is edited is not the JPG on disk: say so, and with the
-            # editor closed (nothing else loads it) render the RAW for the
-            # loupe.
-            self.update_status_message(
-                "Editing the RAW (Actions > Edit JPG for the JPG).", timeout=3000
-            )
-            if not self.ui_state.isEditorOpen:
-                self._schedule_raw_arrival_load(index)
+        self._show_raw_mode_arrival(index)
 
         if self.debug_cache_trace:
             _t_prefetch = time.perf_counter()
@@ -14069,6 +14062,39 @@ class AppController(
             self.current_edit_source_mode = mode
             self.editSourceModeChanged.emit(mode)
 
+    def _follow_current_photo_edit_mode(self) -> None:
+        """Give the photo on screen its edit mode on the paths that change it
+        without navigating (startup restore, rescans, deletes). A no-op when
+        the photo did not change: navigation has already set it."""
+        if not self.image_files or not 0 <= self.current_index < len(self.image_files):
+            return
+        try:
+            key = self._key(self.image_files[self.current_index].path)
+        except (OSError, TypeError, ValueError):
+            return
+        if key == self._edit_mode_photo_key:
+            return
+        self._pending_raw_switch_key = None
+        self._ensure_edit_mode_for_photo(self.current_index)
+        self.rawDevelopmentStateChanged.emit()
+        self._show_raw_mode_arrival(self.current_index)
+
+    def _show_raw_mode_arrival(self, index: int) -> None:
+        """A JPG photo that opens in RAW mode: say so (what is edited is not
+        the JPG on disk) and, with the editor closed (nothing else loads it),
+        render the RAW for the loupe."""
+        img = self.image_files[index]
+        if (
+            self.current_edit_source_mode != "raw"
+            or img.path.suffix.lower() not in JPG_EXTENSIONS
+        ):
+            return
+        self.update_status_message(
+            "Editing the RAW (Actions > Edit JPG for the JPG).", timeout=3000
+        )
+        if not self.ui_state.isEditorOpen:
+            self._schedule_raw_arrival_load(index)
+
     # Arrowing through photos only loads the one you stop on.
     _RAW_ARRIVAL_LOAD_DELAY_MS = 200
 
@@ -18337,6 +18363,15 @@ class AppController(
 
         image_file = self.image_files[index]
         filepath = str(image_file.path)
+        if (
+            image_file.raw_pair is None
+            and image_file.path.suffix.lower() in RAW_EXTENSIONS
+        ):
+            # A RAW-only photo is edited through its RAW develop, which is
+            # never written; its edits save to the developed JPG from the
+            # editor. Batch auto levels leaves it alone.
+            log.info("batch auto levels: skipping RAW-only %s", image_file.path.name)
+            return False
 
         # Load image into editor
         if (
@@ -18370,6 +18405,13 @@ class AppController(
             try:
                 expected_source = self.get_active_edit_path(index)
             except (IndexError, OSError, TypeError, ValueError):
+                return False
+            if raw_scene.is_scene_tiff(Path(expected_source)):
+                # Saved below in place: never over a RAW develop.
+                log.warning(
+                    "batch auto levels: %s is a RAW develop; skipping",
+                    expected_source,
+                )
                 return False
 
             self._last_auto_levels_msg = ""
