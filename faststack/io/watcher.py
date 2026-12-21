@@ -34,8 +34,9 @@ _TEMP_IMAGE_RE = re.compile(
 )
 _WATCHED_IMAGE_EXTENSIONS = frozenset(JPG_EXTENSIONS | RAW_EXTENSIONS)
 # Files whose appearance or disappearance changes what the UI shows: images,
-# plus the TIFF outputs of RAW development (`<stem>-working.tif`), which drive
-# the Develop RAW / Load RAW button state.
+# plus the TIFF outputs of RAW development (`<stem>-linear.tif`, and the image
+# editor's `<stem>-working.tif`), which drive the Develop RAW / Load RAW
+# button state.
 _RELEVANT_FILE_EXTENSIONS = _WATCHED_IMAGE_EXTENSIONS | {".tif", ".tiff"}
 
 # Only the event types ImageDirectoryEventHandler reacts to. On inotify this

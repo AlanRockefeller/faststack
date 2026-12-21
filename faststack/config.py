@@ -740,6 +740,10 @@ DEFAULT_CONFIG = {
     },
     "rawtherapee": {
         "exe": DEFAULT_RT_PATH,
+        # R (open in RawTherapee's editor): the GUI to launch. Empty means the
+        # GUI sibling of "exe" (rawtherapee-cli -> rawtherapee) or rawtherapee
+        # on PATH. Lets R open a fork while RAW develop and W keep using "exe".
+        "editor_exe": "",
         "args": "",
         # W (RAW white balance): RawTherapee's [White Balance] Setting and the
         # JPEG quality of the JPG it writes. "Auto" works on every version;

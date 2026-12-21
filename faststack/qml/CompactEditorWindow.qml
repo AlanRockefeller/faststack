@@ -880,7 +880,7 @@ Window {
                       "• <i>Brush dodge &amp; burn on top</i> (or <i>New strokes</i>) goes back to ordinary dodge &amp; burn; click the Background layer to change it again.<br><br>" +
                       "<b>Painting</b><br>" +
                       "• Left-drag: paint one coat<br>" +
-                      "• Paint over the same spot again to build it up (2 coats = twice the recipe)<br>" +
+                      "• Painting over the same spot again adds nothing: strokes fill to one coat. With <i>Build up</i> on, each stroke adds a coat (2 coats = twice the recipe)<br>" +
                       "• Right-drag or Alt+drag: erase from the selected / last-painted layer<br>" +
                       "• Hardness: how soft the brush edge is (inner ring on the cursor = full strength)<br><br>" +
                       "<b>Keys</b><br>" +
@@ -2138,6 +2138,40 @@ Window {
                         font.family: "IBM Plex Mono"
                         font.pixelSize: 10
                         color: "#e8e6e3"
+                    }
+                }
+
+                // Dodge & burn only: overlapping strokes add coats, or fill to one coat.
+                CheckBox {
+                    id: brushBuildUpToggle
+                    visible: !compactEditor.stackMode && !compactEditor.haloMode
+                    Layout.fillWidth: true
+                    text: "Build up"
+                    padding: 0
+                    focusPolicy: Qt.NoFocus
+                    checked: compactEditor.uiStateRef ? compactEditor.uiStateRef.brushBuildUp : false
+                    onToggled: {
+                        if (compactEditor.controllerRef) compactEditor.controllerRef.set_brush_build_up(checked)
+                        checked = Qt.binding(function() { return compactEditor.uiStateRef ? compactEditor.uiStateRef.brushBuildUp : false })
+                    }
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 500
+                    ToolTip.text: "On: each stroke adds another coat, so painting over a spot again strengthens it.\nOff: strokes fill up to one coat, so you can touch up a mask's edge without strengthening what is already painted."
+                    indicator: Rectangle {
+                        implicitWidth: 12; implicitHeight: 12
+                        x: 0; y: (brushBuildUpToggle.height - height) / 2
+                        radius: 2
+                        color: brushBuildUpToggle.checked ? compactEditor.panelAccent : "transparent"
+                        border.color: brushBuildUpToggle.checked ? compactEditor.panelAccent : "#6a6866"
+                        border.width: 1
+                    }
+                    contentItem: Text {
+                        text: brushBuildUpToggle.text
+                        leftPadding: 16
+                        elide: Text.ElideRight
+                        font.pixelSize: 10
+                        color: brushBuildUpToggle.checked ? "#e8e6e3" : "#9a9795"
+                        verticalAlignment: Text.AlignVCenter
                     }
                 }
 

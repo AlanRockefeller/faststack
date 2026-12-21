@@ -1,3 +1,4 @@
+import math
 from typing import Optional
 
 import numpy as np
@@ -34,7 +35,10 @@ def _linear_to_srgb(x: np.ndarray) -> np.ndarray:
 # np.where + power versions above cost ~60ms per megapixel-scale call; the
 # quantized lookups below are ~3x faster. 65536 entries keeps the worst-case
 # round-trip error under 0.03 of one u8 step, far below the 8-bit
-# quantization every render goes through afterwards. Keep the exact versions
+# quantization every render goes through afterwards. The linear -> sRGB
+# table is indexed by the square root of its input, so its entries crowd
+# into the shadows where sRGB is steepest: evenly spaced in linear light it
+# merged most deep-shadow levels of a 16-bit output. Keep the exact versions
 # for tiny inputs where exactness is free (e.g. building 256-entry save LUTs).
 _TRANSFER_LUT_SIZE = 65536
 # Headroom shoulder caps linear values at 1.0 + max_overshoot (0.05); leave
@@ -73,23 +77,23 @@ def _linear_to_srgb_fast(x: np.ndarray) -> np.ndarray:
 
     Covers [0, 1.06]; inputs above that clamp to the last entry, which is
     indistinguishable from the exact version after the caller clips display
-    output to [0, 1].
+    output to [0, 1]. Negative inputs map to 0.
     """
     global _linear_to_srgb_lut
     lut = _linear_to_srgb_lut
     if lut is None:
-        xs = np.linspace(
-            0.0, _LINEAR_TO_SRGB_DOMAIN, _TRANSFER_LUT_SIZE, dtype=np.float64
+        roots = np.linspace(0.0, 1.0, _TRANSFER_LUT_SIZE, dtype=np.float64)
+        lut = _linear_to_srgb(roots * roots * _LINEAR_TO_SRGB_DOMAIN).astype(
+            np.float32
         )
-        lut = _linear_to_srgb(xs).astype(np.float32)
         _linear_to_srgb_lut = lut
-    idx = np.clip(
-        x * np.float32((_TRANSFER_LUT_SIZE - 1) / _LINEAR_TO_SRGB_DOMAIN)
-        + np.float32(0.5),
-        0,
-        _TRANSFER_LUT_SIZE - 1,
-    ).astype(np.uint16)
-    return lut[idx]
+    scaled = np.maximum(x, np.float32(0.0))
+    scaled *= np.float32(1.0 / _LINEAR_TO_SRGB_DOMAIN)
+    np.sqrt(scaled, out=scaled)
+    scaled *= np.float32(_TRANSFER_LUT_SIZE - 1)
+    scaled += np.float32(0.5)
+    np.minimum(scaled, np.float32(_TRANSFER_LUT_SIZE - 1), out=scaled)
+    return lut[scaled.astype(np.uint16)]
 
 
 def _srgb_u8_exact_to_linear(x: np.ndarray) -> np.ndarray:
@@ -281,6 +285,12 @@ _HIGHLIGHT_BOOST_GAIN = 0.45
 _HIGHLIGHT_BASE_LONG_EDGE = 768
 _HIGHLIGHT_BASE_RADIUS_FRAC = 0.012
 _HIGHLIGHT_BASE_EPS = 0.006
+# RAW (scene) sources: the full-resolution base follows a copy of the
+# brightness smoothed by this many solve-grid pixels (sigma), so texture finer
+# than the grid stays in the detail layer even inside thin bright structures
+# (legs, twigs against a dark background), where the self-guided base would
+# otherwise follow the texture and Highlights would flatten it.
+_HIGHLIGHT_FINE_GUIDE_SIGMA = 0.5
 
 _LUMA_709 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
 
@@ -338,7 +348,17 @@ def _resize_2d(arr: np.ndarray, size: tuple, *, shrink: bool) -> np.ndarray:
     return np.array(img.resize(size, resample=resample), dtype=np.float32, copy=True)
 
 
-def compute_highlight_base(rgb_linear: np.ndarray) -> tuple:
+def _fine_detail_guide(p: np.ndarray, scale: float) -> np.ndarray:
+    """p smoothed by _HIGHLIGHT_FINE_GUIDE_SIGMA solve-grid pixels (two box
+    passes, about Gaussian); p itself when that is under a pixel."""
+    sigma = _HIGHLIGHT_FINE_GUIDE_SIGMA * scale
+    radius = int(round((math.sqrt(6.0 * sigma * sigma + 1.0) - 1.0) / 2.0))
+    if radius < 1:
+        return p
+    return _box_mean(_box_mean(p, radius), radius)
+
+
+def compute_highlight_base(rgb_linear: np.ndarray, fine_detail: bool = False) -> tuple:
     """Edge-aware base layer for the Highlights slider.
 
     Returns ``(p, base, headroom)``: the perceptual brightness ``p``, its
@@ -351,6 +371,12 @@ def compute_highlight_base(rgb_linear: np.ndarray) -> tuple:
     left in ``p - base``. Its coefficients are solved at a fixed small size
     and upsampled -- a "fast guided filter" -- which keeps the regions the
     same for the preview and the full-resolution export.
+
+    fine_detail (RAW sources) applies the coefficients to a slightly smoothed
+    p, so fine texture inside thin bright structures is left in the detail
+    layer instead of the base: recovering a nearly blown leg brings its
+    texture back rather than flattening it. Edges stay sharp to within that
+    smoothing (a few pixels at full resolution).
     """
     p = np.sqrt(_highlight_brightness(rgb_linear))
     h, w = p.shape
@@ -374,7 +400,7 @@ def compute_highlight_base(rgb_linear: np.ndarray) -> tuple:
         a = _resize_2d(a, (w, h), shrink=False)
         b = _resize_2d(b, (w, h), shrink=False)
     # Reuse the upsampled coefficient buffer for the full-resolution base.
-    a *= p
+    a *= _fine_detail_guide(p, scale) if fine_detail else p
     a += b
     return p, a, headroom
 

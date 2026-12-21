@@ -5,6 +5,7 @@ synthetic map (a near disc in the middle of a far background) stands in.
 """
 
 import dataclasses
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -783,7 +784,7 @@ def test_effective_background_layer_adds_photo_to_batch():
     stub._auto_add_depth_edit_to_batch(_layer(0.0))
     assert added == []
     stub._auto_add_depth_edit_to_batch(_layer(0.5))
-    assert [str(p) for p in added] == ["/photos/a.jpg"]
+    assert [Path(p) for p in added] == [Path("/photos/a.jpg")]  # any OS separator
 
 
 class _OverlayStub:

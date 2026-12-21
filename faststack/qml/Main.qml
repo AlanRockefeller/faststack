@@ -988,11 +988,31 @@ ApplicationWindow {
         contentItem: Column {
             id: actionsMenuColumn
 
-            // Develop RAW (True Headroom)
+            // Develop RAW / Edit RAW / Edit JPG: which file the editor works on
             MenuActionItem {
                 width: 220
-                text: (root.uiStateRef && root.uiStateRef.isRawDeveloping) ? "Developing RAW..." : ((root.uiStateRef && root.uiStateRef.hasWorkingTif) ? "Re-develop RAW" : "Develop RAW")
-                enabled: root.uiStateRef ? (root.uiStateRef.hasRaw && !root.uiStateRef.isRawDeveloping) : false
+                readonly property bool rawEditable: root.uiStateRef ? root.uiStateRef.hasRawDevelop : false
+                readonly property bool leavesRaw: root.uiStateRef ? (root.uiStateRef.isRawActive && root.uiStateRef.hasJpeg && rawEditable) : false
+                text: (root.uiStateRef && root.uiStateRef.isRawDeveloping) ? "Developing RAW..." : (leavesRaw ? "Edit JPG" : (rawEditable ? "Edit RAW" : "Develop RAW"))
+                enabled: root.uiStateRef ? (root.uiStateRef.hasRaw && !root.uiStateRef.isRawDeveloping && !(root.uiStateRef.isRawActive && rawEditable && !leavesRaw)) : false
+                hoverFillColor: root.menuHoverColor
+                defaultTextColor: root.currentTextColor
+                disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
+                onClicked: {
+                    if (root.uiStateRef) {
+                        if (leavesRaw) root.uiStateRef.editJpeg()
+                        else root.uiStateRef.enableRawEditing()
+                    }
+                    actionsMenu.close()
+                }
+            }
+
+            // Re-develop RAW: only after changing RawTherapee or its settings
+            MenuActionItem {
+                width: 220
+                visible: root.uiStateRef ? (root.uiStateRef.hasRaw && root.uiStateRef.hasRawDevelop) : false
+                text: "Re-develop RAW"
+                enabled: root.uiStateRef ? !root.uiStateRef.isRawDeveloping : false
                 hoverFillColor: root.menuHoverColor
                 defaultTextColor: root.currentTextColor
                 disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"

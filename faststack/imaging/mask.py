@@ -44,20 +44,30 @@ class MaskStroke:
     A stroke is one coat: scrubbing back and forth within a stroke does not
     build up.  ``paint`` strokes add one coat of the layer's recipe; ``erase``
     strokes scale the layer's accumulated density towards zero.
+
+    ``build_up`` (paint only): True adds the coat to what is there, so
+    overlapping strokes build up.  False only raises the density towards one
+    coat (the maximum of the two), so repainting an already painted area
+    changes nothing and touching up a mask's edge does not strengthen its
+    middle.  Strokes saved before the option existed build up.
     """
 
     points: List[Tuple[float, float]]  # (x_norm, y_norm) sequence
     radius: float
     hardness: float = 0.5
     mode: str = STROKE_PAINT
+    build_up: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d = {
             "points": [list(p) for p in self.points],
             "radius": self.radius,
             "hardness": self.hardness,
             "mode": self.mode,
         }
+        if not self.build_up:
+            d["build_up"] = False
+        return d
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "MaskStroke":
@@ -69,6 +79,7 @@ class MaskStroke:
             radius=float(d["radius"]),
             hardness=min(1.0, max(0.0, float(d.get("hardness", 0.5)))),
             mode=mode,
+            build_up=bool(d.get("build_up", True)),
         )
 
 

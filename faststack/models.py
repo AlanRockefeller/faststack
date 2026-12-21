@@ -77,6 +77,20 @@ class ImageFile:
             return False
 
     @property
+    def raw_scene_path(self) -> Path:
+        """RAW mode's scene develop: stem + -linear.tif (a float TIFF in
+        linear light; see faststack/imaging/raw_scene.py)."""
+        return self.path.parent / f"{self.path.stem}-linear.tif"
+
+    @property
+    def has_raw_scene(self) -> bool:
+        """True if a scene develop file exists on disk (not validated)."""
+        try:
+            return self.raw_scene_path.exists() and self.raw_scene_path.stat().st_size > 0
+        except OSError:
+            return False
+
+    @property
     def developed_jpg_path(self) -> Path:
         """Canonical path for the developed JPG: stem + -developed.jpg"""
         # If the original path is 'photo.jpg', we want 'photo-developed.jpg'.

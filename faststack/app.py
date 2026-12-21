@@ -109,6 +109,7 @@ from faststack.io.helicon import (
 )
 from faststack.io.focus_order import order_focus_stack_inputs
 from faststack.io.rawtherapee_profile import profile_args as rawtherapee_profile_args
+from faststack.imaging import raw_scene
 from faststack.io.arguments import parse_external_arguments
 from faststack.inat.controller import INatUploadController
 from faststack.inat.providers import (
@@ -116,7 +117,10 @@ from faststack.inat.providers import (
     ObservationThumbProvider,
     TileImageProvider,
 )
-from faststack.io.executable_validator import validate_executable_path
+from faststack.io.executable_validator import (
+    resolve_app_bundle,
+    validate_executable_path,
+)
 from faststack.io.utils import normalize_path_key, resolve_configured_path
 from faststack.imaging.cache import (
     ByteLRUCache,
@@ -219,6 +223,18 @@ from faststack.deletion_types import (
 )
 
 
+# Longest a RawTherapee develop may run. A 60 MP RAW on a slow laptop with
+# noise reduction on can take well over a minute.
+_RAW_DEVELOP_TIMEOUT_S = 300
+
+# RAW development kinds: "scene" is RAW mode's linear float develop
+# (faststack/imaging/raw_scene.py, <stem>-linear.tif); "handoff" is the
+# display-referred 16-bit TIFF (<stem>-working.tif) handed to the image
+# editor (P).
+RAW_DEVELOP_SCENE = "scene"
+RAW_DEVELOP_HANDOFF = "handoff"
+
+
 @dataclass(frozen=True)
 class RawDevelopmentResult:
     """Immutable result emitted by a RAW worker across the Qt boundary."""
@@ -229,6 +245,7 @@ class RawDevelopmentResult:
     develop_key: str
     success: bool
     error: Optional[str] = None
+    kind: str = RAW_DEVELOP_HANDOFF
 
 
 @dataclass
@@ -946,6 +963,15 @@ class AppController(
         self._raw_developing_keys: Set[str] = set()
         self._raw_develop_lock = threading.Lock()
         self._raw_development_operations: Dict[str, RawDevelopmentOperation] = {}
+        # Image key whose editor switches to RAW mode when its scene develop
+        # finishes (Develop RAW / Re-develop RAW); cleared on navigation.
+        self._pending_raw_switch_key: Optional[str] = None
+        # The edit source the user chose per photo this session ("raw" or
+        # "jpeg", by photo key), and the photo the current mode was chosen
+        # for. See _preferred_edit_source_mode.
+        self._edit_source_mode_by_key: dict[str, str] = {}
+        self._edit_mode_photo_key: Optional[str] = None
+        self._raw_arrival_load_token = 0
 
         # -- Backend Components --
         self.watcher = Watcher(self.image_dir, self._request_watcher_refresh)
@@ -1162,11 +1188,11 @@ class AppController(
         # input paths can produce a non-contiguous selection (e.g. pressing B
         # on images 3, 10, 22 yields [[3,3], [10,10], [22,22]]); semantically
         # this is still ONE selection. All batch-aware operations
-        # (delete_batch_images, drag-and-drop, batch_auto_levels, toggle_* flag
-        # helpers, get_batch_count_for_current_image) treat self.batches as the
-        # union of all ranges. Do not add per-range semantics without also
-        # updating every consumer — see _get_user_flag_toggle_indices for the
-        # canonical pattern.
+        # (delete_batch_images, drag-and-drop, batch_auto_levels,
+        # get_batch_count_for_current_image) treat self.batches as the union
+        # of all ranges. Do not add per-range semantics without also updating
+        # every consumer. Flag toggles (F, D, uploaded, ...) are deliberately
+        # NOT batch-aware: they only change the current image.
         self.batches: List[List[int]] = []
 
         self._filter_string: str = ""  # Default filter
@@ -1387,6 +1413,10 @@ class AppController(
         # Swap what the left and right buttons do in the image view, the
         # thumbnail grid and the map picker (left-handed use).
         self.swap_mouse_buttons = config.getboolean("core", "swap_mouse_buttons", False)
+        # Dodge & burn strokes add coats (True) or fill up to one coat.
+        self.ui_state.brushBuildUp = config.getboolean(
+            "core", "brush_build_up", False
+        )
         self.auto_level_midtone_target = config.getfloat(
             "core", "auto_level_midtone_target", 0.38
         )
@@ -1451,7 +1481,11 @@ class AppController(
                     current_key and current_key in self._saving_keys
                 )
                 keep_preview = (
-                    save_in_progress or self._is_current_live_edit_session_dirty()
+                    save_in_progress
+                    or self._is_current_live_edit_session_dirty()
+                    # RAW mode: the loupe shows this render (the decoded file
+                    # is the JPG), so the develop stays loaded.
+                    or self._loupe_shows_scene_render()
                 )
                 if save_in_progress:
                     log.debug(
@@ -1459,7 +1493,10 @@ class AppController(
                         current_key,
                     )
                 elif keep_preview:
-                    log.debug("Editor closed with unsaved live edits; keeping preview")
+                    log.debug(
+                        "Editor closed with unsaved live edits or the RAW on "
+                        "screen; keeping preview"
+                    )
                 else:
                     log.debug("Editor closed with a clean session; releasing buffers")
                     self.image_editor.clear()
@@ -1475,6 +1512,15 @@ class AppController(
         except OSError:
             return False
 
+    def is_valid_raw_scene(self, path: Path) -> bool:
+        """True when path is a readable scene develop (RAW mode's source)."""
+        try:
+            if not (path.exists() and path.stat().st_size > 0):
+                return False
+        except OSError:
+            return False
+        return raw_scene.read_scene_metadata(path) is not None
+
     def get_active_edit_path(self, index: int) -> Path:
         """
         Determines the correct file path to use for editing/exporting based on current mode.
@@ -1485,10 +1531,10 @@ class AppController(
            (Note: ImageFile.path is usually the JPEG if it exists. If it's a RAW file, it means orphaned RAW).
         3. If mode is "jpeg": return jpg_path (visual/original).
         4. If mode is "raw":
-           - Check for valid developed TIFF. If yes, return it.
-           - If no TIFF, return the RAW path itself (RawTherapee will need to develop it,
-             or we load it if we support direct RAW - here we likely return raw_path so
-             load_image_for_editing can decide to develop it).
+           - The scene develop (<stem>-linear.tif, see imaging/raw_scene.py)
+             when it exists. Its edits are saved to <stem>-developed.jpg.
+           - Else the RAW path itself, so load_image_for_editing develops it.
+           (<stem>-working.tif is only the image editor's hand-over TIFF.)
         """
         if index < 0 or index >= len(self.image_files):
             raise IndexError("Invalid image index")
@@ -1510,8 +1556,8 @@ class AppController(
             return img.path
 
         # Mode is RAW
-        if img.has_working_tif and self.is_valid_working_tif(img.working_tif_path):
-            return img.working_tif_path
+        if self.is_valid_raw_scene(img.raw_scene_path):
+            return img.raw_scene_path
 
         if img.raw_pair:
             return img.raw_pair
@@ -2653,8 +2699,23 @@ class AppController(
         # Force QML to reload the image at the new resolution
         if self.image_files and self.main_window:
             self.ui_refresh_generation += 1
+            scene_render = self._loupe_shows_scene_render()
+            if scene_render:
+                # RAW mode shows the editor's render, zoomed or not: keep the
+                # current one on screen until the render for the new zoom
+                # (full resolution when zoomed in) replaces it.
+                with self._preview_lock:
+                    if (
+                        self._last_rendered_preview is not None
+                        and self._last_rendered_preview_index == self.current_index
+                        and self._last_rendered_preview_session_key
+                        == self._get_current_live_preview_session_key()
+                    ):
+                        self._last_rendered_preview_gen = self.ui_refresh_generation
             self.ui_state.currentImageSourceChanged.emit()
             self.main_window.update()  # Force repaint
+            if scene_render:
+                self._kick_preview_worker()
         self._restart_quality_decode_timer()
 
     # -- Zoom Shortcuts --
@@ -4353,8 +4414,9 @@ class AppController(
         self._metadata_cache_index = (-1, -1)  # Invalidate cache
         # Stack paint availability follows the current image on every path
         # that changes it (startup restore, rescans, deletes); a no-op when
-        # the image did not change.
+        # the image did not change. So does the edit mode (RAW or JPG).
         self._refresh_stack_inputs()
+        self._follow_current_photo_edit_mode()
 
         # Keep the editor preview reachable at the new generation so callers
         # that bump ui_refresh_generation for non-image reasons (batch toggle,
@@ -4564,6 +4626,14 @@ class AppController(
 
     def get_current_display_native_size(self) -> Tuple[int, int]:
         """Return native pixel dimensions for the image currently represented in loupe."""
+        if self._loupe_shows_scene_render():
+            # RAW mode: the loupe shows renders of the RAW at fit size, then at
+            # full size when zoomed in. Native is the full-size render's size
+            # whichever is on screen, so a zoom percentage (and Ctrl+1) holds
+            # across the swap between them.
+            size = self._scene_render_native_size()
+            if size is not None:
+                return size
         if (
             self._last_rendered_preview is not None
             and self._last_rendered_preview_index == self.current_index
@@ -4588,6 +4658,23 @@ class AppController(
         result = self._compute_current_display_native_size()
         self._native_size_memo = (memo_key, result)
         return result
+
+    def _scene_render_native_size(self) -> Optional[Tuple[int, int]]:
+        """Size of the RAW scene rendered at full resolution with the current
+        crop, turn and straighten (no pixels touched)."""
+        editor = self.image_editor
+        base_shape = editor.geometry_base_shape()
+        if base_shape is None:
+            return None
+        with editor._lock:
+            edits = dict(editor.current_edits)
+        try:
+            _, (out_h, out_w) = geometry_affine(edits, base_shape)
+        except (TypeError, ValueError):
+            return None
+        if out_w <= 0 or out_h <= 0:
+            return None
+        return (int(out_w), int(out_h))
 
     def _compute_current_display_native_size(self) -> Tuple[int, int]:
         """Stat/decode path backing get_current_display_native_size()'s memo."""
@@ -5187,6 +5274,7 @@ class AppController(
                     restored and self._current_live_session_has_meaningful_edits()
                 ),
             )
+            self._leave_seeded_raw_geometry_unsaved()
             self._prewarm_editor_float_image()
             return active_path
 
@@ -5624,20 +5712,18 @@ class AppController(
             if not target_already_seeded:
                 self._seed_nav_record(index, direction=direction)
 
-        # Reset source mode to JPEG unless new image is strictly RAW-only
-        # (This implements the "Default state on navigation" requirement)
+        # Each photo opens in the mode it was last edited in: RAW when its
+        # RAW recipe is the newer one and its develop is ready, so RAW edits
+        # are still on screen after coming back to it. RAW-only: always RAW.
         img = self.image_files[index]
-        is_raw_only = False
-        # Robust RAW-only check: Main path is RAW and it's not a JPEG
-        is_jpeg_main = img.path.suffix.lower() in JPG_EXTENSIONS
-        is_raw_main = img.path.suffix.lower() in RAW_EXTENSIONS
-        is_raw_only = is_raw_main and not is_jpeg_main
-
-        new_mode = "raw" if is_raw_only else "jpeg"
+        new_mode = self._preferred_edit_source_mode(index)
+        self._edit_mode_photo_key = self._key(img.path)
+        self._pending_raw_switch_key = None
         if self.current_edit_source_mode != new_mode:
             self.current_edit_source_mode = new_mode
             self.editSourceModeChanged.emit(new_mode)
         self.rawDevelopmentStateChanged.emit()
+        self._show_raw_mode_arrival(index)
 
         if self.debug_cache_trace:
             _t_prefetch = time.perf_counter()
@@ -6456,61 +6542,35 @@ class AppController(
         """Get current loupe view index (for thumbnail model)."""
         return self.current_index
 
-    def _get_user_flag_toggle_indices(self) -> List[int]:
-        """Return target indices for user-facing flag toggles.
-
-        ``self.batches`` is a single non-contiguous selection (see the
-        attribute comment on ``self.batches``). When the current image is part
-        of that selection, apply the toggle to the entire selection —
-        matching the behavior of ``delete_batch_images``, drag-and-drop, and
-        ``batch_auto_levels``. Otherwise, only toggle the current image.
-        """
-        if not self.image_files or not (
-            0 <= self.current_index < len(self.image_files)
-        ):
-            return []
-
-        in_any_batch = any(
-            start <= self.current_index <= end for start, end in self.batches
-        )
-        if in_any_batch:
-            max_index = len(self.image_files)
-            return sorted(
-                idx for idx in self._get_batch_indices() if 0 <= idx < max_index
-            )
-
-        return [self.current_index]
-
     def _toggle_user_flag(
         self,
         *,
         flag_attr: str,
         date_attr: Optional[str] = None,
-        single_on_status: str,
-        single_off_status: str,
-        batch_on_status: str,
-        batch_off_status: str,
+        on_status: str,
+        off_status: str,
     ) -> bool:
-        """Toggle a user-facing flag for the current image or active batch.
+        """Toggle a user-facing flag on the current image only.
 
-        The current image determines the new state. When batch mode is active,
-        that state is applied uniformly across all batched images.
+        Flags are never applied to the whole batch: the batch is a working
+        selection (for delete, drag, stacking), and flagging every image in it
+        by accident is easy and hard to undo.
         """
-        indices = self._get_user_flag_toggle_indices()
-        if not indices:
+        if not self.image_files or not (
+            0 <= self.current_index < len(self.image_files)
+        ):
             return False
 
         current_path = self.image_files[self.current_index].path
-        current_meta = self.sidecar.get_metadata(current_path)
-        new_value = not bool(getattr(current_meta, flag_attr, False))
-        today = datetime.now().strftime("%Y-%m-%d") if date_attr else None
-
-        for idx in indices:
-            image_path = self.image_files[idx].path
-            meta = self.sidecar.get_metadata(image_path)
-            setattr(meta, flag_attr, new_value)
-            if date_attr is not None:
-                setattr(meta, date_attr, today if new_value else None)
+        meta = self.sidecar.get_metadata(current_path)
+        new_value = not bool(getattr(meta, flag_attr, False))
+        setattr(meta, flag_attr, new_value)
+        if date_attr is not None:
+            setattr(
+                meta,
+                date_attr,
+                datetime.now().strftime("%Y-%m-%d") if new_value else None,
+            )
 
         metadata_saved = self._persist_sidecar()
         self._metadata_cache_index = (-1, -1)
@@ -6523,62 +6583,38 @@ class AppController(
 
         if not metadata_saved:
             return False
-        if len(indices) == 1:
-            self.update_status_message(
-                single_on_status if new_value else single_off_status
-            )
-        else:
-            self.update_status_message(
-                (batch_on_status if new_value else batch_off_status).format(
-                    count=len(indices)
-                )
-            )
-
-        log.info(
-            "Set %s=%s for %d %s (current=%s)",
-            flag_attr,
-            new_value,
-            len(indices),
-            "image" if len(indices) == 1 else "images",
-            current_path,
-        )
+        self.update_status_message(on_status if new_value else off_status)
+        log.info("Set %s=%s for %s", flag_attr, new_value, current_path)
         return True
 
     def toggle_uploaded(self):
-        """Toggle uploaded flag for current image or active batch."""
+        """Toggle uploaded flag for the current image."""
         return self._toggle_user_flag(
             flag_attr="uploaded",
             date_attr="uploaded_date",
-            single_on_status="Marked as uploaded",
-            single_off_status="Marked as not uploaded",
-            batch_on_status="Marked {count} images as uploaded",
-            batch_off_status="Marked {count} images as not uploaded",
+            on_status="Marked as uploaded",
+            off_status="Marked as not uploaded",
         )
 
     def toggle_todo(self):
-        """Toggle todo flag for current image or active batch."""
+        """Toggle todo flag for the current image."""
         return self._toggle_user_flag(
             flag_attr="todo",
             date_attr="todo_date",
-            single_on_status="Marked as todo",
-            single_off_status="Marked as not todo",
-            batch_on_status="Marked {count} images as todo",
-            batch_off_status="Marked {count} images as not todo",
+            on_status="Marked as todo",
+            off_status="Marked as not todo",
         )
 
     def toggle_edited(self):
-        """Toggle edited flag for current image or active batch."""
+        """Toggle edited flag for the current image."""
         return self._toggle_user_flag(
             flag_attr="edited",
             date_attr="edited_date",
-            single_on_status="Marked as edited",
-            single_off_status="Marked as not edited",
-            batch_on_status="Marked {count} images as edited",
-            batch_off_status="Marked {count} images as not edited",
+            on_status="Marked as edited",
+            off_status="Marked as not edited",
         )
 
-    # Restacked is pipeline-managed (set after Helicon success), so keep it
-    # single-image and non-batch-aware.
+    # Restacked is pipeline-managed (set after Helicon success).
     def toggle_restacked(self):
         """Toggle restacked flag for current image."""
         if not self.image_files or self.current_index >= len(self.image_files):
@@ -6608,24 +6644,20 @@ class AppController(
         log.info("Toggled restacked flag to %s for %s", meta.restacked, image_path)
 
     def toggle_favorite(self):
-        """Toggle favorite flag for current image or active batch."""
+        """Toggle favorite flag for the current image."""
         return self._toggle_user_flag(
             flag_attr="favorite",
-            single_on_status="Favorited",
-            single_off_status="Unfavorited",
-            batch_on_status="Favorited {count} images",
-            batch_off_status="Unfavorited {count} images",
+            on_status="Favorited",
+            off_status="Unfavorited",
         )
 
     def toggle_stacked(self):
-        """Toggle stacked flag for current image or active batch."""
+        """Toggle stacked flag for the current image."""
         return self._toggle_user_flag(
             flag_attr="stacked",
             date_attr="stacked_date",
-            single_on_status="Marked as stacked",
-            single_off_status="Marked as not stacked",
-            batch_on_status="Marked {count} images as stacked",
-            batch_off_status="Marked {count} images as not stacked",
+            on_status="Marked as stacked",
+            off_status="Marked as not stacked",
         )
 
     def get_current_metadata(self) -> Dict:
@@ -8023,6 +8055,13 @@ class AppController(
 
     def set_rawtherapee_path(self, path):
         config.set("rawtherapee", "exe", path)
+        config.save()
+
+    def get_rawtherapee_editor_path(self):
+        return config.get("rawtherapee", "editor_exe", fallback="")
+
+    def set_rawtherapee_editor_path(self, path):
+        config.set("rawtherapee", "editor_exe", path.strip())
         config.save()
 
     def get_raw_source_dir(self):
@@ -11668,6 +11707,8 @@ class AppController(
             "crop",
             # W; RAW_WHITE_BALANCE_ACTION in controller/raw_white_balance.py
             "raw_white_balance",
+            # P; IMAGE_EDITOR_EDIT_ACTION in controller/image_editor_handoff.py
+            "image_editor_edit",
         }:
             try:
                 (
@@ -11716,6 +11757,10 @@ class AppController(
                         self.update_status_message("Undid auto adjust")
                     elif action_type == "raw_white_balance":
                         self.update_status_message("Undid RAW white balance")
+                    elif action_type == "image_editor_edit":
+                        self.update_status_message(
+                            "Undid image editor save (backup restored)"
+                        )
                     else:
                         self.update_status_message("Undid crop")
             except (FileNotFoundError, OSError, shutil.Error) as e:
@@ -12283,13 +12328,27 @@ class AppController(
             self.update_status_message("No RAW file exists for the current image.")
             return
 
-        executable = self._configured_rawtherapee_executable()
+        editor = str(config.get("rawtherapee", "editor_exe", fallback="") or "")
+        editor = os.path.expanduser(os.path.expandvars(editor.strip('" ')))
+        # A macOS .app picked in Settings is its bundle directory.
+        editor = resolve_app_bundle(editor)
+        if editor:
+            # An editor set on its own (a RawTherapee fork, say) wins; RAW
+            # develop and W keep using the CLI in "exe".
+            if not Path(editor).is_file():
+                self.update_status_message(
+                    f"RawTherapee editor not found: {editor}. Check Settings."
+                )
+                return
+            executable = editor
+        else:
+            executable = self._configured_rawtherapee_executable()
         # Development uses the CLI binary; interactive editing needs its GUI sibling.
-        if executable:
+        if executable and not editor:
             path = Path(executable)
             if path.stem.lower() == "rawtherapee-cli":
                 executable = str(path.with_name(f"rawtherapee{path.suffix}"))
-        if not executable or not Path(executable).is_file():
+        if not editor and (not executable or not Path(executable).is_file()):
             executable = shutil.which("rawtherapee") or shutil.which("rawtherapee.exe")
         if not executable:
             self.update_status_message("RawTherapee editor not found. Check Settings.")
@@ -12691,11 +12750,15 @@ class AppController(
             if self._block_if_saving(self.image_files[idx].path):
                 return
 
-        # Prefer dragging the developed JPG if it exists (for external export),
-        # but only when RAW mode is active or we are dragging a developed file itself.
-        file_paths = [
-            self._export_path_for(self.image_files[idx]) for idx in existing_indices
-        ]
+        # Each photo's output: its developed JPG when it follows its RAW (see
+        # _export_path_for). Once each: a RAW-only photo's developed JPG is
+        # also listed as a photo of its own.
+        file_paths = list(
+            dict.fromkeys(
+                self._export_path_for(self.image_files[idx])
+                for idx in existing_indices
+            )
+        )
 
         if not file_paths:
             log.error("No valid files to drag")
@@ -12950,7 +13013,8 @@ class AppController(
         """(files to send, their catalogue paths), batch files or the current image.
 
         Same selection as drag-and-drop: every photo in every defined batch,
-        else the current image, preferring the developed JPG in RAW mode.
+        else the current image, each as _export_path_for picks it (a file
+        once).
         """
         if not self.image_files:
             return [], []
@@ -12963,18 +13027,41 @@ class AppController(
             indices.add(self.current_index)
         send: list[Path] = []
         catalogue: list[Path] = []
+        position: dict[Path, int] = {}  # export path -> its index in send
         for idx in sorted(indices):
             img = self.image_files[idx]
             if not img.path.exists():
                 continue
-            send.append(self._export_path_for(img))
+            export_path = self._export_path_for(img)
+            if export_path in position:
+                # The same file twice (a RAW-only photo and its developed
+                # JPG): sent once. The photo on screen keeps its catalogue
+                # entry, which is what saves its unsaved edits before upload.
+                if idx == self.current_index:
+                    catalogue[position[export_path]] = img.path
+                continue
+            position[export_path] = len(send)
+            send.append(export_path)
             catalogue.append(img.path)
         return send, catalogue
 
     def _export_path_for(self, img: ImageFile) -> Path:
         """The file to hand to another program for *img*: its developed JPG
-        in RAW mode (or when *img* is itself the developed file), else *img*."""
-        in_raw_mode = getattr(self, "current_edit_source_mode", "jpeg") == "raw"
+        when *img* follows its RAW (the photo on screen in RAW mode, any other
+        photo that would open in RAW mode) or is itself the developed file, else
+        *img*. Per photo: a batch can mix photos edited as RAW and as JPG."""
+        files = self.image_files
+        on_screen = (
+            0 <= self.current_index < len(files)
+            and files[self.current_index].path == img.path
+        )
+        if on_screen:
+            mode = getattr(self, "current_edit_source_mode", "jpeg")
+        else:
+            # The mode it would open in, so it exports the same on screen
+            # and off (no develop: the JPG, as it would open).
+            mode = self._opening_edit_source_mode(img)
+        in_raw_mode = mode == "raw"
         is_developed_artifact = img.path.stem.lower().endswith("-developed")
         if (in_raw_mode or is_developed_artifact) and img.developed_jpg_path.exists():
             return img.developed_jpg_path
@@ -13112,9 +13199,43 @@ class AppController(
             trigger,
         )
 
+    def _set_edit_source_mode(self, mode: str) -> None:
+        if self.image_files and 0 <= self.current_index < len(self.image_files):
+            # The user's choice for this photo: coming back to it keeps it.
+            key = self._key(self.image_files[self.current_index].path)
+            self._edit_source_mode_by_key[key] = mode
+            self._edit_mode_photo_key = key
+        if self.current_edit_source_mode != mode:
+            self.current_edit_source_mode = mode
+            self.editSourceModeChanged.emit(mode)
+        self.sync_ui_state()
+
+    def _save_jpeg_edits_before_raw(self) -> bool:
+        """Save the current JPEG session's unsaved edits (in the background)
+        before the editor leaves the JPEG for the RAW. False, with a status
+        message, when they could not be saved: the editor stays on the JPEG."""
+        if self.current_edit_source_mode == "raw":
+            return True
+        if self._flush_current_live_edit_session_for_navigation():
+            return True
+        error = getattr(self, "_last_save_prepare_error", None)
+        self.update_status_message(
+            f"Could not save the JPEG edits ({error or 'save refused'}); "
+            "still editing the JPEG.",
+            timeout=6000,
+        )
+        return False
+
     @Slot()
     def enable_raw_editing(self):
-        """Switches the current image to RAW mode (using developed TIFF)."""
+        """Edit the current photo's RAW (RAW mode).
+
+        The RAW is developed once into a scene-linear float TIFF
+        (<stem>-linear.tif) whose look matches the camera JPG; edits made on
+        it are saved to <stem>-developed.jpg and kept apart from the JPG's
+        own edits. Unsaved JPEG edits are saved first, and the editor stays
+        on the JPEG until the develop is ready.
+        """
         if not self.image_files:
             return
 
@@ -13127,35 +13248,107 @@ class AppController(
             self.update_status_message("No RAW file available.")
             return
 
-        # 1. Update State
-        if self.current_edit_source_mode != "raw":
-            self.current_edit_source_mode = "raw"
-            self.editSourceModeChanged.emit("raw")
-        self.sync_ui_state()
-
-        # 2. Check if we have a valid TIFF ready
-        path = self.get_active_edit_path(self.current_index)
-
-        # If the path returned IS the working TIFF (and it exists), we can just load it.
-        # Check specific condition:
-        if path == image_file.working_tif_path and self.is_valid_working_tif(path):
-            log.info("Valid working TIFF exists, switching to RAW mode immediately.")
-            self.load_image_for_editing()  # This will now pick up the TIFF via get_active_edit_path
+        image_key = self._key(image_file.path)
+        if self._is_raw_development_in_flight(image_file, RAW_DEVELOP_SCENE):
+            self._pending_raw_switch_key = image_key
+            self._edit_source_mode_by_key[image_key] = "raw"
+            self.update_status_message("RAW development already in progress.")
             return
 
-        # 3. If not ready, trigger development
-        # (Pass through to existing backend logic)
-        self._develop_raw_backend()
+        scene_ready = self.is_valid_raw_scene(image_file.raw_scene_path)
+        if scene_ready and self.current_edit_source_mode == "raw":
+            self.load_image_for_editing()
+            return
+        if not self._save_jpeg_edits_before_raw():
+            return
+        if scene_ready:
+            log.info("Scene develop exists, switching to RAW mode immediately.")
+            self._set_edit_source_mode("raw")
+            self.load_image_for_editing()
+            return
 
-    def _raw_development_key_for_image(self, image_file: ImageFile) -> str:
-        return self._key(image_file.working_tif_path) or str(
-            image_file.working_tif_path
+        self._pending_raw_switch_key = image_key
+        # Asked for this photo: it opens in RAW mode once the develop is
+        # ready, even after leaving it meanwhile.
+        self._edit_source_mode_by_key[image_key] = "raw"
+        if not self._develop_raw_backend(kind=RAW_DEVELOP_SCENE):
+            self._pending_raw_switch_key = None
+
+    @Slot()
+    def edit_jpeg_for_current_image(self):
+        """Leave RAW mode: edit the photo's JPG (with its own recipe). The
+        RAW edits are saved to the developed JPG first, and the photo opens
+        in JPEG mode from now on until the RAW is edited again."""
+        if not self.image_files or not 0 <= self.current_index < len(self.image_files):
+            return
+        image_file = self.image_files[self.current_index]
+        if image_file.path.suffix.lower() not in JPG_EXTENSIONS:
+            self.update_status_message("This photo has no JPG.")
+            return
+        if self.current_edit_source_mode != "raw":
+            return
+        if not self._flush_current_live_edit_session_for_navigation():
+            error = getattr(self, "_last_save_prepare_error", None)
+            self.update_status_message(
+                f"Could not save the RAW edits ({error or 'save refused'}); "
+                "still editing the RAW.",
+                timeout=6000,
+            )
+            return
+        self._pending_raw_switch_key = None
+        self._set_edit_source_mode("jpeg")
+        self.load_image_for_editing()
+        self.update_status_message("Editing the JPG.", timeout=4000)
+
+    @Slot()
+    def redevelop_raw_for_current_image(self):
+        """Develop the current photo's RAW again (replacing its scene develop)
+        and edit it. RAW-mode edits already saved are replayed on the new
+        develop."""
+        if not self.image_files or not 0 <= self.current_index < len(self.image_files):
+            return
+        image_file = self.image_files[self.current_index]
+        if not image_file.has_raw:
+            self.update_status_message("No RAW file available.")
+            return
+        if self._block_if_saving(image_file.path):
+            return
+        if self._is_raw_development_in_flight(image_file, RAW_DEVELOP_SCENE):
+            self.update_status_message("RAW development already in progress.")
+            return
+        if self.current_edit_source_mode == "raw":
+            if not self._flush_current_live_edit_session_for_navigation():
+                error = getattr(self, "_last_save_prepare_error", None)
+                self.update_status_message(
+                    f"Could not save the RAW edits ({error or 'save refused'}); "
+                    "not developing again.",
+                    timeout=6000,
+                )
+                return
+        elif not self._save_jpeg_edits_before_raw():
+            return
+        self._pending_raw_switch_key = self._key(image_file.path)
+        if not self._develop_raw_backend(kind=RAW_DEVELOP_SCENE):
+            self._pending_raw_switch_key = None
+
+    def _raw_development_key_for_image(
+        self, image_file: ImageFile, kind: str = RAW_DEVELOP_HANDOFF
+    ) -> str:
+        path = (
+            image_file.raw_scene_path
+            if kind == RAW_DEVELOP_SCENE
+            else image_file.working_tif_path
         )
+        return self._key(path) or str(path)
 
-    def _is_raw_development_in_flight(self, image_file: ImageFile) -> bool:
-        key = self._raw_development_key_for_image(image_file)
+    def _is_raw_development_in_flight(
+        self, image_file: ImageFile, kind: Optional[str] = RAW_DEVELOP_HANDOFF
+    ) -> bool:
+        """kind None: a develop of either kind."""
+        kinds = (RAW_DEVELOP_SCENE, RAW_DEVELOP_HANDOFF) if kind is None else (kind,)
+        keys = {self._raw_development_key_for_image(image_file, k) for k in kinds}
         with self._raw_develop_lock:
-            return key in self._raw_developing_keys
+            return bool(keys & self._raw_developing_keys)
 
     @Slot(result=bool)
     def is_raw_developing_current(self) -> bool:
@@ -13163,10 +13356,14 @@ class AppController(
             0 <= self.current_index < len(self.image_files)
         ):
             return False
-        return self._is_raw_development_in_flight(self.image_files[self.current_index])
+        return self._is_raw_development_in_flight(
+            self.image_files[self.current_index], None
+        )
 
-    def _mark_raw_development_started(self, image_file: ImageFile) -> Optional[str]:
-        key = self._raw_development_key_for_image(image_file)
+    def _mark_raw_development_started(
+        self, image_file: ImageFile, kind: str = RAW_DEVELOP_HANDOFF
+    ) -> Optional[str]:
+        key = self._raw_development_key_for_image(image_file, kind)
         with self._raw_develop_lock:
             if key in self._raw_developing_keys:
                 return None
@@ -13248,8 +13445,345 @@ class AppController(
         configured = str(config.get("rawtherapee", "exe") or "")
         return os.path.expanduser(os.path.expandvars(configured.strip('" ')))
 
-    def _develop_raw_backend(self):
-        """Internal: Triggers the actual RawTherapee process."""
+    def _validated_rawtherapee_executable(self) -> Optional[str]:
+        """The configured rawtherapee-cli, validated; None (with a status
+        message) when it is missing or rejected."""
+        rt_exe = self._configured_rawtherapee_executable()
+        if not rt_exe or not os.path.exists(rt_exe):
+            self.update_status_message("RawTherapee not found. Check settings.")
+            log.error("RawTherapee executable not configured or missing: %s", rt_exe)
+            return None
+        valid, error = validate_executable_path(
+            rt_exe, app_type="rawtherapee", allow_custom_paths=True
+        )
+        if not valid:
+            self.update_status_message(f"RawTherapee validation failed: {error}")
+            log.error("RawTherapee executable rejected: %s", error)
+            return None
+        return rt_exe
+
+    def _run_raw_develop_process(
+        self,
+        operation: RawDevelopmentOperation,
+        develop_key: str,
+        cmd: List[str],
+    ) -> tuple[int, str, str]:
+        """Run one RawTherapee command for a develop operation (worker thread).
+
+        The process is registered on the operation so shutdown can stop it.
+        Raises RuntimeError when the operation was cancelled and
+        subprocess.TimeoutExpired after _RAW_DEVELOP_TIMEOUT_S.
+        """
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "env": child_environment(),
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        process = subprocess.Popen(cmd, shell=False, **popen_kwargs)
+        with self._raw_develop_lock:
+            current = self._raw_development_operations.get(develop_key)
+            if current is operation:
+                operation.process = process
+            cancelled = operation.cancel_requested or current is not operation
+        if cancelled:
+            self._stop_raw_process(process)
+            raise RuntimeError("RAW development cancelled")
+        try:
+            stdout, stderr = process.communicate(timeout=_RAW_DEVELOP_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            operation.cancel_requested = True
+            self._stop_raw_process(process)
+            raise
+        tool_name = Path(cmd[0]).stem or "rawtherapee-cli"
+        log_tool_output(tool_name, stdout)
+        log_tool_output(tool_name, stderr)
+        return process.returncode, stdout or "", stderr or ""
+
+    def _raw_operation_cancelled(
+        self, operation: RawDevelopmentOperation, develop_key: str
+    ) -> bool:
+        with self._raw_develop_lock:
+            current = self._raw_development_operations.get(develop_key)
+            return operation.cancel_requested or current is not operation
+
+    def _raw_look_reference_path(self, image_file: ImageFile) -> Optional[Path]:
+        """The picture a scene develop's look is fitted to: the photo's
+        camera JPG, or the copy of it from before FastStack saved edits over
+        it. None for a RAW without a JPG."""
+        jpg_path = image_file.path
+        if jpg_path.suffix.lower() not in JPG_EXTENSIONS or not jpg_path.exists():
+            return None
+        edit_state = self._get_sidecar_edit_state(jpg_path)
+        if isinstance(edit_state, dict) and edit_state.get("status") == "saved":
+            try:
+                target = edit_state.get("target_path")
+                if target and self._key(Path(target)) == self._key(jpg_path):
+                    source = self._edit_source_path_from_state(edit_state, jpg_path)
+                    if source != jpg_path and source.suffix.lower() in (
+                        *JPG_EXTENSIONS,
+                        ".tif",
+                        ".tiff",
+                    ):
+                        return source
+            except (OSError, TypeError, ValueError):
+                pass
+        return jpg_path
+
+    @staticmethod
+    def _reference_after_pending_saves(
+        reference_path: Optional[Path],
+        jpg_path: Optional[Path],
+        pending_saves: list,
+    ) -> Optional[Path]:
+        """Worker thread: wait for the photo's in-flight saves, and when the
+        look was to be fitted to the JPG itself, fit it to the backup the
+        first of them made (the JPG from before the save) instead."""
+        if not pending_saves:
+            return reference_path
+        done, not_done = concurrent.futures.wait(pending_saves, timeout=120)
+        if not_done:
+            log.warning("RAW develop: a JPEG save is still running; fitting anyway")
+        if reference_path is None or jpg_path is None or reference_path != jpg_path:
+            return reference_path
+        for future in pending_saves:
+            if future not in done:
+                continue
+            try:
+                outcome = future.result()
+            except Exception:  # pylint: disable=broad-exception-caught
+                continue
+            result = outcome.get("result") if isinstance(outcome, dict) else None
+            if (
+                isinstance(outcome, dict)
+                and outcome.get("success")
+                and isinstance(result, tuple)
+                and len(result) == 2
+                and result[1] is not None
+                and Path(result[1]).exists()
+            ):
+                return Path(result[1])
+        return reference_path
+
+    def _start_scene_develop(self) -> bool:
+        """Develop the current photo's RAW into its scene develop
+        (<stem>-linear.tif) on a worker thread. See imaging/raw_scene.py."""
+        if not self.image_files or not 0 <= self.current_index < len(self.image_files):
+            return False
+        image_file = self.image_files[self.current_index]
+        raw_path = image_file.raw_path
+        if not image_file.has_raw or raw_path is None or not raw_path.exists():
+            self.update_status_message("RAW file is missing.")
+            return False
+        rt_exe = self._validated_rawtherapee_executable()
+        if rt_exe is None:
+            return False
+        develop_key = self._mark_raw_development_started(image_file, RAW_DEVELOP_SCENE)
+        if develop_key is None:
+            self.update_status_message("RAW development already in progress.")
+            return False
+
+        scene_path = image_file.raw_scene_path
+        source_path = image_file.path
+        jpg_path = (
+            source_path
+            if source_path.suffix.lower() in JPG_EXTENSIONS and source_path.exists()
+            else None
+        )
+        reference_path = self._raw_look_reference_path(image_file)
+        # JPEG edits saved just before the develop (enable_raw_editing saves
+        # them first) may still be writing: the look must be fitted to the
+        # picture from before that save, which the save keeps as its backup.
+        pending_saves = [
+            entry["future"]
+            for entry in self._open_save_tracking.values()
+            if entry.get("future") is not None
+            and entry.get("save_image_key") == self._key(source_path)
+        ]
+        token = uuid.uuid4().hex[:8]
+        tmp_rt = scene_path.with_name(f".{scene_path.stem}_{token}.rt.tif")
+        tmp_ref = scene_path.with_name(f".{scene_path.stem}_{token}.ref.tif")
+        tmp_final = scene_path.with_name(f".{scene_path.stem}_{token}.tif")
+        operation_id = uuid.uuid4().hex
+        operation = RawDevelopmentOperation(
+            operation_id=operation_id,
+            develop_key=develop_key,
+            source_path=source_path,
+            raw_path=raw_path,
+            tif_path=scene_path,
+            tmp_tif_path=tmp_final,
+        )
+        with self._raw_develop_lock:
+            self._raw_development_operations[develop_key] = operation
+        self.update_status_message("Developing RAW... please wait.")
+        log.info("Starting RAW scene develop: %s -> %s", raw_path, scene_path)
+
+        def result(success: bool, error: Optional[str] = None):
+            return RawDevelopmentResult(
+                operation_id,
+                source_path,
+                scene_path,
+                develop_key,
+                success,
+                error,
+                RAW_DEVELOP_SCENE,
+            )
+
+        def worker():
+            completion = result(False, "RAW development did not complete.")
+            profiles: list[Path] = []
+            cmd: list[str] = []
+            try:
+                user_args: List[str] = []
+                rt_args = config.get("rawtherapee", "args")
+                if rt_args:
+                    try:
+                        user_args = parse_external_arguments(rt_args)
+                    except ValueError as e:
+                        log.error("Invalid rawtherapee args format: %s", e)
+                base_profile = rawtherapee_profile_args(
+                    rt_exe, raw_path, jpg_path, user_args, config.get
+                )
+                scene_profile = raw_scene.write_profile(
+                    raw_scene.SCENE_PROFILE, scene_path.parent
+                )
+                profiles.append(scene_profile)
+                # Output options last so user arguments cannot turn the
+                # float output into an integer one; -c must end the line.
+                cmd = [
+                    rt_exe,
+                    *base_profile,
+                    *user_args,
+                    "-p",
+                    str(scene_profile),
+                    "-t",
+                    "-b32",
+                    "-Y",
+                    "-o",
+                    str(tmp_rt),
+                    "-c",
+                    str(raw_path),
+                ]
+                code, stdout, stderr = self._run_raw_develop_process(
+                    operation, develop_key, cmd
+                )
+                if code != 0 or not tmp_rt.exists() or tmp_rt.stat().st_size == 0:
+                    raise RuntimeError(
+                        f"RawTherapee failed (exit code {code}):\n"
+                        f"Command: {' '.join(cmd)}\n"
+                        f"stderr: {stderr.strip() or '(no stderr)'}"
+                    )
+                if self._raw_operation_cancelled(operation, develop_key):
+                    raise RuntimeError("RAW development was cancelled.")
+                fit_reference = self._reference_after_pending_saves(
+                    reference_path, jpg_path, pending_saves
+                )
+                try:
+                    raw_stat = raw_path.stat()
+                    info = {
+                        "raw": raw_path.name,
+                        "raw_size": int(raw_stat.st_size),
+                        "raw_mtime_ns": int(raw_stat.st_mtime_ns),
+                    }
+                except OSError:
+                    info = {"raw": raw_path.name}
+                summary = raw_scene.finish_scene_develop(
+                    tmp_rt,
+                    tmp_final,
+                    jpg_path=jpg_path,
+                    reference_path=fit_reference,
+                    info=info,
+                )
+                if summary.get("needs_reference"):
+                    # No camera JPG to fit the look to (or it is cropped): fit
+                    # it to RawTherapee's own match of the embedded preview.
+                    reference_profile = raw_scene.write_profile(
+                        raw_scene.REFERENCE_PROFILE, scene_path.parent
+                    )
+                    profiles.append(reference_profile)
+                    ref_cmd = [
+                        rt_exe,
+                        *base_profile,
+                        *user_args,
+                        "-p",
+                        str(reference_profile),
+                        "-t",
+                        "-b16",
+                        "-Y",
+                        "-o",
+                        str(tmp_ref),
+                        "-c",
+                        str(raw_path),
+                    ]
+                    code, _stdout, stderr = self._run_raw_develop_process(
+                        operation, develop_key, ref_cmd
+                    )
+                    reference_ok = (
+                        code == 0 and tmp_ref.exists() and tmp_ref.stat().st_size > 0
+                    )
+                    if not reference_ok:
+                        log.warning(
+                            "RAW look reference render failed (exit %s); using the "
+                            "default look. %s",
+                            code,
+                            stderr.strip(),
+                        )
+                    if self._raw_operation_cancelled(operation, develop_key):
+                        raise RuntimeError("RAW development was cancelled.")
+                    summary = raw_scene.finish_scene_develop(
+                        tmp_rt,
+                        tmp_final,
+                        jpg_path=jpg_path,
+                        # Same frame as the first try (the camera's copy).
+                        reference_path=fit_reference,
+                        rawtherapee_reference=tmp_ref if reference_ok else None,
+                        fallback_to_default=True,
+                        info=info,
+                    )
+                log.info("RAW scene develop of %s: %s", raw_path.name, summary)
+                with self._raw_develop_lock:
+                    current = self._raw_development_operations.get(develop_key)
+                    if operation.cancel_requested or current is not operation:
+                        raise RuntimeError("RAW development was cancelled.")
+                    _safe_replace(tmp_final, scene_path)
+                completion = result(True)
+            except subprocess.TimeoutExpired:
+                err_msg = (
+                    f"RawTherapee timed out after {_RAW_DEVELOP_TIMEOUT_S} seconds."
+                    f"\nCommand: {' '.join(cmd)}"
+                )
+                log.error(err_msg)
+                completion = result(False, err_msg)
+            except Exception as e:
+                err_msg = str(e) or e.__class__.__name__
+                if "cancelled" in err_msg:
+                    log.info("RAW scene develop of %s cancelled", raw_path.name)
+                else:
+                    log.exception("RAW scene develop of %s failed", raw_path.name)
+                completion = result(False, err_msg)
+            finally:
+                for path in (tmp_rt, tmp_ref, tmp_final, *profiles):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                self._rawDevelopmentFinished.emit(completion)
+
+        thread = threading.Thread(target=worker, daemon=True, name="RawSceneDevelop")
+        operation.worker = thread
+        thread.start()
+        return True
+
+    def _develop_raw_backend(self, kind: str = RAW_DEVELOP_HANDOFF):
+        """Internal: Triggers the actual RawTherapee process.
+
+        kind RAW_DEVELOP_SCENE develops RAW mode's scene develop; the default
+        develops the image editor's 16-bit hand-over TIFF.
+        """
+        if kind == RAW_DEVELOP_SCENE:
+            return self._start_scene_develop()
         if not self.image_files:
             return False
 
@@ -13361,7 +13895,9 @@ class AppController(
                     raise RuntimeError("RAW development cancelled during shutdown")
 
                 try:
-                    stdout, stderr = process.communicate(timeout=60)
+                    stdout, stderr = process.communicate(
+                        timeout=_RAW_DEVELOP_TIMEOUT_S
+                    )
                 except subprocess.TimeoutExpired:
                     operation.cancel_requested = True
                     self._stop_raw_process(process)
@@ -13458,7 +13994,7 @@ class AppController(
                         err_msg,
                     )
             except subprocess.TimeoutExpired:
-                err_msg = f"RawTherapee timed out after 60 seconds.\nCommand: {cmd_str}"
+                err_msg = f"RawTherapee timed out after {_RAW_DEVELOP_TIMEOUT_S} seconds.\nCommand: {cmd_str}"
                 log.error(err_msg)
                 completion = RawDevelopmentResult(
                     operation_id,
@@ -13491,13 +14027,20 @@ class AppController(
         thread.start()
         return True
 
-    # Preserving legacy slot name for compatibility if QML calls it directly,
-    # but QML should call enable_raw_editing now.
-    # Actually provider.py calls this. I will update provider.py to call enable_raw_editing.
-    # But I'll keep this as a proxy to the new method just in case.
     @Slot()
     def develop_raw_for_current_image(self):
-        self.enable_raw_editing()
+        """Develop RAW (menu): edit the RAW, developing it first; when it is
+        already developed, develop it again (Re-develop RAW)."""
+        if (
+            self.image_files
+            and 0 <= self.current_index < len(self.image_files)
+            and self.is_valid_raw_scene(
+                self.image_files[self.current_index].raw_scene_path
+            )
+        ):
+            self.redevelop_raw_for_current_image()
+        else:
+            self.enable_raw_editing()
 
     # Return sentinels for load_image_for_editing():
     #   True  — a real reload was performed (new file or changed mtime)
@@ -13538,6 +14081,183 @@ class AppController(
             reason,
         )
 
+    def _ensure_edit_mode_for_photo(self, index: int) -> None:
+        """Give the photo at index the edit mode navigation would have given
+        it: the photo shown at startup (or after a rescan or a delete) did
+        not navigate. A RAW-only photo is always edited in RAW mode."""
+        path = self.image_files[index].path
+        try:
+            key = self._key(path)
+        except (OSError, TypeError, ValueError):
+            key = None
+        if key is not None and key != self._edit_mode_photo_key:
+            self._edit_mode_photo_key = key
+            mode = self._preferred_edit_source_mode(index)
+        else:
+            suffix = path.suffix.lower()
+            if suffix not in RAW_EXTENSIONS or suffix in JPG_EXTENSIONS:
+                return
+            mode = "raw"
+        if self.current_edit_source_mode != mode:
+            self.current_edit_source_mode = mode
+            self.editSourceModeChanged.emit(mode)
+
+    def _follow_current_photo_edit_mode(self) -> None:
+        """Give the photo on screen its edit mode on the paths that change it
+        without navigating (startup restore, rescans, deletes). A no-op when
+        the photo did not change: navigation has already set it."""
+        if not self.image_files or not 0 <= self.current_index < len(self.image_files):
+            return
+        try:
+            key = self._key(self.image_files[self.current_index].path)
+        except (OSError, TypeError, ValueError):
+            return
+        if key == self._edit_mode_photo_key:
+            return
+        self._pending_raw_switch_key = None
+        self._ensure_edit_mode_for_photo(self.current_index)
+        self.rawDevelopmentStateChanged.emit()
+        self._show_raw_mode_arrival(self.current_index)
+
+    def _show_raw_mode_arrival(self, index: int) -> None:
+        """A photo that opens in RAW mode: with the editor closed (nothing
+        else loads it), render the RAW for the loupe. A JPG photo also says so
+        (what is edited is not the JPG on disk). A RAW-only photo is rendered
+        once it has a develop; an undeveloped one keeps its own preview
+        (arriving never starts RawTherapee)."""
+        if self.current_edit_source_mode != "raw":
+            return
+        suffix = self.image_files[index].path.suffix.lower()
+        raw_only = suffix not in JPG_EXTENSIONS
+        if raw_only and suffix not in RAW_EXTENSIONS:
+            return
+        if not raw_only:
+            self.update_status_message(
+                "Editing the RAW (Actions > Edit JPG for the JPG).", timeout=3000
+            )
+        if not self.ui_state.isEditorOpen:
+            self._schedule_raw_arrival_load(index, needs_develop_check=raw_only)
+
+    # Arrowing through photos only loads the one you stop on.
+    _RAW_ARRIVAL_LOAD_DELAY_MS = 200
+
+    def _schedule_raw_arrival_load(
+        self, index: int, *, needs_develop_check: bool = False
+    ) -> None:
+        """A photo that opened in RAW mode with the editor closed loads its
+        develop in the background (debounced), so the loupe shows the RAW's
+        render instead of the JPG. The compact editor loads it itself.
+        needs_develop_check: load only if the develop exists (a RAW-only
+        photo, whose load would otherwise develop it)."""
+        self._raw_arrival_load_token += 1
+        token = self._raw_arrival_load_token
+
+        def load():
+            if (
+                token != self._raw_arrival_load_token
+                or self._shutting_down
+                or not 0 <= index < len(self.image_files)  # list emptied since
+                or self.current_index != index
+                or self.current_edit_source_mode != "raw"
+                or self.ui_state.isEditorOpen
+            ):
+                return
+            if needs_develop_check and not self.is_valid_raw_scene(
+                self.image_files[index].raw_scene_path
+            ):
+                return
+            self.load_image_for_editing_preview()
+
+        QTimer.singleShot(self._RAW_ARRIVAL_LOAD_DELAY_MS, self, load)
+
+    def _preferred_edit_source_mode(self, index: int) -> str:
+        """The mode the photo at index opens in.
+
+        RAW for a RAW-only photo. For a photo with a JPG and a RAW: the mode
+        the user last chose for it this session, else the mode of its newer
+        saved recipe (the RAW one lives in the developed JPG's entry). RAW
+        only when its develop is ready: arriving at a photo never starts
+        RawTherapee.
+        """
+        return self._opening_edit_source_mode(self.image_files[index])
+
+    def _opening_edit_source_mode(self, image_file: ImageFile) -> str:
+        """_preferred_edit_source_mode for an ImageFile (also the mode that
+        picks an off-screen photo's export, see _export_path_for)."""
+        suffix = image_file.path.suffix.lower()
+        if suffix in RAW_EXTENSIONS and suffix not in JPG_EXTENSIONS:
+            return "raw"
+        if suffix not in JPG_EXTENSIONS or not image_file.has_raw:
+            return "jpeg"
+        try:
+            chosen = self._edit_source_mode_by_key.get(self._key(image_file.path))
+        except (OSError, TypeError, ValueError):
+            chosen = None
+        if chosen is None:
+            chosen = "raw" if self._raw_recipe_is_newer(image_file) else "jpeg"
+        if chosen == "raw" and not self.is_valid_raw_scene(image_file.raw_scene_path):
+            return "jpeg"
+        return chosen
+
+    def _saved_recipe_time(self, metadata_path: Path, *, raw: bool) -> str:
+        """When the recipe in metadata_path's sidecar entry was saved (ISO
+        text, "" for none). raw: count only a RAW recipe (its source a scene
+        develop), else only a JPEG one."""
+        meta = self.sidecar.get_metadata(metadata_path, create=False)
+        state = getattr(meta, "edit_state", None) if meta is not None else None
+        if not isinstance(state, dict) or state.get("status") not in (
+            "pending_save",
+            "saved",
+        ):
+            return ""
+        source = str(state.get("source_path") or "")
+        if source.lower().endswith(raw_scene.SCENE_SUFFIX) != raw:
+            return ""
+        return str(state.get("saved_at") or state.get("created_at") or "")
+
+    def _raw_recipe_is_newer(self, image_file: ImageFile) -> bool:
+        """True when the photo's RAW recipe was saved after its JPG recipe
+        (or it has only a RAW recipe)."""
+        raw_time = self._saved_recipe_time(image_file.developed_jpg_path, raw=True)
+        if not raw_time:
+            return False
+        return raw_time >= self._saved_recipe_time(image_file.path, raw=False)
+
+    def _request_scene_develop_for_current_image(self) -> None:
+        """RAW mode with no scene develop yet (a RAW without a JPG): develop
+        it; its completion loads the editor."""
+        if not self.image_files or not 0 <= self.current_index < len(self.image_files):
+            return
+        image_file = self.image_files[self.current_index]
+        self._pending_raw_switch_key = self._key(image_file.path)
+        if self._is_raw_development_in_flight(image_file, RAW_DEVELOP_SCENE):
+            return
+        if not self._develop_raw_backend(kind=RAW_DEVELOP_SCENE):
+            self._pending_raw_switch_key = None
+
+    @staticmethod
+    def _raw_mode_source_exif(image_file: ImageFile) -> Optional[bytes]:
+        """EXIF for RAW mode's output: the camera JPG's, else the RAW's."""
+        jpeg_path = image_file.path
+        if jpeg_path.suffix.lower() in JPG_EXTENSIONS and jpeg_path.exists():
+            try:
+                with Image.open(jpeg_path) as src_im:
+                    return src_im.info.get("exif")
+            except Exception as e:
+                log.warning("Failed to capture source EXIF from %s: %s", jpeg_path, e)
+                return None
+        raw_path = image_file.raw_path
+        if raw_path is None:
+            return None
+        try:
+            from faststack.io.exif_restore import load_exif
+
+            exif = load_exif(raw_path)
+            return exif.tobytes() if exif else None
+        except Exception as e:
+            log.warning("Failed to capture source EXIF from %s: %s", raw_path, e)
+            return None
+
     @Slot(result=bool)
     def load_image_for_editing_preview(self):
         """Prepare a detached editor on a worker; install it on the Qt thread."""
@@ -13550,16 +14270,15 @@ class AppController(
             or not 0 <= index < len(self.image_files)
         ):
             return False
+        self._ensure_edit_mode_for_photo(index)
         active_path = (
             Path(self.view_override_path)
             if self.view_override_path
             else self.get_active_edit_path(index)
         )
-        if (
-            self.current_edit_source_mode == "raw"
-            and active_path.suffix.lower() in RAW_EXTENSIONS
-        ):
-            self._develop_raw_backend()
+        if active_path.suffix.lower() in RAW_EXTENSIONS:
+            # RAW mode without a develop yet: develop it, then load.
+            self._request_scene_develop_for_current_image()
             return False
         load_path, _ = self._active_edit_load_path(active_path)
         original_editor = self.image_editor
@@ -13568,26 +14287,19 @@ class AppController(
         editor.preview_master_box = original_editor.preview_master_box
         editor.levels_soft_knee = original_editor.levels_soft_knee
         editor.export_dither = original_editor.export_dither
-        source_exif_path = (
-            self.image_files[index].path
-            if self.current_edit_source_mode == "raw"
-            else None
+        source_exif_image = (
+            self.image_files[index] if self.current_edit_source_mode == "raw" else None
         )
         if self._editor_load_future is not None:
             self._editor_load_future.cancel()
 
         def prepare():
             started = time.perf_counter()
-            source_exif = None
-            if source_exif_path is not None and source_exif_path.suffix.lower() not in (
-                ".tif",
-                ".tiff",
-            ):
-                try:
-                    with Image.open(source_exif_path) as source_image:
-                        source_exif = source_image.info.get("exif")
-                except OSError:
-                    log.warning("Could not read source EXIF for %s", source_exif_path)
+            source_exif = (
+                self._raw_mode_source_exif(source_exif_image)
+                if source_exif_image is not None
+                else None
+            )
             loaded = editor.load_image(
                 str(load_path), source_exif=source_exif, preview_only=True
             )
@@ -13710,15 +14422,14 @@ class AppController(
                 self.ui_state.isEditorOpen = False
             return False
         try:
+            self._ensure_edit_mode_for_photo(self.current_index)
             if self.view_override_path:
                 active_path = Path(self.view_override_path)
             else:
                 active_path = self.get_active_edit_path(self.current_index)
-            if (
-                self.current_edit_source_mode == "raw"
-                and active_path.suffix.lower() in RAW_EXTENSIONS
-            ):
-                self._develop_raw_backend()
+            if active_path.suffix.lower() in RAW_EXTENSIONS:
+                # As in load_image_for_editing_preview: develop it first.
+                self._request_scene_develop_for_current_image()
                 return False
             load_path, _edit_state = self._active_edit_load_path(active_path)
             filepath = str(active_path)
@@ -13772,21 +14483,10 @@ class AppController(
             # Determine if we should capture source EXIF (e.g., for RAW mode)
             source_exif = None
             if self.current_edit_source_mode == "raw":
-                # Capture EXIF from the original JPEG to preserve in developed JPG
-                image_file = self.image_files[self.current_index]
-                jpeg_path = image_file.path
-                # Only if the main path isn't itself a TIFF (avoid recursion)
-                if (
-                    jpeg_path.suffix.lower() not in (".tif", ".tiff")
-                    and jpeg_path.exists()
-                ):
-                    try:
-                        with Image.open(jpeg_path) as src_im:
-                            source_exif = src_im.info.get("exif")
-                    except Exception as e:
-                        log.warning(
-                            "Failed to capture source EXIF from %s: %s", jpeg_path, e
-                        )
+                # The camera's EXIF (JPG, else the RAW's) for the developed JPG
+                source_exif = self._raw_mode_source_exif(
+                    self.image_files[self.current_index]
+                )
 
             # Load into editor
             if prepared_editor is not None or self.image_editor.load_image(
@@ -13815,6 +14515,7 @@ class AppController(
                         restored and self._current_live_session_has_meaningful_edits()
                     ),
                 )
+                self._leave_seeded_raw_geometry_unsaved()
                 # Notify UIState to update bindings
                 # We do this via signals or by calling the update function on UIState if available
                 # But UIState listens to editor signals?
@@ -13872,7 +14573,9 @@ class AppController(
         # resolution), visible blur, and a sourceSize change that breaks the
         # zoom percentage and Ctrl+1 (1:1 of preview pixels instead of
         # native pixels).
-        if self._is_current_live_edit_session_dirty():
+        # RAW mode always renders: the decoded file is the JPG, which shows
+        # neither the RAW develop nor its recipe.
+        if self._is_current_live_edit_session_dirty() or self._loupe_shows_scene_render():
             self._kick_preview_worker()
         # Notify UI
         self.ui_state.editorImageChanged.emit()
@@ -13898,21 +14601,78 @@ class AppController(
         self._mark_raw_development_finished(result.develop_key, result.operation_id)
         if self._continue_image_editor_after_develop(result):
             return
+        if getattr(result, "kind", RAW_DEVELOP_HANDOFF) == RAW_DEVELOP_SCENE:
+            self._on_scene_develop_finished(result)
+            return
         if result.success:
+            # Only P (the image editor hand-over) starts these; a hand-over
+            # cancelled by navigation ends here.
             self.update_status_message("RAW Development complete.")
-            if (
-                self.image_files
-                and 0 <= self.current_index < len(self.image_files)
-                and self._key(result.source_path)
-                == self._key(self.image_files[self.current_index].path)
-                and result.develop_key
-                == self._raw_development_key_for_image(
-                    self.image_files[self.current_index]
-                )
-            ):
-                self.load_image_for_editing()
         else:
             self.update_status_message(f"Development failed: {result.error}")
+
+    def _on_scene_develop_finished(self, result: RawDevelopmentResult) -> None:
+        """A scene develop finished: switch the editor to RAW mode when it was
+        asked for this photo and the photo is still on screen."""
+        on_same_image = (
+            bool(self.image_files)
+            and 0 <= self.current_index < len(self.image_files)
+            and self._key(result.source_path)
+            == self._key(self.image_files[self.current_index].path)
+        )
+        image_key = self._key(result.source_path)
+        wanted = on_same_image and (
+            self._pending_raw_switch_key == image_key
+            or self.current_edit_source_mode == "raw"
+            or self._edit_source_mode_by_key.get(image_key) == "raw"
+        )
+        if self._pending_raw_switch_key == image_key:
+            self._pending_raw_switch_key = None
+        self.sync_ui_state()
+        if not result.success:
+            first_line = (result.error or "unknown error").splitlines()[0]
+            self.update_status_message(
+                f"RAW development failed: {first_line}", timeout=8000
+            )
+            return
+        if not wanted:
+            self.update_status_message("RAW developed.")
+            return
+        if self.current_edit_source_mode != "raw":
+            # Edits made to the JPEG while the RAW developed are saved too.
+            if not self._save_jpeg_edits_before_raw():
+                return
+            self._set_edit_source_mode("raw")
+            message = "RAW developed. Editing the RAW."
+        else:
+            # Re-develop: RAW edits made while it ran are saved (to the
+            # developed JPG, from the old develop) and replayed on the new one.
+            if not self._flush_current_live_edit_session_for_navigation():
+                error = getattr(self, "_last_save_prepare_error", None)
+                self.update_status_message(
+                    f"RAW developed again, but the RAW edits could not be saved "
+                    f"({error or 'save refused'}); still showing the old develop.",
+                    timeout=8000,
+                )
+                return
+            message = "RAW developed again."
+        self.update_status_message(message, timeout=6000)
+        if (
+            self.load_image_for_editing()
+            and self.current_edit_source_mode == "raw"
+            and message == "RAW developed again."
+            and self._current_live_session_has_meaningful_edits()
+        ):
+            # The developed JPG was rendered from the old develop: leave the
+            # replayed edits unsaved, so leaving the photo (or a save) writes
+            # it again from the new one.
+            with self.image_editor._lock:
+                self.image_editor._edits_rev += 1
+            self.update_status_message(
+                "RAW developed again. Its edits are saved to the developed JPG "
+                "when you leave the photo or save.",
+                timeout=6000,
+            )
 
     @Slot(result=DecodedImage)
     def get_preview_data(self) -> Optional[DecodedImage]:
@@ -14169,6 +14929,13 @@ class AppController(
             self.update_status_message("Apply or cancel the crop before brushing")
             return False
         if self._is_grid_view_active or not self.image_files:
+            return False
+        if tool in ("stack", "halo") and self.current_edit_source_mode == "raw":
+            # Both blend display pixels (other JPGs, inpainted patches) into
+            # the photo; a RAW scene develop holds linear light instead.
+            self.update_status_message(
+                "Stack paint and halo removal work on the JPG, not in RAW mode."
+            )
             return False
         if not self.ui_state.isEditorOpen or self.ui_state.isEditorExpanded:
             self.ui_state.isEditorExpanded = False
@@ -14456,6 +15223,11 @@ class AppController(
             radius=float(self.ui_state.brushRadius),
             hardness=float(self.ui_state.brushHardness),
             mode=STROKE_ERASE if erase else STROKE_PAINT,
+            # Stack paint and halo are capped at full strength anyway; only
+            # dodge & burn coats can build up.
+            build_up=(
+                self.ui_state.brushTool != "local" or bool(self.ui_state.brushBuildUp)
+            ),
         )
         for layer_id in layer_ids:
             mask = self.image_editor._mask_assets.setdefault(layer_id, MaskData())
@@ -14606,6 +15378,13 @@ class AppController(
     @Slot(float)
     def set_brush_hardness(self, hardness: float):
         self.ui_state.brushHardness = min(1.0, max(0.0, float(hardness)))
+
+    @Slot(bool)
+    def set_brush_build_up(self, value: bool):
+        """Dodge & burn: overlapping strokes add up, or fill to one coat."""
+        self.ui_state.brushBuildUp = bool(value)
+        config.set("core", "brush_build_up", "true" if value else "false")
+        config.save()
 
     @Slot()
     def toggle_local_overlay(self):
@@ -15947,7 +16726,15 @@ class AppController(
                 render_full_resolution,
                 display_long_edge,
                 preview_edits_override,
-                self.previewReady.emit,
+                # Zoomed in on a RAW render, a preview-sized first frame would
+                # show soft until the full-size one lands: keep the last one.
+                (
+                    None
+                    if render_full_resolution
+                    and display_long_edge is None
+                    and self._loupe_shows_scene_render()
+                    else self.previewReady.emit
+                ),
                 quick_output_size,
                 quick_downscale_long_edge,
             )
@@ -17632,6 +18419,13 @@ class AppController(
 
         image_file = self.image_files[index]
         filepath = str(image_file.path)
+        suffix = image_file.path.suffix.lower()
+        if suffix in RAW_EXTENSIONS and suffix not in JPG_EXTENSIONS:
+            # A RAW-only photo is edited through its RAW develop, which is
+            # never written; its edits save to the developed JPG from the
+            # editor. Batch auto levels leaves it alone.
+            log.info("batch auto levels: skipping RAW-only %s", image_file.path.name)
+            return False
 
         # Load image into editor
         if (
@@ -17650,14 +18444,28 @@ class AppController(
         saved_index = self.current_index
         saved_override_path = self.view_override_path
         saved_override_kind = self.view_override_kind
+        # RAW mode belongs to the image on screen as well: batch items are
+        # their JPGs (the editor loaded image_file.path above).
+        saved_edit_source_mode = self.current_edit_source_mode
+        saved_edit_mode_photo_key = self._edit_mode_photo_key
         self.current_index = index
         self.view_override_path = None
         self.view_override_kind = None
+        self.current_edit_source_mode = "jpeg"
+        # Not chosen again for the item by the editor load: it is the JPG.
+        self._edit_mode_photo_key = self._key(image_file.path)
 
         try:
             try:
                 expected_source = self.get_active_edit_path(index)
             except (IndexError, OSError, TypeError, ValueError):
+                return False
+            if raw_scene.is_scene_tiff(Path(expected_source)):
+                # Saved below in place: never over a RAW develop.
+                log.warning(
+                    "batch auto levels: %s is a RAW develop; skipping",
+                    expected_source,
+                )
                 return False
 
             self._last_auto_levels_msg = ""
@@ -17735,6 +18543,8 @@ class AppController(
             self.current_index = saved_index
             self.view_override_path = saved_override_path
             self.view_override_kind = saved_override_kind
+            self.current_edit_source_mode = saved_edit_source_mode
+            self._edit_mode_photo_key = saved_edit_mode_photo_key
 
     # --- Batch Auto Levels ---
 

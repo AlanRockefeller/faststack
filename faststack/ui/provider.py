@@ -15,6 +15,7 @@ from PySide6.QtQuick import QQuickImageProvider
 
 from faststack.config import config
 from faststack.imaging.cache import build_cache_key
+from faststack.io.indexer import JPG_EXTENSIONS
 from faststack.io.utils import normalize_path_key
 
 # Try to import QColorSpace if available (Qt 6+)
@@ -115,15 +116,25 @@ def select_loupe_preview_buffer(
     )
     # A committed live preview is sufficient on its own; with the editor open
     # or an auto-adjust session active the editor preview is accepted too.
-    # Zoomed in, the full-resolution decode wins over the low-res preview.
+    # Zoomed in, the full-resolution decode wins over the low-res preview,
+    # except in RAW mode: the decoded file is the JPG, not the RAW, so the
+    # editor's render (full resolution while zoomed) is what shows it.
+    shows_scene = False
+    scene_check = getattr(controller, "_loupe_shows_scene_render", None)
+    if callable(scene_check):
+        try:
+            shows_scene = bool(scene_check())
+        except Exception:
+            shows_scene = False
     if (
         (
             controller.ui_state.isEditorOpen
             or has_active_auto_adjust
             or has_current_live_preview
+            or shows_scene
         )
         and is_current
-        and not controller.ui_state.isZoomed
+        and (not controller.ui_state.isZoomed or shows_scene)
         and has_valid_preview_buffer
     ):
         return LoupePreviewSelection(
@@ -768,6 +779,7 @@ class UIState(QObject):
     is_brush_mode_changed = Signal(bool)
     brush_radius_changed = Signal(float)
     brush_hardness_changed = Signal(float)
+    brush_build_up_changed = Signal(bool)
     brush_crop_scale_changed = Signal()
     brush_pan_held_changed = Signal(bool)
     # White balance picker (the compact editor's "Pick" button)
@@ -873,6 +885,8 @@ class UIState(QObject):
         self._is_brush_mode = False
         self._brush_radius = 0.03
         self._brush_hardness = 0.5
+        # Dodge & burn: overlapping strokes add up (True) or fill to one coat.
+        self._brush_build_up = False
         self._brush_crop_scale = [1.0, 1.0]
         self._brush_pan_held = False
         # White balance picker: on while the next click on the photo sets
@@ -1223,11 +1237,35 @@ class UIState(QObject):
             return False
         return files[idx].has_working_tif
 
+    @Property(bool, notify=metadataChanged)
+    def hasRawDevelop(self):
+        """True when the current photo's RAW has a scene develop (RAW mode's
+        <stem>-linear.tif)."""
+        files = self.app_controller.image_files
+        idx = self.app_controller.current_index
+        if not files or not (0 <= idx < len(files)):
+            return False
+        return files[idx].has_raw_scene
+
     @Slot()
     def enableRawEditing(self):
         """Switches to RAW editing mode."""
         if hasattr(self.app_controller, "enable_raw_editing"):
             self.app_controller.enable_raw_editing()
+
+    @Slot()
+    def editJpeg(self):
+        """Leaves RAW mode for the photo's JPG (Edit JPG)."""
+        self.app_controller.edit_jpeg_for_current_image()
+
+    @Property(bool, notify=metadataChanged)
+    def hasJpeg(self):
+        """True when the current photo is a JPG (so RAW mode can be left)."""
+        files = self.app_controller.image_files
+        idx = self.app_controller.current_index
+        if not files or not (0 <= idx < len(files)):
+            return False
+        return files[idx].path.suffix.lower() in JPG_EXTENSIONS
 
     @Property(bool, notify=editSourceModeChanged)
     def isRawActive(self):
@@ -1249,7 +1287,8 @@ class UIState(QObject):
 
     @Slot()
     def developRaw(self):
-        # Legacy support
+        """Re-develop RAW (actions menu): develop the RAW again, or for the
+        first time when it has no develop yet."""
         self.app_controller.develop_raw_for_current_image()
 
     @Property(str, notify=stackSummaryChanged)
@@ -1273,10 +1312,21 @@ class UIState(QObject):
 
         if self.app_controller.current_edit_source_mode == "raw":
             if self.isRawDeveloping:
-                return "Editing: RAW (developing working .tif...)"
-            if self.hasWorkingTif:
-                return "Editing: RAW (writes working .tif + creates -developed.jpg; original JPG untouched)"
+                return "Editing: RAW (developing...)"
+            if self.hasRawDevelop:
+                return "Editing: RAW (saves -developed.jpg; the RAW develop and the original JPG are untouched)"
             return "Editing: RAW selected (develop RAW before saving)"
+        controller = self.app_controller
+        files = controller.image_files
+        idx = controller.current_index
+        if (
+            self.isRawDeveloping
+            and files
+            and 0 <= idx < len(files)
+            and getattr(controller, "_pending_raw_switch_key", None)
+            == controller._key(files[idx].path)
+        ):
+            return "Editing: JPEG (will overwrite JPG; switches to the RAW when it is developed)"
         return "Editing: JPEG (will overwrite JPG)"
 
     @Property(str, notify=statusMessageChanged)
@@ -1565,6 +1615,14 @@ class UIState(QObject):
     @Slot(str)
     def set_rawtherapee_path(self, path):
         self.app_controller.set_rawtherapee_path(path)
+
+    @Slot(result=str)
+    def get_rawtherapee_editor_path(self):
+        return self.app_controller.get_rawtherapee_editor_path()
+
+    @Slot(str)
+    def set_rawtherapee_editor_path(self, path):
+        self.app_controller.set_rawtherapee_editor_path(path)
 
     @Slot(result=str)
     def get_raw_source_dir(self):
@@ -2552,6 +2610,17 @@ class UIState(QObject):
         if self._brush_hardness != new_value:
             self._brush_hardness = new_value
             self.brush_hardness_changed.emit(new_value)
+
+    @Property(bool, notify=brush_build_up_changed)
+    def brushBuildUp(self) -> bool:
+        return self._brush_build_up
+
+    @brushBuildUp.setter
+    def brushBuildUp(self, new_value: bool):
+        new_value = bool(new_value)
+        if self._brush_build_up != new_value:
+            self._brush_build_up = new_value
+            self.brush_build_up_changed.emit(new_value)
 
     @Property("QVariantList", notify=brush_crop_scale_changed)
     def brushCropScale(self) -> list:

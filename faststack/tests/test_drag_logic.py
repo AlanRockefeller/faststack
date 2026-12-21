@@ -11,7 +11,12 @@ from faststack.models import ImageFile
 def get_drag_paths(
     image_files, current_index, existing_indices, current_edit_source_mode
 ):
-    fake = SimpleNamespace(current_edit_source_mode=current_edit_source_mode)
+    # The dragged photo is the one on screen: the current mode decides.
+    fake = SimpleNamespace(
+        current_edit_source_mode=current_edit_source_mode,
+        image_files=image_files,
+        current_index=current_index,
+    )
     return [
         AppController._export_path_for(fake, image_files[idx])
         for idx in existing_indices

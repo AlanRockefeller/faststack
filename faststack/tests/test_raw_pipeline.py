@@ -47,6 +47,10 @@ class DummyImageFile:
         return self.path.with_name(f"{self.path.stem}-working.tif")
 
     @property
+    def raw_scene_path(self) -> Path:
+        return self.path.with_name(f"{self.path.stem}-linear.tif")
+
+    @property
     def developed_jpg_path(self) -> Path:
         return self.path.with_name(f"{self.path.stem}-developed.jpg")
 
@@ -292,13 +296,23 @@ class TestRawPipeline(unittest.TestCase):
         app.update_status_message = MagicMock()
         app.load_image_for_editing = MagicMock()
         app.enable_raw_editing = MagicMock()
+        app.redevelop_raw_for_current_image = MagicMock()
+        app.is_valid_raw_scene = MagicMock(return_value=False)
 
         # Bind real method
         func = AppController.develop_raw_for_current_image.__get__(app, AppController)
         func()
 
-        # Verify delegation
+        # Not developed yet: delegates to enable_raw_editing (develop, then edit)
         app.enable_raw_editing.assert_called_once()
+        app.redevelop_raw_for_current_image.assert_not_called()
+
+        # Already developed: Re-develop RAW
+        app.enable_raw_editing.reset_mock()
+        app.is_valid_raw_scene.return_value = True
+        func()
+        app.redevelop_raw_for_current_image.assert_called_once()
+        app.enable_raw_editing.assert_not_called()
 
     def test_editor_float_pipeline_io(self):
         """

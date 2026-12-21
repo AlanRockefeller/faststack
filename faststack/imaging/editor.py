@@ -70,6 +70,8 @@ from faststack.imaging.stack_paint import (
     warp_source_to_base,
 )
 from faststack.imaging.wb_pick import read_disc
+from faststack.imaging import raw_scene
+from faststack.imaging.raw_look import RawLook, compress_gamut, srgb_encode_extended
 from faststack.io.indexer import JPG_EXTENSIONS
 from faststack.io.utils import fsync_directory, fsync_file
 from faststack.models import DecodedImage
@@ -89,6 +91,30 @@ cv2: Any = _CV2_UNLOADED
 
 # _apply_edits default for depth_map_override: use the live editor's map.
 _LIVE_DEPTH_MAP: Any = object()
+# Default for _apply_edits(scene_look=...): the live session's look.
+_LIVE_SCENE_LOOK: Any = object()
+
+# RAW mode (scene develops) only: Shadows lifts up to this many times the
+# JPEG gain (the RAW holds clean shadow detail an 8-bit JPEG does not).
+_SCENE_SHADOWS_BOOST = 2.0
+
+_SRGB_ICC_BYTES: Optional[bytes] = None
+
+
+def _srgb_icc_bytes() -> Optional[bytes]:
+    """An sRGB ICC profile for renders of scene develops (cached)."""
+    global _SRGB_ICC_BYTES
+    if _SRGB_ICC_BYTES is None:
+        try:
+            from PIL import ImageCms
+
+            _SRGB_ICC_BYTES = ImageCms.ImageCmsProfile(
+                ImageCms.createProfile("sRGB")
+            ).tobytes()
+        except Exception:
+            log.debug("Could not build an sRGB ICC profile", exc_info=True)
+            _SRGB_ICC_BYTES = b""
+    return _SRGB_ICC_BYTES or None
 
 
 def _get_cv2():
@@ -1179,6 +1205,10 @@ class ImageEditor:
         # save worker. Replaced wholesale, never mutated, so the render and
         # save workers read it without locking.
         self._depth_map: Optional[DepthMap] = None
+        # RAW mode: the loaded file is a scene develop (linear light, see
+        # faststack/imaging/raw_scene.py) and this is the look that renders
+        # it. None for every other source. Rebound only by load_image().
+        self._scene_look: Optional[RawLook] = None
 
         # Rendering preferences pushed in from AppController config:
         # soft shoulder/toe on the levels ramp, and TPDF dither on 8-bit
@@ -1205,6 +1235,7 @@ class ImageEditor:
                 and self._cached_preview is None
                 and self._cached_rev == -1
                 and self.bit_depth == 8
+                and self._scene_look is None
                 and self._source_exif_bytes is None
                 and self._last_highlight_state is None
                 and self._cached_highlight_analysis is None
@@ -1226,6 +1257,7 @@ class ImageEditor:
             self._cached_preview = None
             self._cached_rev = -1
             self.bit_depth = 8
+            self._scene_look = None
             self._source_exif_bytes = None
             self._last_highlight_state = None  # Explicit reset
             self._cached_highlight_analysis = None
@@ -1399,6 +1431,59 @@ class ImageEditor:
             and not effective_layers(edits)
         )
 
+    @staticmethod
+    def _scene_display_original(
+        scene: np.ndarray, look: RawLook, source_exif: Optional[bytes]
+    ) -> Image.Image:
+        """The 8-bit stand-in for original_image of a scene develop.
+
+        The editor works on the float master; original_image of a scene
+        session only supplies size, EXIF and ICC (and pixels to the few
+        8-bit-only paths, which scene sessions skip). It is rendered small
+        through the look and scaled up, which costs a fraction of a
+        full-resolution render.
+        """
+        cv2 = _get_cv2()
+        h, w = scene.shape[:2]
+        scale = min(1.0, 1280.0 / max(h, w))
+        small = scene
+        if scale < 1.0 and cv2 is not None:
+            small = cv2.resize(
+                scene,
+                (max(1, round(w * scale)), max(1, round(h * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        image = Image.fromarray(raw_scene.render_preview_u8(small, look), mode="RGB")
+        if image.size != (w, h):
+            image = image.resize((w, h), Image.Resampling.BILINEAR)
+        icc = _srgb_icc_bytes()
+        if icc:
+            image.info["icc_profile"] = icc
+        if source_exif:
+            image.info["exif"] = source_exif
+        return image
+
+    @property
+    def is_scene_source(self) -> bool:
+        """True when the loaded file is a RAW scene develop (RAW mode)."""
+        return self._scene_look is not None
+
+    def display_rgb_for_analysis(
+        self, base: np.ndarray, look: Any = _LIVE_SCENE_LOOK
+    ) -> np.ndarray:
+        """base as displayed with no edits, sRGB in [0, 1]: base itself for
+        ordinary sources, the look's rendering for a scene develop. For tools
+        that read the picture (depth) rather than edit it. look defaults to
+        the live session's."""
+        if look is _LIVE_SCENE_LOOK:
+            look = self._scene_look
+        if look is None:
+            return base
+        display = look.apply(base)
+        compress_gamut(display)
+        np.clip(display, 0.0, 1.0, out=display)
+        return _linear_to_srgb_fast(display)
+
     def load_image(
         self,
         filepath: str,
@@ -1426,6 +1511,7 @@ class ImageEditor:
                 self.current_filepath = None
                 self.source_filepath = None
                 self.session_id = None
+                self._scene_look = None
                 self._source_exif_bytes = None
                 self._edits_rev += 1
                 self._cached_preview = None
@@ -1470,6 +1556,17 @@ class ImageEditor:
         _is_jpeg = load_filepath.suffix.lower() in JPG_EXTENSIONS
 
         try:
+            # --- RAW mode: a scene develop (float TIFF, linear light) ---
+            # Pillow cannot open float TIFFs, so this is read before any
+            # other decoder looks at the file.
+            scene_loaded = None
+            if _is_tiff:
+                try:
+                    scene_loaded = raw_scene.read_scene_tiff(load_filepath)
+                except Exception as e:
+                    log.warning("Could not read %s as a scene develop: %s", load_filepath, e)
+                    scene_loaded = None
+
             # --- JPEG fast path: decode pixels with TurboJPEG ---
             # JPEGs are always 8-bit, so the OpenCV 16-bit probe is pointless
             # and Pillow's full decode (~150ms at 20MP) can be replaced by
@@ -1502,7 +1599,7 @@ class ImageEditor:
                 ):
                     jpeg_arr = None
 
-            if jpeg_arr is None:
+            if jpeg_arr is None and scene_loaded is None:
                 # We must load and close the original file handle immediately
                 with Image.open(load_filepath) as im:
                     # Keep original PIL for EXIF/Format preservation
@@ -1512,9 +1609,19 @@ class ImageEditor:
 
             loaded_bit_depth = 8
             loaded_float_image = None
+            loaded_scene_look: Optional[RawLook] = None
             float_image_orientation_applied = False
 
-            if jpeg_arr is not None:
+            if scene_loaded is not None:
+                # Developed upright, already trimmed to the camera frame.
+                loaded_float_image, loaded_scene_look, _scene_meta = scene_loaded
+                loaded_bit_depth = 16
+                orientation = 1
+                loaded_original = self._scene_display_original(
+                    loaded_float_image, loaded_scene_look, source_exif
+                )
+                log.info("Loaded RAW scene develop: %s", load_filepath)
+            elif jpeg_arr is not None:
                 orientation = get_exif_orientation(load_filepath, exif=jpeg_meta_exif)
                 if orientation > 1:
                     # apply_orientation_to_np may return a non-contiguous view
@@ -1771,6 +1878,7 @@ class ImageEditor:
                     self.float_image = loaded_float_image
                     self.float_preview = loaded_float_preview
                     self.bit_depth = loaded_bit_depth
+                    self._scene_look = loaded_scene_look
                     # Reset edits
                     self.current_edits = self._initial_edits()
                     self._edits_rev += 1
@@ -1813,6 +1921,7 @@ class ImageEditor:
                 self.current_filepath = None
                 self.source_filepath = None
                 self.session_id = None
+                self._scene_look = None
                 self.current_mtime = 0.0
                 self._edits_rev += 1
                 self._cached_preview = None
@@ -1907,6 +2016,7 @@ class ImageEditor:
         protect_input: bool = False,
         cancel_check: Optional[Callable[[], bool]] = None,
         source_exact_u8: bool = False,
+        scene_look: Any = _LIVE_SCENE_LOOK,
     ) -> np.ndarray:
         """Applies all current edits to the provided float32 numpy array.
         Returns float32 array (H, W, 3).
@@ -1947,10 +2057,18 @@ class ImageEditor:
         None means "no depth map", so an export whose map could not be
         computed never falls back to the live editor's, which may belong to
         another photo by then.
+
+        ``scene_look`` (default: the live session's) marks img_arr as a RAW
+        scene develop: linear light that white balance and exposure act on
+        before the look renders it to display light (raw_look.py). Stack
+        paint and halo layers composite display pixels, so they are skipped
+        on scene data. Exports pass the look from their snapshot.
         """
         cv2 = _get_cv2()
         if edits is None:
             edits = self.current_edits
+        if scene_look is _LIVE_SCENE_LOOK:
+            scene_look = self._scene_look
         tone_curve_version = self.tone_curve_version(edits)
         use_levels_soft_knee = (
             self.levels_soft_knee
@@ -2023,7 +2141,7 @@ class ImageEditor:
         # global and local edits as the rest of the photo. Returns a fresh
         # array when it paints anything, so a shared input is never written.
         stack_ident: Optional[tuple] = None
-        if stack_layers(edits):
+        if stack_layers(edits) and scene_look is None:
             stack_masks = (
                 mask_assets_override
                 if mask_assets_override is not None
@@ -2052,7 +2170,7 @@ class ImageEditor:
 
         # 0b. Halo removal: blend the cached corrections the same way (base
         # space, before geometry). Computing them is the controller's job.
-        if halo_layers(edits):
+        if halo_layers(edits) and scene_look is None:
             halo_results = (
                 halo_results_override
                 if halo_results_override is not None
@@ -2235,7 +2353,9 @@ class ImageEditor:
             )
             _mark("local_masks")
 
-        _skip_linear = self._edits_skip_linear(edits)
+        # A scene develop always goes through the linear block: its look is
+        # applied there, and its pixels are not display values.
+        _skip_linear = scene_look is None and self._edits_skip_linear(edits)
 
         # Detach from a shared input buffer before any tonal op can touch it.
         # Everything below either reassigns or mutates `arr` in place (vignette,
@@ -2328,8 +2448,9 @@ class ImageEditor:
             srgb_u8_stride = None
             analysis_state = None
 
-            if should_analyze:
-                # Capture strided view for analysis
+            if should_analyze and scene_look is None:
+                # Capture strided view for analysis (a scene develop has no
+                # source clipping to detect: nothing in it is clipped)
                 arr_stride = arr[::4, ::4, :]
                 if cv2 is not None:
                     # cv2.convertScaleAbs is very fast for saturation casting [0,1]*255 to uint8
@@ -2345,11 +2466,15 @@ class ImageEditor:
             # times faster on full-resolution exports.
             # The exact path is two OpenCV calls that thread themselves; only
             # the general table lookup gains from row bands on an export.
-            arr = _cancellable_rows(
-                _srgb_u8_exact_to_linear if exact_u8 else _srgb_to_linear_fast,
-                arr,
-                parallel_export=not exact_u8,
-            )
+            if scene_look is None:
+                arr = _cancellable_rows(
+                    _srgb_u8_exact_to_linear if exact_u8 else _srgb_to_linear_fast,
+                    arr,
+                    parallel_export=not exact_u8,
+                )
+            elif np.may_share_memory(arr, img_arr) and protect_input:
+                # Already linear; white balance below scales it in place.
+                arr = arr.copy()
             _mark("linear_convert")
             _check_cancelled()
 
@@ -2407,6 +2532,15 @@ class ImageEditor:
                 else:
                     # Use strided views for speed (re-stride linear if it changed, but usually we just want current)
                     arr_linear_stride = arr[::4, ::4, :]
+                    if scene_look is not None:
+                        # Measure in display light, where the look puts
+                        # display white at 1.0 and keeps what is above it.
+                        arr_linear_stride = compress_gamut(
+                            scene_look.apply(arr_linear_stride)
+                        )
+                        pre_exposure_linear_stride = compress_gamut(
+                            scene_look.apply(pre_exposure_linear_stride)
+                        )
                     # Pass the srgb_u8_stride captured BEFORE linearization for true JPEG clipping detection
                     # Pass pre_exposure_linear_stride to measure "True Headroom" before exposure boost
                     # arr_linear_stride is "Current State" (Post-WB, Post-Exposure)
@@ -2415,6 +2549,14 @@ class ImageEditor:
                         srgb_u8=srgb_u8_stride,  # Source (Pre-Edit) State
                         pre_exposure_linear=pre_exposure_linear_stride,
                     )
+                    if scene_look is not None:
+                        # Light above display white in a scene develop is
+                        # headroom the RAW kept, not source clipping.
+                        analysis_state = {
+                            **analysis_state,
+                            "clipped_pct": 0.0,
+                            "source_clipped_pct": 0.0,
+                        }
 
                     cached_analysis_shape = arr.shape[:2]
                     with self._lock:
@@ -2441,6 +2583,21 @@ class ImageEditor:
                 if ratio is not None:
                     arr[local.roi] *= ratio
 
+            shadows_slider = shadows  # before the RAW boost below
+            # 7b. RAW scene develop: the look turns scene light into display
+            # light like the camera JPG, keeping what is above display white
+            # for Highlights. Colours outside sRGB (a negative channel) are
+            # pulled toward their own luminance, keeping hue and brightness.
+            if scene_look is not None:
+                arr = _cancellable_rows(
+                    lambda band: compress_gamut(scene_look.apply(band)),
+                    arr,
+                    parallel_export=True,
+                )
+                _mark("scene_look")
+                if shadows > 0.0:
+                    shadows *= _SCENE_SHADOWS_BOOST
+
             # 8. Shadows, then Highlights (edge-aware local tone mapping).
             #
             # Both depend on each pixel's own brightness, so painted layers
@@ -2458,7 +2615,9 @@ class ImageEditor:
             if highlights_active:
                 # The base layer is solved over the whole frame, so a painted
                 # region sees the same regions (and no seam at its edge).
-                hl_p, hl_base, hl_headroom = compute_highlight_base(arr)
+                hl_p, hl_base, hl_headroom = compute_highlight_base(
+                    arr, fine_detail=scene_look is not None
+                )
                 if abs(highlights) > 0.001:
                     arr = apply_highlight_tone(
                         arr, highlights, hl_base, hl_headroom, p=hl_p
@@ -2468,9 +2627,15 @@ class ImageEditor:
             if local_tone_in is not None:
                 region = local_tone_in
                 if local_shadows:
-                    region = apply_local_shadows(
-                        region, local.value("shadows", shadows)
-                    )
+                    painted_shadows = local.value("shadows", shadows_slider)
+                    if scene_look is not None:
+                        # Same boost as the global slider for values that lift.
+                        painted_shadows = np.where(
+                            painted_shadows > 0.0,
+                            painted_shadows * _SCENE_SHADOWS_BOOST,
+                            painted_shadows,
+                        )
+                    region = apply_local_shadows(region, painted_shadows)
                 if highlights_active:
                     region = apply_highlight_tone(
                         region,
@@ -2523,6 +2688,15 @@ class ImageEditor:
                 if stack_ident:
                     # Painted stack-input pixels change the detail input.
                     detail_frozen = detail_frozen + (("stack", stack_ident),)
+                    detail_hash = hash(detail_frozen)
+                if scene_look is not None:
+                    # The look sits between exposure and the detail bands and
+                    # is not linear, so scaling cached blurs by the exposure
+                    # gain would be wrong: blurs are kept per exposure.
+                    detail_frozen = detail_frozen + (
+                        ("scene", round(float(edits.get("exposure", 0.0)), 4)),
+                        scene_look.identity_key(),
+                    )
                     detail_hash = hash(detail_frozen)
                 detail_scale_key = round(detail_render_scale, 8)
                 Y20_cached = Y3_cached = Y1_cached = None
@@ -3476,7 +3650,23 @@ class ImageEditor:
             source = preview
         else:
             return None
-        return read_disc(source, u, v, radius)
+        pixels = read_disc(source, u, v, radius)
+        if pixels is not None and self._scene_look is not None:
+            # Scene develop: its linear light, sRGB-encoded (white balance
+            # acts on that light, before the look). Light above 1.0 is
+            # highlight detail the RAW kept, not clipping: scale the spot down
+            # (white balance uses only its colour ratios), to 0.9: sRGB 243,
+            # under the picker's clipping cut (250).
+            finite = pixels[np.isfinite(pixels).all(axis=1)]
+            # A high percentile, not the maximum: one specular pixel must not
+            # push the rest towards black (it is left out as clipped instead).
+            peak = (
+                float(np.percentile(finite.max(axis=1), 98)) if finite.size else 0.0
+            )
+            if peak > 0.9:
+                pixels = pixels * np.float32(0.9 / peak)
+            pixels = srgb_encode_extended(np.clip(pixels, 0.0, 1.0))
+        return pixels
 
     def estimate_auto_white_balance(
         self,
@@ -3514,6 +3704,11 @@ class ImageEditor:
         )
         if srgb is None:
             return None
+        if self._scene_look is not None:
+            # Scene develop: white balance acts on its linear light, so the
+            # estimate reads that light (sRGB-encoded, as below expects).
+            np.clip(srgb, 0.0, 1.0, out=srgb)
+            srgb = srgb_encode_extended(srgb)
         np.clip(srgb, 0.0, 1.0, out=srgb)
 
         rgb_low = max(0.0, min(255.0, float(rgb_lower_bound))) / 255.0
@@ -4836,8 +5031,13 @@ class ImageEditor:
         write_developed_jpg: bool = False,
         developed_path: Optional[Path] = None,
         save_target_path: Optional[Path] = None,
+        no_backup: bool = False,
     ) -> Dict[str, Any]:
         """Capture an immutable export snapshot on the calling thread.
+
+        no_backup: write the target without keeping a -backup copy of it
+        (RAW mode: the target is the developed JPG, re-rendered from the
+        unchanged scene develop whenever the edits are replayed).
 
         Must be called on the main thread BEFORE submitting to a background
         executor.  The returned dict contains everything needed to produce the
@@ -4905,6 +5105,7 @@ class ImageEditor:
             source_icc_bytes = self.original_image.info.get("icc_profile")
             levels_soft_knee = bool(self.levels_soft_knee)
             export_dither = bool(self.export_dither)
+            scene_look = self._scene_look
 
         # Always an explicit dict, so the export never falls back to the live
         # self._mask_assets; a fresh raster cache keeps it off the preview's.
@@ -4935,6 +5136,8 @@ class ImageEditor:
             "stack_sources": stack_sources_snapshot,
             "halo_results": halo_results_snapshot,
             "depth_map": depth_map_snapshot,
+            "scene_look": scene_look,
+            "no_backup": bool(no_backup),
             # Optional callable(name) -> Path the controller may add so the
             # save worker can load stack inputs that were not loaded yet.
             "stack_source_resolver": None,
@@ -4980,7 +5183,9 @@ class ImageEditor:
         )
         return final_float + noise[..., None]
 
-    def save_from_snapshot(self, snapshot: Dict[str, Any]) -> Tuple[Path, Path]:
+    def save_from_snapshot(
+        self, snapshot: Dict[str, Any]
+    ) -> Tuple[Path, Optional[Path]]:
         """Run the full-resolution export from a pre-captured snapshot.
 
         This method is safe to call from a background thread — it does NOT
@@ -5033,7 +5238,12 @@ class ImageEditor:
         # The depth map a background selection needs but the preview has
         # not finished is computed here too.
         depth_map = self._depth_map_for_export(
-            edits_snapshot, snapshot.get("depth_map"), source_arr
+            edits_snapshot,
+            snapshot.get("depth_map"),
+            source_arr,
+            display=lambda arr: self.display_rgb_for_analysis(
+                arr, snapshot.get("scene_look")
+            ),
         )
 
         # 1. Apply edits to full resolution — uses only snapshot data
@@ -5056,6 +5266,8 @@ class ImageEditor:
             protect_input=True,
             # 8-bit masters are built as u8/255 on every load/restore path.
             source_exact_u8=snapshot.get("bit_depth") == 8,
+            # Explicit, so an export never picks up the live session's look.
+            scene_look=snapshot.get("scene_look"),
         )  # (H,W,3) float32
 
         if _debug:
@@ -5063,6 +5275,9 @@ class ImageEditor:
 
         try:
             original_stat = original_path.stat()
+        except FileNotFoundError:
+            # A first save to a new file (RAW mode's developed JPG)
+            original_stat = None
         except OSError as e:
             log.warning("Unable to read timestamps for %s: %s", original_path, e)
             original_stat = None
@@ -5146,7 +5361,7 @@ class ImageEditor:
                 arr_u8 = _float01_to_u8(dithered_float)
                 img_u8 = Image.fromarray(arr_u8)
 
-                dev_kwargs = {"quality": 90}
+                dev_kwargs = {"quality": 95}
                 if exif_bytes:
                     dev_kwargs["exif"] = exif_bytes
                 if source_icc_bytes:
@@ -5165,7 +5380,7 @@ class ImageEditor:
                         developed_path,
                         metadata_error,
                     )
-                    fallback_kwargs = {"quality": 90}
+                    fallback_kwargs = {"quality": 95}
                     if source_icc_bytes:
                         fallback_kwargs["icc_profile"] = source_icc_bytes
                     img_u8.save(tmp_dev, **fallback_kwargs)
@@ -5177,15 +5392,20 @@ class ImageEditor:
 
             # Preserve the existing user-visible undo backup semantics, but
             # create it only after all encoders have succeeded.
-            backup_path = create_backup_file(original_path)
-            if backup_path is None:
-                raise RuntimeError(f"Unable to create backup for {original_path}")
+            if snapshot.get("no_backup"):
+                backup_path = None
+            else:
+                backup_path = create_backup_file(original_path)
+                if backup_path is None:
+                    raise RuntimeError(f"Unable to create backup for {original_path}")
             if _debug:
                 t_backup = time.perf_counter()
 
             _commit_temp_outputs(
                 temp_outputs,
-                rollback_sources={original_path: backup_path},
+                rollback_sources=(
+                    {original_path: backup_path} if backup_path is not None else None
+                ),
             )
 
             if original_stat is not None:
@@ -5222,6 +5442,7 @@ class ImageEditor:
         edits: Dict[str, Any],
         depth_map: Optional[DepthMap],
         source_arr: np.ndarray,
+        display: Optional[Callable[[np.ndarray], np.ndarray]] = None,
     ) -> Optional[DepthMap]:
         """The depth map the export needs; runs on the save worker.
 
@@ -5240,7 +5461,8 @@ class ImageEditor:
         from faststack.imaging.depth_select import compute_depth_map
 
         try:
-            return compute_depth_map(source_arr, ai_depth.get_estimator().estimate)
+            picture = display(source_arr) if display is not None else source_arr
+            return compute_depth_map(picture, ai_depth.get_estimator().estimate)
         except ai_depth.DepthUnavailable as exc:
             log.warning(
                 "Background selection left out of the saved photo: %s", exc
@@ -5458,6 +5680,8 @@ class ImageEditor:
         """
         if self.original_image is None or self.current_filepath is None:
             return None
+        if self._scene_look is not None or self.bit_depth != 8:
+            return None  # the LUT reads 8-bit pixels
 
         original_path = save_target_path if save_target_path else self.current_filepath
 
@@ -5560,6 +5784,8 @@ class ImageEditor:
         """Fast-path save using per-channel LUTs for white-balance-only edits."""
         if self.original_image is None or self.current_filepath is None:
             return None
+        if self._scene_look is not None or self.bit_depth != 8:
+            return None  # the LUTs read 8-bit pixels
 
         original_path = save_target_path if save_target_path else self.current_filepath
         if original_path.suffix.lower() in (".tif", ".tiff"):
