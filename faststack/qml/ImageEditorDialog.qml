@@ -388,13 +388,19 @@ Window {
                     spacing: 8
 
                     Button {
-                        text: (imageEditorDialog.uiStateRef && imageEditorDialog.uiStateRef.isRawDeveloping) ? "Developing RAW..." : ((imageEditorDialog.uiStateRef && imageEditorDialog.uiStateRef.isRawActive && imageEditorDialog.uiStateRef.hasRawDevelop) ? "RAW Loaded" : (imageEditorDialog.uiStateRef && imageEditorDialog.uiStateRef.hasRawDevelop ? "Load RAW" : "Develop RAW"))
+                        // RAW mode and back: "Edit JPG" leaves it for the JPG's own edits.
+                        readonly property bool rawLoaded: imageEditorDialog.uiStateRef ? (imageEditorDialog.uiStateRef.isRawActive && imageEditorDialog.uiStateRef.hasRawDevelop) : false
+                        readonly property bool leavesRaw: rawLoaded && (imageEditorDialog.uiStateRef ? imageEditorDialog.uiStateRef.hasJpeg : false)
+                        text: (imageEditorDialog.uiStateRef && imageEditorDialog.uiStateRef.isRawDeveloping) ? "Developing RAW..." : (leavesRaw ? "Edit JPG" : (rawLoaded ? "RAW Loaded" : (imageEditorDialog.uiStateRef && imageEditorDialog.uiStateRef.hasRawDevelop ? "Edit RAW" : "Develop RAW")))
                         Layout.fillWidth: true
                         Layout.preferredHeight: imageEditorDialog.secondaryButtonHeight
                         font.pixelSize: 12
-                        enabled: imageEditorDialog.uiStateRef ? (!imageEditorDialog.uiStateRef.isRawDeveloping && !(imageEditorDialog.uiStateRef.isRawActive && imageEditorDialog.uiStateRef.hasRawDevelop)) : false
+                        enabled: imageEditorDialog.uiStateRef ? (!imageEditorDialog.uiStateRef.isRawDeveloping && (leavesRaw || !rawLoaded)) : false
                         onClicked: {
-                            if (imageEditorDialog.uiStateRef) imageEditorDialog.uiStateRef.enableRawEditing()
+                            if (imageEditorDialog.uiStateRef) {
+                                if (leavesRaw) imageEditorDialog.uiStateRef.editJpeg()
+                                else imageEditorDialog.uiStateRef.enableRawEditing()
+                            }
                             imageEditorDialog.updatePulse++
                         }
                     }

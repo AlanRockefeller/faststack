@@ -2607,7 +2607,9 @@ class ImageEditor:
             if highlights_active:
                 # The base layer is solved over the whole frame, so a painted
                 # region sees the same regions (and no seam at its edge).
-                hl_p, hl_base, hl_headroom = compute_highlight_base(arr)
+                hl_p, hl_base, hl_headroom = compute_highlight_base(
+                    arr, fine_detail=scene_look is not None
+                )
                 if abs(highlights) > 0.001:
                     arr = apply_highlight_tone(
                         arr, highlights, hl_base, hl_headroom, p=hl_p

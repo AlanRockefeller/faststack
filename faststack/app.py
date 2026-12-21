@@ -963,6 +963,11 @@ class AppController(
         # Image key whose editor switches to RAW mode when its scene develop
         # finishes (Develop RAW / Re-develop RAW); cleared on navigation.
         self._pending_raw_switch_key: Optional[str] = None
+        # The edit source the user chose per photo this session ("raw" or
+        # "jpeg", by photo key), and the photo the current mode was chosen
+        # for. See _preferred_edit_source_mode.
+        self._edit_source_mode_by_key: dict[str, str] = {}
+        self._edit_mode_photo_key: Optional[str] = None
 
         # -- Backend Components --
         self.watcher = Watcher(self.image_dir, self._request_watcher_refresh)
@@ -2683,8 +2688,23 @@ class AppController(
         # Force QML to reload the image at the new resolution
         if self.image_files and self.main_window:
             self.ui_refresh_generation += 1
+            scene_render = self._loupe_shows_scene_render()
+            if scene_render:
+                # RAW mode shows the editor's render, zoomed or not: keep the
+                # current one on screen until the render for the new zoom
+                # (full resolution when zoomed in) replaces it.
+                with self._preview_lock:
+                    if (
+                        self._last_rendered_preview is not None
+                        and self._last_rendered_preview_index == self.current_index
+                        and self._last_rendered_preview_session_key
+                        == self._get_current_live_preview_session_key()
+                    ):
+                        self._last_rendered_preview_gen = self.ui_refresh_generation
             self.ui_state.currentImageSourceChanged.emit()
             self.main_window.update()  # Force repaint
+            if scene_render:
+                self._kick_preview_worker()
         self._restart_quality_decode_timer()
 
     # -- Zoom Shortcuts --
@@ -5217,6 +5237,7 @@ class AppController(
                     restored and self._current_live_session_has_meaningful_edits()
                 ),
             )
+            self._leave_seeded_raw_geometry_unsaved()
             self._prewarm_editor_float_image()
             return active_path
 
@@ -5654,16 +5675,12 @@ class AppController(
             if not target_already_seeded:
                 self._seed_nav_record(index, direction=direction)
 
-        # Reset source mode to JPEG unless new image is strictly RAW-only
-        # (This implements the "Default state on navigation" requirement)
+        # Each photo opens in the mode it was last edited in: RAW when its
+        # RAW recipe is the newer one and its develop is ready, so RAW edits
+        # are still on screen after coming back to it. RAW-only: always RAW.
         img = self.image_files[index]
-        is_raw_only = False
-        # Robust RAW-only check: Main path is RAW and it's not a JPEG
-        is_jpeg_main = img.path.suffix.lower() in JPG_EXTENSIONS
-        is_raw_main = img.path.suffix.lower() in RAW_EXTENSIONS
-        is_raw_only = is_raw_main and not is_jpeg_main
-
-        new_mode = "raw" if is_raw_only else "jpeg"
+        new_mode = self._preferred_edit_source_mode(index)
+        self._edit_mode_photo_key = self._key(img.path)
         self._pending_raw_switch_key = None
         if self.current_edit_source_mode != new_mode:
             self.current_edit_source_mode = new_mode
@@ -13115,6 +13132,11 @@ class AppController(
         )
 
     def _set_edit_source_mode(self, mode: str) -> None:
+        if self.image_files and 0 <= self.current_index < len(self.image_files):
+            # The user's choice for this photo: coming back to it keeps it.
+            key = self._key(self.image_files[self.current_index].path)
+            self._edit_source_mode_by_key[key] = mode
+            self._edit_mode_photo_key = key
         if self.current_edit_source_mode != mode:
             self.current_edit_source_mode = mode
             self.editSourceModeChanged.emit(mode)
@@ -13161,6 +13183,7 @@ class AppController(
         image_key = self._key(image_file.path)
         if self._is_raw_development_in_flight(image_file, RAW_DEVELOP_SCENE):
             self._pending_raw_switch_key = image_key
+            self._edit_source_mode_by_key[image_key] = "raw"
             self.update_status_message("RAW development already in progress.")
             return
 
@@ -13177,8 +13200,37 @@ class AppController(
             return
 
         self._pending_raw_switch_key = image_key
+        # Asked for this photo: it opens in RAW mode once the develop is
+        # ready, even after leaving it meanwhile.
+        self._edit_source_mode_by_key[image_key] = "raw"
         if not self._develop_raw_backend(kind=RAW_DEVELOP_SCENE):
             self._pending_raw_switch_key = None
+
+    @Slot()
+    def edit_jpeg_for_current_image(self):
+        """Leave RAW mode: edit the photo's JPG (with its own recipe). The
+        RAW edits are saved to the developed JPG first, and the photo opens
+        in JPEG mode from now on until the RAW is edited again."""
+        if not self.image_files or not 0 <= self.current_index < len(self.image_files):
+            return
+        image_file = self.image_files[self.current_index]
+        if image_file.path.suffix.lower() not in JPG_EXTENSIONS:
+            self.update_status_message("This photo has no JPG.")
+            return
+        if self.current_edit_source_mode != "raw":
+            return
+        if not self._flush_current_live_edit_session_for_navigation():
+            error = getattr(self, "_last_save_prepare_error", None)
+            self.update_status_message(
+                f"Could not save the RAW edits ({error or 'save refused'}); "
+                "still editing the RAW.",
+                timeout=6000,
+            )
+            return
+        self._pending_raw_switch_key = None
+        self._set_edit_source_mode("jpeg")
+        self.load_image_for_editing()
+        self.update_status_message("Editing the JPG.", timeout=4000)
 
     @Slot()
     def redevelop_raw_for_current_image(self):
@@ -13616,7 +13668,8 @@ class AppController(
                         tmp_rt,
                         tmp_final,
                         jpg_path=jpg_path,
-                        reference_path=None,
+                        # Same frame as the first try (the camera's copy).
+                        reference_path=fit_reference,
                         rawtherapee_reference=tmp_ref if reference_ok else None,
                         fallback_to_default=True,
                         info=info,
@@ -13960,19 +14013,75 @@ class AppController(
             reason,
         )
 
-    def _ensure_raw_mode_for_raw_only(self, index: int) -> None:
-        """A RAW-only photo is always edited in RAW mode. Navigation sets
-        that; the photo shown at startup (or after a rescan) did not
-        navigate."""
+    def _ensure_edit_mode_for_photo(self, index: int) -> None:
+        """Give the photo at index the edit mode navigation would have given
+        it: the photo shown at startup (or after a rescan or a delete) did
+        not navigate. A RAW-only photo is always edited in RAW mode."""
         path = self.image_files[index].path
-        suffix = path.suffix.lower()
-        if (
-            suffix in RAW_EXTENSIONS
-            and suffix not in JPG_EXTENSIONS
-            and self.current_edit_source_mode != "raw"
+        try:
+            key = self._key(path)
+        except (OSError, TypeError, ValueError):
+            key = None
+        if key is not None and key != self._edit_mode_photo_key:
+            self._edit_mode_photo_key = key
+            mode = self._preferred_edit_source_mode(index)
+        else:
+            suffix = path.suffix.lower()
+            if suffix not in RAW_EXTENSIONS or suffix in JPG_EXTENSIONS:
+                return
+            mode = "raw"
+        if self.current_edit_source_mode != mode:
+            self.current_edit_source_mode = mode
+            self.editSourceModeChanged.emit(mode)
+
+    def _preferred_edit_source_mode(self, index: int) -> str:
+        """The mode the photo at index opens in.
+
+        RAW for a RAW-only photo. For a photo with a JPG and a RAW: the mode
+        the user last chose for it this session, else the mode of its newer
+        saved recipe (the RAW one lives in the developed JPG's entry). RAW
+        only when its develop is ready: arriving at a photo never starts
+        RawTherapee.
+        """
+        image_file = self.image_files[index]
+        suffix = image_file.path.suffix.lower()
+        if suffix in RAW_EXTENSIONS and suffix not in JPG_EXTENSIONS:
+            return "raw"
+        if suffix not in JPG_EXTENSIONS or not image_file.has_raw:
+            return "jpeg"
+        try:
+            chosen = self._edit_source_mode_by_key.get(self._key(image_file.path))
+        except (OSError, TypeError, ValueError):
+            chosen = None
+        if chosen is None:
+            chosen = "raw" if self._raw_recipe_is_newer(image_file) else "jpeg"
+        if chosen == "raw" and not self.is_valid_raw_scene(image_file.raw_scene_path):
+            return "jpeg"
+        return chosen
+
+    def _saved_recipe_time(self, metadata_path: Path, *, raw: bool) -> str:
+        """When the recipe in metadata_path's sidecar entry was saved (ISO
+        text, "" for none). raw: count only a RAW recipe (its source a scene
+        develop), else only a JPEG one."""
+        meta = self.sidecar.get_metadata(metadata_path, create=False)
+        state = getattr(meta, "edit_state", None) if meta is not None else None
+        if not isinstance(state, dict) or state.get("status") not in (
+            "pending_save",
+            "saved",
         ):
-            self.current_edit_source_mode = "raw"
-            self.editSourceModeChanged.emit("raw")
+            return ""
+        source = str(state.get("source_path") or "")
+        if source.lower().endswith(raw_scene.SCENE_SUFFIX) != raw:
+            return ""
+        return str(state.get("saved_at") or state.get("created_at") or "")
+
+    def _raw_recipe_is_newer(self, image_file: ImageFile) -> bool:
+        """True when the photo's RAW recipe was saved after its JPG recipe
+        (or it has only a RAW recipe)."""
+        raw_time = self._saved_recipe_time(image_file.developed_jpg_path, raw=True)
+        if not raw_time:
+            return False
+        return raw_time >= self._saved_recipe_time(image_file.path, raw=False)
 
     def _request_scene_develop_for_current_image(self) -> None:
         """RAW mode with no scene develop yet (a RAW without a JPG): develop
@@ -14021,7 +14130,7 @@ class AppController(
             or not 0 <= index < len(self.image_files)
         ):
             return False
-        self._ensure_raw_mode_for_raw_only(index)
+        self._ensure_edit_mode_for_photo(index)
         active_path = (
             Path(self.view_override_path)
             if self.view_override_path
@@ -14173,7 +14282,7 @@ class AppController(
                 self.ui_state.isEditorOpen = False
             return False
         try:
-            self._ensure_raw_mode_for_raw_only(self.current_index)
+            self._ensure_edit_mode_for_photo(self.current_index)
             if self.view_override_path:
                 active_path = Path(self.view_override_path)
             else:
@@ -14266,6 +14375,7 @@ class AppController(
                         restored and self._current_live_session_has_meaningful_edits()
                     ),
                 )
+                self._leave_seeded_raw_geometry_unsaved()
                 # Notify UIState to update bindings
                 # We do this via signals or by calling the update function on UIState if available
                 # But UIState listens to editor signals?
@@ -14323,7 +14433,9 @@ class AppController(
         # resolution), visible blur, and a sourceSize change that breaks the
         # zoom percentage and Ctrl+1 (1:1 of preview pixels instead of
         # native pixels).
-        if self._is_current_live_edit_session_dirty():
+        # RAW mode always renders: the decoded file is the JPG, which shows
+        # neither the RAW develop nor its recipe.
+        if self._is_current_live_edit_session_dirty() or self._loupe_shows_scene_render():
             self._kick_preview_worker()
         # Notify UI
         self.ui_state.editorImageChanged.emit()
@@ -14372,6 +14484,7 @@ class AppController(
         wanted = on_same_image and (
             self._pending_raw_switch_key == image_key
             or self.current_edit_source_mode == "raw"
+            or self._edit_source_mode_by_key.get(image_key) == "raw"
         )
         if self._pending_raw_switch_key == image_key:
             self._pending_raw_switch_key = None
@@ -18179,10 +18292,13 @@ class AppController(
         # RAW mode belongs to the image on screen as well: batch items are
         # their JPGs (the editor loaded image_file.path above).
         saved_edit_source_mode = self.current_edit_source_mode
+        saved_edit_mode_photo_key = self._edit_mode_photo_key
         self.current_index = index
         self.view_override_path = None
         self.view_override_kind = None
         self.current_edit_source_mode = "jpeg"
+        # Not chosen again for the item by the editor load: it is the JPG.
+        self._edit_mode_photo_key = self._key(image_file.path)
 
         try:
             try:
@@ -18266,6 +18382,7 @@ class AppController(
             self.view_override_path = saved_override_path
             self.view_override_kind = saved_override_kind
             self.current_edit_source_mode = saved_edit_source_mode
+            self._edit_mode_photo_key = saved_edit_mode_photo_key
 
     # --- Batch Auto Levels ---
 

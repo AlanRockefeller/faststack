@@ -15,6 +15,7 @@ from PySide6.QtQuick import QQuickImageProvider
 
 from faststack.config import config
 from faststack.imaging.cache import build_cache_key
+from faststack.io.indexer import JPG_EXTENSIONS
 from faststack.io.utils import normalize_path_key
 
 # Try to import QColorSpace if available (Qt 6+)
@@ -115,15 +116,25 @@ def select_loupe_preview_buffer(
     )
     # A committed live preview is sufficient on its own; with the editor open
     # or an auto-adjust session active the editor preview is accepted too.
-    # Zoomed in, the full-resolution decode wins over the low-res preview.
+    # Zoomed in, the full-resolution decode wins over the low-res preview,
+    # except in RAW mode: the decoded file is the JPG, not the RAW, so the
+    # editor's render (full resolution while zoomed) is what shows it.
+    shows_scene = False
+    scene_check = getattr(controller, "_loupe_shows_scene_render", None)
+    if callable(scene_check):
+        try:
+            shows_scene = bool(scene_check())
+        except Exception:
+            shows_scene = False
     if (
         (
             controller.ui_state.isEditorOpen
             or has_active_auto_adjust
             or has_current_live_preview
+            or shows_scene
         )
         and is_current
-        and not controller.ui_state.isZoomed
+        and (not controller.ui_state.isZoomed or shows_scene)
         and has_valid_preview_buffer
     ):
         return LoupePreviewSelection(
@@ -1242,6 +1253,20 @@ class UIState(QObject):
         if hasattr(self.app_controller, "enable_raw_editing"):
             self.app_controller.enable_raw_editing()
 
+    @Slot()
+    def editJpeg(self):
+        """Leaves RAW mode for the photo's JPG (Edit JPG)."""
+        self.app_controller.edit_jpeg_for_current_image()
+
+    @Property(bool, notify=metadataChanged)
+    def hasJpeg(self):
+        """True when the current photo is a JPG (so RAW mode can be left)."""
+        files = self.app_controller.image_files
+        idx = self.app_controller.current_index
+        if not files or not (0 <= idx < len(files)):
+            return False
+        return files[idx].path.suffix.lower() in JPG_EXTENSIONS
+
     @Property(bool, notify=editSourceModeChanged)
     def isRawActive(self):
         """Returns True if the editor is in RAW source mode."""
@@ -1262,7 +1287,8 @@ class UIState(QObject):
 
     @Slot()
     def developRaw(self):
-        """Develop RAW / Re-develop RAW (actions menu)."""
+        """Re-develop RAW (actions menu): develop the RAW again, or for the
+        first time when it has no develop yet."""
         self.app_controller.develop_raw_for_current_image()
 
     @Property(str, notify=stackSummaryChanged)

@@ -334,7 +334,8 @@ def finish_scene_develop(
     jpg_path is the photo's camera JPG (None for a RAW without one): the
     develop is turned and trimmed to its frame. reference_path is the image
     the look is fitted to: the camera JPG, or the copy of it from before
-    FastStack edits. rawtherapee_reference is a small Auto-Matched Curve
+    FastStack edits, whose frame the develop then takes instead (so the
+    JPG recipe's crop and turn fit it). rawtherapee_reference is a small Auto-Matched Curve
     render of the same RAW, used when there is no JPG to fit to. With
     neither, the default look is used.
 
@@ -360,36 +361,52 @@ def finish_scene_develop(
             log.exception("Scene develop: fitting to RawTherapee's render failed")
             fit = None
 
+    aligned: Optional[dict] = None
+    frame_source: Optional[Path] = None
     if (
         jpg_path is not None
-        and fit is None
-        and rawtherapee_reference is None
         and reference_path is not None
         and Path(reference_path) != Path(jpg_path)
     ):
-        # The JPG was edited in FastStack (turned, cropped, recoloured): fit
-        # to the camera's copy of it, matched to the develop on its own.
+        # The JPG was edited in FastStack (turned, cropped, recoloured). The
+        # develop takes the frame of the camera's copy of it, which the JPG
+        # recipe was made on, so its crop and turn carry over to RAW mode;
+        # the look is fitted to that copy too.
         try:
-            ref_aligned = align_to_jpg(scene, Path(reference_path), work_dir)
-            if ref_aligned["whole_frame"]:
-                reference = _load_reference_rgb(reference_path)
-                ref_scene = ref_aligned["scene"]
-                if reference.shape[:2] != ref_scene.shape[:2]:
-                    reference = _resize(
-                        reference, (ref_scene.shape[1], ref_scene.shape[0])
-                    )
-                fit = fit_to_reference(ref_scene, reference, "jpg")
-            del ref_aligned
+            candidate = align_to_jpg(scene, Path(reference_path), work_dir)
         except Exception:
-            log.exception("Scene develop: fitting to %s failed", reference_path)
-            fit = None
+            log.exception("Scene develop: matching %s failed", reference_path)
+            candidate = None
+        if candidate is not None and candidate["whole_frame"]:
+            aligned = candidate
+            frame_source = Path(reference_path)
+            if fit is None and rawtherapee_reference is None:
+                try:
+                    reference = _load_reference_rgb(reference_path)
+                    ref_scene = aligned["scene"]
+                    if reference.shape[:2] != ref_scene.shape[:2]:
+                        reference = _resize(
+                            reference, (ref_scene.shape[1], ref_scene.shape[0])
+                        )
+                    fit = fit_to_reference(ref_scene, reference, "jpg")
+                except Exception:
+                    log.exception("Scene develop: fitting to %s failed", reference_path)
+                    fit = None
+        del candidate
         # Tried; the JPG itself shows edits, so it is no reference either.
         reference_path = None
 
     if jpg_path is not None:
-        aligned = align_to_jpg(scene, jpg_path, work_dir)
+        if aligned is None:
+            aligned = align_to_jpg(scene, jpg_path, work_dir)
+            frame_source = Path(jpg_path)
         scene = aligned["scene"]
-        summary.update(angle=aligned["angle"], crop=aligned["crop"])
+        summary.update(
+            angle=aligned["angle"],
+            crop=aligned["crop"],
+            frame_source=frame_source.name,
+            whole_frame=bool(aligned["whole_frame"]),
+        )
         if fit is None and rawtherapee_reference is None:
             if not aligned["whole_frame"] or reference_path is None:
                 if not fallback_to_default:
@@ -425,6 +442,10 @@ def finish_scene_develop(
             "gains": [round(float(g), 6) for g in gains],
             "scale": round(float(scale), 6),
             "angle": summary.get("angle", 0),
+            # The file whose frame the develop shows (a FastStack recipe of
+            # it fits the develop when whole_frame), see app's RAW mode.
+            "frame_source": summary.get("frame_source"),
+            "whole_frame": summary.get("whole_frame", False),
             **(info or {}),
         },
     )

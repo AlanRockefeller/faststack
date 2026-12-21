@@ -538,7 +538,7 @@ class SavePipelineMixin:
 
         edit_state = self._get_pending_edit_state_for_loaded_path(active_path)
         if edit_state is None:
-            return False
+            return self._seed_raw_geometry_from_jpeg_recipe(active_path)
 
         edits = self._deserialize_editor_edits(edit_state.get("edits"))
         masks = self._deserialize_mask_assets(edit_state.get("masks"))
@@ -571,10 +571,120 @@ class SavePipelineMixin:
         )
         return True
 
+    # Geometry a RAW mode session starts from when the photo has no RAW
+    # recipe yet: the JPG's crop, turn and straighten (one coordinate space,
+    # so always copied together).
+    _RAW_SEED_GEOMETRY_KEYS = ("crop_box", "rotation", "straighten_angle")
+
+    def _jpeg_recipe_for_raw_seed(self, photo: Path) -> Optional[dict[str, Any]]:
+        """The photo's JPG recipe: a save still in flight, else the saved one."""
+        request_key = self._pending_request_key(photo)
+        request = (
+            self._pending_edit_save_requests.get(request_key)
+            if request_key is not None
+            else None
+        )
+        if request is not None and not request.get("context", {}).get(
+            "save_image_path"
+        ):
+            return self._build_pending_edit_state(request)
+        state = self._get_sidecar_edit_state(photo)
+        if not state or state.get("status") not in ("pending_save", "saved"):
+            return None
+        return state
+
+    def _seed_raw_geometry_from_jpeg_recipe(self, active_path: Path) -> bool:
+        """RAW mode on a photo with no RAW recipe yet: start from the JPG
+        recipe's crop, turn and straighten, so developing keeps the crop.
+
+        Only when the develop shows the frame that recipe was made on (the
+        camera's copy of the JPG, see raw_scene.finish_scene_develop). The
+        session is left unsaved (see _leave_seeded_raw_geometry_unsaved), so
+        leaving the photo saves the developed JPG with it. True when seeded.
+        """
+        self._raw_geometry_seeded = False
+        if self._raw_scene_output_for(active_path) is None:
+            return False
+        photo = self.image_files[self.current_index].path
+        if photo.suffix.lower() not in JPG_EXTENSIONS:
+            return False
+        meta = raw_scene.read_scene_metadata(active_path)
+        if not meta or not meta.get("whole_frame") or not meta.get("frame_source"):
+            return False
+        state = self._jpeg_recipe_for_raw_seed(photo)
+        if state is None:
+            return False
+        frame_source = str(meta["frame_source"]).casefold()
+        recipe_source = Path(str(state.get("source_path") or "")).name.casefold()
+        photo_name = photo.name.casefold()
+        # The recipe's source is that copy, or the JPG before its first save
+        # (the same picture), or the develop shows the unedited JPG itself.
+        if not recipe_source or (
+            recipe_source not in (frame_source, photo_name)
+            and frame_source != photo_name
+        ):
+            log.info(
+                "Not copying the JPG crop to RAW mode: its recipe is of %s, "
+                "the develop shows %s",
+                recipe_source,
+                frame_source,
+            )
+            return False
+        jpg_edits = self._deserialize_editor_edits(state.get("edits"))
+        geometry = {
+            key: jpg_edits[key]
+            for key in self._RAW_SEED_GEOMETRY_KEYS
+            if key in jpg_edits
+        }
+        if not (
+            geometry.get("crop_box")
+            or geometry.get("rotation")
+            or abs(float(geometry.get("straighten_angle") or 0.0)) > 0.001
+        ):
+            return False
+        with self.image_editor._lock:
+            self.image_editor.current_edits.update(geometry)
+            self.image_editor._edits_rev += 1
+            self.image_editor._cached_preview = None
+            self.image_editor._cached_rev = -1
+            self.image_editor._cached_highlight_analysis = None
+            self.image_editor._cached_detail_bands = None
+            self.image_editor._cached_u8_lut = None
+            self.image_editor._cached_u8_wb_lut = None
+        self._raw_geometry_seeded = True
+        log.info("RAW mode starts from the JPG's crop and turn: %s", geometry)
+        return True
+
+    def _leave_seeded_raw_geometry_unsaved(self) -> None:
+        """After the editor session was set up: a RAW session seeded with the
+        JPG's crop is not saved yet (the developed JPG does not have it), so
+        leaving the photo or saving writes it."""
+        if not getattr(self, "_raw_geometry_seeded", False):
+            return
+        self._raw_geometry_seeded = False
+        with self.image_editor._lock:
+            self.image_editor._edits_rev += 1
+        self.update_status_message(
+            "Editing the RAW, with the JPG's crop.", timeout=4000
+        )
+
+    def _loupe_shows_scene_render(self) -> bool:
+        """RAW mode: the loupe shows the editor's render of the scene develop,
+        fitted or zoomed, since the decoded file (the JPG) is not the RAW."""
+        return (
+            self.current_edit_source_mode == "raw"
+            and bool(getattr(self.image_editor, "is_scene_source", False))
+            and self.ui_state is not None
+            and not self.ui_state.isCropping
+        )
+
     def _should_render_live_preview_full_resolution(self) -> bool:
-        """Use full-res live previews after committed geometry edits."""
+        """Use full-res live previews after committed geometry edits, and in
+        RAW mode while zoomed (the loupe shows the render there too)."""
         if self.ui_state is None:
             return False
+        if self.is_zoomed and self._loupe_shows_scene_render():
+            return True
         if self.ui_state.isEditorOpen or self.ui_state.isCropping:
             return False
         return self._current_live_session_has_geometry_edits()
