@@ -721,6 +721,10 @@ class ImageEditorHandoffMixin:
         created_backup: Optional[Path] = None
         backup_path: Optional[Path] = None
         metadata_before: Optional[dict] = None
+        # The revision the editor is allowed to replace, sampled before the
+        # backup is made: the backup must hold it, and the editor's save is
+        # told apart from it (see the check before the launch).
+        baseline = self._file_state_fingerprint(jpg_path)
         if jpg_path.is_file():
             pending = self._pending_handoff_backup(jpg_path)
             if pending is not None:
@@ -767,10 +771,16 @@ class ImageEditorHandoffMixin:
             # Convert to string but keep it as a list element (not shell-interpolated)
             command.append(str(current_image_path.resolve()))
 
-            # The JPG as the backup has it, sampled before the editor can
-            # write: a save that lands before the handoff is tracked still
-            # differs from it, so Ctrl+Z is offered for it.
-            baseline = self._file_state_fingerprint(jpg_path)
+            # Something else (an editor already open, another FastStack)
+            # replaced the JPG while the backup was made: the backup is not
+            # the revision the editor would replace, so do not hand it over.
+            if self._file_state_fingerprint(jpg_path) != baseline:
+                remove_unused_backup()
+                self.update_status_message(
+                    f"{jpg_path.name} changed while it was being backed up; "
+                    "press P again."
+                )
+                return
             # SECURITY: launch_with_relayed_output never uses a shell (user
             # input stays a plain argv). The editor's output is relayed as
             # "[<editor>]" lines and it keeps running if FastStack exits first.

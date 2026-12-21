@@ -13027,13 +13027,20 @@ class AppController(
             indices.add(self.current_index)
         send: list[Path] = []
         catalogue: list[Path] = []
+        position: dict[Path, int] = {}  # export path -> its index in send
         for idx in sorted(indices):
             img = self.image_files[idx]
             if not img.path.exists():
                 continue
             export_path = self._export_path_for(img)
-            if export_path in send:
+            if export_path in position:
+                # The same file twice (a RAW-only photo and its developed
+                # JPG): sent once. The photo on screen keeps its catalogue
+                # entry, which is what saves its unsaved edits before upload.
+                if idx == self.current_index:
+                    catalogue[position[export_path]] = img.path
                 continue
+            position[export_path] = len(send)
             send.append(export_path)
             catalogue.append(img.path)
         return send, catalogue
@@ -13041,7 +13048,7 @@ class AppController(
     def _export_path_for(self, img: ImageFile) -> Path:
         """The file to hand to another program for *img*: its developed JPG
         when *img* follows its RAW (the photo on screen in RAW mode, any other
-        photo whose own mode is RAW) or is itself the developed file, else
+        photo that would open in RAW mode) or is itself the developed file, else
         *img*. Per photo: a batch can mix photos edited as RAW and as JPG."""
         files = self.image_files
         on_screen = (
@@ -13051,7 +13058,9 @@ class AppController(
         if on_screen:
             mode = getattr(self, "current_edit_source_mode", "jpeg")
         else:
-            mode = self._chosen_edit_source_mode(img)
+            # The mode it would open in, so it exports the same on screen
+            # and off (no develop: the JPG, as it would open).
+            mode = self._opening_edit_source_mode(img)
         in_raw_mode = mode == "raw"
         is_developed_artifact = img.path.stem.lower().endswith("-developed")
         if (in_raw_mode or is_developed_artifact) and img.developed_jpg_path.exists():
@@ -14170,22 +14179,11 @@ class AppController(
         only when its develop is ready: arriving at a photo never starts
         RawTherapee.
         """
-        image_file = self.image_files[index]
-        chosen = self._chosen_edit_source_mode(image_file)
-        if (
-            chosen == "raw"
-            and image_file.path.suffix.lower() in JPG_EXTENSIONS
-            and not self.is_valid_raw_scene(image_file.raw_scene_path)
-        ):
-            return "jpeg"
-        return chosen
+        return self._opening_edit_source_mode(self.image_files[index])
 
-    def _chosen_edit_source_mode(self, image_file: ImageFile) -> str:
-        """The mode whose output is the photo's: RAW for a RAW-only photo; for
-        a photo with a JPG and a RAW, the mode the user last chose for it this
-        session, else the mode of its newer saved recipe; else JPEG. (Whether
-        the develop is ready does not matter here; see
-        _preferred_edit_source_mode for that.)"""
+    def _opening_edit_source_mode(self, image_file: ImageFile) -> str:
+        """_preferred_edit_source_mode for an ImageFile (also the mode that
+        picks an off-screen photo's export, see _export_path_for)."""
         suffix = image_file.path.suffix.lower()
         if suffix in RAW_EXTENSIONS and suffix not in JPG_EXTENSIONS:
             return "raw"
@@ -14197,6 +14195,8 @@ class AppController(
             chosen = None
         if chosen is None:
             chosen = "raw" if self._raw_recipe_is_newer(image_file) else "jpeg"
+        if chosen == "raw" and not self.is_valid_raw_scene(image_file.raw_scene_path):
+            return "jpeg"
         return chosen
 
     def _saved_recipe_time(self, metadata_path: Path, *, raw: bool) -> str:
