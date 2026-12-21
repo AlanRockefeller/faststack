@@ -14128,6 +14128,7 @@ class AppController(
             if (
                 token != self._raw_arrival_load_token
                 or self._shutting_down
+                or not 0 <= index < len(self.image_files)  # list emptied since
                 or self.current_index != index
                 or self.current_edit_source_mode != "raw"
                 or self.ui_state.isEditorOpen

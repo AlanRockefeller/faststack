@@ -87,8 +87,12 @@ OutputBPC=false
 
 # A small display-referred render for fitting the look when there is no
 # camera JPG to fit it to: laid over the same Auto-Matched Curve profile,
-# which matches the RAW's embedded camera preview.
-REFERENCE_PROFILE = """[Resize]
+# which matches the RAW's embedded camera preview. Crop is off as in the
+# develop, so both show the same frame.
+REFERENCE_PROFILE = """[Crop]
+Enabled=false
+
+[Resize]
 Enabled=true
 AppliesTo=Full image
 Method=Lanczos

@@ -1755,13 +1755,14 @@ class SavePipelineMixin:
                             self.ui_state.isEditorOpen = False
                         # Closing triggers _on_editor_open_changed -> image_editor.clear()
                         # but we call it explicitly here just in case they closed it manually.
-                        self._clear_active_auto_adjust_state(
-                            "background save replaced the live editor session",
-                            clear_editor=False,
-                        )
                         if not self._loupe_shows_scene_render():
-                            # (RAW mode keeps the develop and its render: the
-                            # loupe shows it, and it is what was just saved.)
+                            # (RAW mode keeps the develop, its render and its
+                            # session, auto-adjust steps included: the loupe
+                            # shows it, and it is what was just saved.)
+                            self._clear_active_auto_adjust_state(
+                                "background save replaced the live editor session",
+                                clear_editor=False,
+                            )
                             self.image_editor.clear()
 
                     # Also clear variant override if we started from one
