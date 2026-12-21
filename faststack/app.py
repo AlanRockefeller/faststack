@@ -968,6 +968,7 @@ class AppController(
         # for. See _preferred_edit_source_mode.
         self._edit_source_mode_by_key: dict[str, str] = {}
         self._edit_mode_photo_key: Optional[str] = None
+        self._raw_arrival_load_token = 0
 
         # -- Backend Components --
         self.watcher = Watcher(self.image_dir, self._request_watcher_refresh)
@@ -4614,6 +4615,14 @@ class AppController(
 
     def get_current_display_native_size(self) -> Tuple[int, int]:
         """Return native pixel dimensions for the image currently represented in loupe."""
+        if self._loupe_shows_scene_render():
+            # RAW mode: the loupe shows renders of the RAW at fit size, then at
+            # full size when zoomed in. Native is the full-size render's size
+            # whichever is on screen, so a zoom percentage (and Ctrl+1) holds
+            # across the swap between them.
+            size = self._scene_render_native_size()
+            if size is not None:
+                return size
         if (
             self._last_rendered_preview is not None
             and self._last_rendered_preview_index == self.current_index
@@ -4638,6 +4647,23 @@ class AppController(
         result = self._compute_current_display_native_size()
         self._native_size_memo = (memo_key, result)
         return result
+
+    def _scene_render_native_size(self) -> Optional[Tuple[int, int]]:
+        """Size of the RAW scene rendered at full resolution with the current
+        crop, turn and straighten (no pixels touched)."""
+        editor = self.image_editor
+        base_shape = editor.geometry_base_shape()
+        if base_shape is None:
+            return None
+        with editor._lock:
+            edits = dict(editor.current_edits)
+        try:
+            _, (out_h, out_w) = geometry_affine(edits, base_shape)
+        except (TypeError, ValueError):
+            return None
+        if out_w <= 0 or out_h <= 0:
+            return None
+        return (int(out_w), int(out_h))
 
     def _compute_current_display_native_size(self) -> Tuple[int, int]:
         """Stat/decode path backing get_current_display_native_size()'s memo."""
@@ -5686,6 +5712,15 @@ class AppController(
             self.current_edit_source_mode = new_mode
             self.editSourceModeChanged.emit(new_mode)
         self.rawDevelopmentStateChanged.emit()
+        if new_mode == "raw" and img.path.suffix.lower() in JPG_EXTENSIONS:
+            # What is edited is not the JPG on disk: say so, and with the
+            # editor closed (nothing else loads it) render the RAW for the
+            # loupe.
+            self.update_status_message(
+                "Editing the RAW (Actions > Edit JPG for the JPG).", timeout=3000
+            )
+            if not self.ui_state.isEditorOpen:
+                self._schedule_raw_arrival_load(index)
 
         if self.debug_cache_trace:
             _t_prefetch = time.perf_counter()
@@ -14034,6 +14069,29 @@ class AppController(
             self.current_edit_source_mode = mode
             self.editSourceModeChanged.emit(mode)
 
+    # Arrowing through photos only loads the one you stop on.
+    _RAW_ARRIVAL_LOAD_DELAY_MS = 200
+
+    def _schedule_raw_arrival_load(self, index: int) -> None:
+        """A photo that opened in RAW mode with the editor closed loads its
+        develop in the background (debounced), so the loupe shows the RAW's
+        render instead of the JPG. The compact editor loads it itself."""
+        self._raw_arrival_load_token += 1
+        token = self._raw_arrival_load_token
+
+        def load():
+            if (
+                token != self._raw_arrival_load_token
+                or self._shutting_down
+                or self.current_index != index
+                or self.current_edit_source_mode != "raw"
+                or self.ui_state.isEditorOpen
+            ):
+                return
+            self.load_image_for_editing_preview()
+
+        QTimer.singleShot(self._RAW_ARRIVAL_LOAD_DELAY_MS, self, load)
+
     def _preferred_edit_source_mode(self, index: int) -> str:
         """The mode the photo at index opens in.
 
@@ -16586,7 +16644,15 @@ class AppController(
                 render_full_resolution,
                 display_long_edge,
                 preview_edits_override,
-                self.previewReady.emit,
+                # Zoomed in on a RAW render, a preview-sized first frame would
+                # show soft until the full-size one lands: keep the last one.
+                (
+                    None
+                    if render_full_resolution
+                    and display_long_edge is None
+                    and self._loupe_shows_scene_render()
+                    else self.previewReady.emit
+                ),
                 quick_output_size,
                 quick_downscale_long_edge,
             )
