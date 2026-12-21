@@ -12750,11 +12750,15 @@ class AppController(
             if self._block_if_saving(self.image_files[idx].path):
                 return
 
-        # Prefer dragging the developed JPG if it exists (for external export),
-        # but only when RAW mode is active or we are dragging a developed file itself.
-        file_paths = [
-            self._export_path_for(self.image_files[idx]) for idx in existing_indices
-        ]
+        # Each photo's output: its developed JPG when it follows its RAW (see
+        # _export_path_for). Once each: a RAW-only photo's developed JPG is
+        # also listed as a photo of its own.
+        file_paths = list(
+            dict.fromkeys(
+                self._export_path_for(self.image_files[idx])
+                for idx in existing_indices
+            )
+        )
 
         if not file_paths:
             log.error("No valid files to drag")
@@ -13009,7 +13013,8 @@ class AppController(
         """(files to send, their catalogue paths), batch files or the current image.
 
         Same selection as drag-and-drop: every photo in every defined batch,
-        else the current image, preferring the developed JPG in RAW mode.
+        else the current image, each as _export_path_for picks it (a file
+        once).
         """
         if not self.image_files:
             return [], []
@@ -13026,14 +13031,28 @@ class AppController(
             img = self.image_files[idx]
             if not img.path.exists():
                 continue
-            send.append(self._export_path_for(img))
+            export_path = self._export_path_for(img)
+            if export_path in send:
+                continue
+            send.append(export_path)
             catalogue.append(img.path)
         return send, catalogue
 
     def _export_path_for(self, img: ImageFile) -> Path:
         """The file to hand to another program for *img*: its developed JPG
-        in RAW mode (or when *img* is itself the developed file), else *img*."""
-        in_raw_mode = getattr(self, "current_edit_source_mode", "jpeg") == "raw"
+        when *img* follows its RAW (the photo on screen in RAW mode, any other
+        photo whose own mode is RAW) or is itself the developed file, else
+        *img*. Per photo: a batch can mix photos edited as RAW and as JPG."""
+        files = self.image_files
+        on_screen = (
+            0 <= self.current_index < len(files)
+            and files[self.current_index].path == img.path
+        )
+        if on_screen:
+            mode = getattr(self, "current_edit_source_mode", "jpeg")
+        else:
+            mode = self._chosen_edit_source_mode(img)
+        in_raw_mode = mode == "raw"
         is_developed_artifact = img.path.stem.lower().endswith("-developed")
         if (in_raw_mode or is_developed_artifact) and img.developed_jpg_path.exists():
             return img.developed_jpg_path
@@ -14152,6 +14171,21 @@ class AppController(
         RawTherapee.
         """
         image_file = self.image_files[index]
+        chosen = self._chosen_edit_source_mode(image_file)
+        if (
+            chosen == "raw"
+            and image_file.path.suffix.lower() in JPG_EXTENSIONS
+            and not self.is_valid_raw_scene(image_file.raw_scene_path)
+        ):
+            return "jpeg"
+        return chosen
+
+    def _chosen_edit_source_mode(self, image_file: ImageFile) -> str:
+        """The mode whose output is the photo's: RAW for a RAW-only photo; for
+        a photo with a JPG and a RAW, the mode the user last chose for it this
+        session, else the mode of its newer saved recipe; else JPEG. (Whether
+        the develop is ready does not matter here; see
+        _preferred_edit_source_mode for that.)"""
         suffix = image_file.path.suffix.lower()
         if suffix in RAW_EXTENSIONS and suffix not in JPG_EXTENSIONS:
             return "raw"
@@ -14163,8 +14197,6 @@ class AppController(
             chosen = None
         if chosen is None:
             chosen = "raw" if self._raw_recipe_is_newer(image_file) else "jpeg"
-        if chosen == "raw" and not self.is_valid_raw_scene(image_file.raw_scene_path):
-            return "jpeg"
         return chosen
 
     def _saved_recipe_time(self, metadata_path: Path, *, raw: bool) -> str:
