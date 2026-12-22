@@ -36,16 +36,22 @@ every Nth photo; lower is slower but finds better crops), `--crop`, `--viewport`
 its RAW? It picks sharp, well-exposed, low-ISO single shots spread over a folder
 of JPG+RAW pairs, copies them, and has a real FastStack (offscreen, with its own
 settings folder) make both versions: the RAW as RAW mode develops it against the
-camera's JPG, and `Shift+L` on each. Every photo is shown whole and at 100%.
+camera's JPG, and `Shift+L` on each. Every photo is shown whole and at 100%,
+rendered for the pixels of the screen it will be judged on.
 
 ```bash
-python tools/quality-harness/build_raw_set.py --photos /path/to/2026 --out ./raw-set
+python tools/quality-harness/build_raw_set.py --photos /path/to/2026 \
+    --out ./raw-set --renders ./raw-set/renders --screen 3840x2400 --scale 2
 ```
 
 Open `raw-set/index.html` in a browser; it works from the file and nothing is
 uploaded. It needs `rawtherapee-cli`, takes about ten minutes, and only reads
-`--photos`. Choose "every pair", tick "Lock at 1x", and copy the raw results at
-the end. Pairs whose two versions do not line up are left out and listed: on
+`--photos`. The page (`raw_page.html`) runs full screen: the left and right arrows
+flip, Enter picks the version on screen, and "Copy results" is at the end.
+`--screen` is the monitor's real pixels and `--scale` its display scaling. With
+`--renders` the full-size versions are kept (about 0.9 GB), so the same command
+with another `--screen` rebuilds the page for another monitor in about a minute.
+Pairs whose two versions do not line up are left out and listed: on
 wide-angle lenses the camera corrects distortion that the RAW develop does not,
 and a picture that bends when flipped gives the RAW away.
 

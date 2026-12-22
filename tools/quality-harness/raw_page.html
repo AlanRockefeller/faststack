@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Camera JPG or RAW?</title>
+<style>
+/* The panel is PANEL (160) CSS px wide; build_raw_set.py renders for the rest. */
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#111;color:#ddd;font:14px/1.4 system-ui,sans-serif}
+button{font:inherit;color:#eee;background:#333;border:1px solid #555;border-radius:5px;cursor:pointer}
+button:hover{background:#444}
+kbd{font:600 11px ui-monospace,monospace;color:#8fd3ff}
+[hidden]{display:none!important}
+.text{max-width:680px;margin:0 auto;padding:48px 20px}
+.text h1{font-size:26px;margin:0 0 14px}
+.text li{margin:5px 0}
+.big{font-size:17px;font-weight:600;padding:12px 26px;background:#0277bd;border-color:#0277bd;margin-right:8px}
+.big:hover{background:#0288d1}
+.plain{padding:9px 14px}
+#run{position:fixed;inset:0;display:flex;background:#000;user-select:none}
+#stage{position:relative;flex:1;overflow:hidden;cursor:pointer}
+#stage canvas{position:absolute;visibility:hidden}
+#stage canvas.on{visibility:visible}
+#wait{position:absolute;left:0;right:0;top:48%;text-align:center;color:#888}
+#panel{width:160px;padding:12px 10px;background:#1b1b1b;display:flex;flex-direction:column;gap:8px;font-size:12.5px}
+#panel button{width:100%;padding:9px 6px;text-align:center}
+#panel button kbd{display:block;margin-top:2px}
+#which{display:flex;gap:6px}
+#which button{font-size:24px;font-weight:700;padding:8px 0}
+#which button.on{background:#eee;color:#111}
+#better{background:#2e7d32;border-color:#2e7d32}
+#better:hover{background:#388e3c}
+#panel button.chosen{outline:2px solid #8fd3ff}
+#panel input{width:100%;background:#111;color:#eee;border:1px solid #555;border-radius:4px;padding:6px;font:inherit}
+.dim{color:#999}
+.grow{flex:1}
+table{border-collapse:collapse;margin:16px 0;width:100%}
+th,td{border-bottom:1px solid #444;padding:7px 8px;text-align:left}
+td.n,th.n{text-align:right}
+</style>
+
+<section id="intro" class="text">
+  <h1>Which one looks better?</h1>
+  <p>Each photo comes in two versions, one from the camera's JPG and one from the RAW.
+     Which is which is shuffled every time and stays hidden until the end.</p>
+  <ul>
+    <li><kbd>←</kbd> <kbd>→</kbd> flip between the two (so do <kbd>Space</kbd> and a click)</li>
+    <li><kbd>Enter</kbd> the one on screen looks better</li>
+    <li><kbd>S</kbd> they look the same &nbsp; <kbd>D</kbd> different, but neither is better</li>
+    <li><kbd>↑</kbd> back to the last pair, to change an answer &nbsp; <kbd>↓</kbd> skip this one</li>
+  </ul>
+  <p>An answer goes straight to the next pair. You can stop at any time and carry on later.
+     Leave the browser's own zoom at 100%.</p>
+  <p><button class="big" id="start">Start</button>
+     <button class="plain" id="toResults" hidden>Results so far</button></p>
+  <p class="dim" id="introNote"></p>
+</section>
+
+<section id="run" hidden>
+  <div id="stage"><canvas id="c1"></canvas><canvas id="c2"></canvas><div id="wait">Loading…</div></div>
+  <div id="panel">
+    <div><b id="count"></b><br><span class="dim" id="view"></span></div>
+    <div id="which"><button id="b1">1</button><button id="b2">2</button></div>
+    <div class="dim"><kbd>←</kbd> <kbd>→</kbd> flip</div>
+    <button id="better"><span id="betterText"></span><kbd>Enter</kbd></button>
+    <button id="same">Look the same<kbd>S</kbd></button>
+    <button id="differ">Different, neither better<kbd>D</kbd></button>
+    <input id="note" placeholder="Note (N)" autocomplete="off">
+    <div class="grow"></div>
+    <div class="dim" id="sizeNote"></div>
+    <button id="back">Back<kbd>↑</kbd></button>
+    <button id="skip">Skip<kbd>↓</kbd></button>
+    <button id="full">Full screen<kbd>F</kbd></button>
+    <button id="stop">Stop</button>
+  </div>
+</section>
+
+<section id="results" class="text" hidden>
+  <h1>Results</h1>
+  <p id="resNote"></p>
+  <table><thead><tr><th>Test</th><th>Shown</th><th class="n">JPG better</th><th class="n">RAW better</th>
+    <th class="n">Neither</th><th class="n">Same</th><th>Reading</th></tr></thead><tbody id="rows"></tbody></table>
+  <p><button class="big" id="copy">Copy results</button>
+     <button class="plain" id="resume">Carry on</button>
+     <button class="plain" id="again">Start over</button></p>
+  <textarea id="raw" hidden readonly style="width:100%;height:160px"></textarea>
+</section>
+
+<script>
+"use strict";
+(function(){
+var DATA = /*DATA*/null;
+var KEY = "fs_raw_full";
+var $ = function(id){ return document.getElementById(id); };
+var byId = {}; DATA.trials.forEach(function(t){ byId[t.id] = t; });
+var S = load(), at = 0, shown = 1, flips = 0, began = 0, token = 0, ready = false;
+
+/* ---- the session: order, which side is 1, answers; survives a reload ---- */
+function load(){
+  try { var s = JSON.parse(localStorage.getItem(KEY)); if (s && s.build === DATA.build) return s; }
+  catch (e) {}
+  return null;
+}
+function save(){ try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
+function fresh(){
+  var order = DATA.trials.map(function(t){ return {id: t.id, swap: Math.random() < 0.5}; });
+  for (var i = order.length - 1; i > 0; i--) {
+    var j = Math.floor(Math.random() * (i + 1)), x = order[i]; order[i] = order[j]; order[j] = x;
+  }
+  return {build: DATA.build, order: order, answers: {}};
+}
+function answered(){ return S ? Object.keys(S.answers).length : 0; }
+/* Answers from the first, small version of this page. */
+function earlier(){ try { return JSON.parse(localStorage.getItem("fs_abx")) || []; } catch (e) { return []; } }
+
+function page(name){ ["intro", "run", "results"].forEach(function(n){ $(n).hidden = n !== name; }); }
+
+/* ---- images: decoded before they are shown, so a flip is instant ---- */
+var cache = {};
+function image(name){
+  if (!cache[name]) {
+    var im = new Image(); im.src = "img/" + name;
+    cache[name] = im.decode().then(function(){ return im; });
+    cache[name].catch(function(){ delete cache[name]; });
+  }
+  return cache[name];
+}
+function files(i){
+  var o = S.order[i], t = o && byId[o.id];
+  return t ? (o.swap ? [t.b, t.a] : [t.a, t.b]) : [];
+}
+function place(){
+  if ($("run").hidden) return;
+  var t = byId[S.order[at].id], dpr = window.devicePixelRatio || 1;
+  var W = Math.round($("stage").clientWidth * dpr), H = Math.round($("stage").clientHeight * dpr);
+  // A whole photo shrinks to a smaller window; a 100% view is only ever cut.
+  var k = t.cond === "settled_fit" ? Math.min(1, W / t.w, H / t.h) : 1;
+  var w = Math.round(t.w * k), h = Math.round(t.h * k);
+  [$("c1"), $("c2")].forEach(function(c){
+    c.style.width = w / dpr + "px"; c.style.height = h / dpr + "px";
+    c.style.left = Math.round((W - w) / 2) / dpr + "px";
+    c.style.top = Math.round((H - h) / 2) / dpr + "px";
+  });
+  $("sizeNote").textContent = k < 1 ? "Shrunk to this window. Press F for full screen." : "";
+}
+function open(i){
+  at = Math.max(0, Math.min(S.order.length - 1, i));
+  var mine = ++token, t = byId[S.order[at].id], a = S.answers[t.id];
+  ready = false; flips = 0;
+  $("wait").hidden = false; $("wait").textContent = "Loading…";
+  $("c1").className = $("c2").className = "";
+  $("count").textContent = (at + 1) + " of " + S.order.length;
+  $("view").textContent = DATA.conditions[t.cond];
+  $("note").value = a && a.note || "";
+  $("back").disabled = at === 0;
+  $("same").className = a && a.preferred === "same" ? "chosen" : "";
+  $("differ").className = a && a.preferred === "differ" ? "chosen" : "";
+  Promise.all(files(at).map(image)).then(function(ims){
+    if (mine !== token) return;
+    ims.forEach(function(im, n){
+      var c = $(n ? "c2" : "c1"); c.width = t.w; c.height = t.h;
+      c.getContext("2d").drawImage(im, 0, 0);
+    });
+    $("wait").hidden = true; ready = true; began = performance.now();
+    place(); show(1); flips = 0;
+    // Keep only this pair and its neighbours decoded, and load the next one.
+    var keep = files(at - 1).concat(files(at), files(at + 1));
+    Object.keys(cache).forEach(function(n){ if (keep.indexOf(n) < 0) delete cache[n]; });
+    files(at + 1).forEach(function(n){ image(n).catch(function(){}); });
+  }, function(){ if (mine === token) $("wait").textContent = "This picture could not be loaded. Press ↓."; });
+}
+function show(n){
+  if (!ready) return;
+  if (n !== shown) flips++;
+  shown = n;
+  $("c1").className = n === 1 ? "on" : ""; $("c2").className = n === 2 ? "on" : "";
+  $("b1").className = n === 1 ? "on" : ""; $("b2").className = n === 2 ? "on" : "";
+  $("betterText").textContent = n + " looks better";
+  var o = S.order[at], a = S.answers[o.id];
+  $("better").className = a && a.preferred === side(n) ? "chosen" : "";
+}
+function side(n){ return (n === 1) !== S.order[at].swap ? "A" : "B"; }
+function flip(){ show(shown === 1 ? 2 : 1); }
+
+function answer(what){
+  if (!ready) return;
+  var t = byId[S.order[at].id];
+  S.answers[t.id] = {
+    id: t.id, ts: new Date().toISOString(), mode: "pref", cmp: t.cmp, cond: t.cond, scene: t.scene,
+    preferred: what === "better" ? side(shown) : what, v1: side(1), v2: side(2), flips: flips,
+    seconds: +((performance.now() - began) / 1000).toFixed(1), note: $("note").value.trim(),
+    zoom: 1, dpr: window.devicePixelRatio || 1, window: [innerWidth, innerHeight]
+  };
+  save(); next();
+}
+function next(){ if (at + 1 >= S.order.length) results(); else open(at + 1); }
+function keepNote(){
+  var a = S.answers[S.order[at].id];
+  if (a) { a.note = $("note").value.trim(); save(); }
+}
+
+/* ---- results ---- */
+function atLeast(k, n){ // chance of k or more out of n when guessing
+  var sum = 0, c = 1;
+  for (var i = 0; i <= n; i++) { if (i >= k) sum += c; c = c * (n - i) / (i + 1); }
+  return sum / Math.pow(2, n);
+}
+function results(){
+  if (document.fullscreenElement) document.exitFullscreen();
+  page("results");
+  var rows = S.order.map(function(o){ return S.answers[o.id]; }).filter(Boolean), html = "";
+  Object.keys(DATA.comparisons).forEach(function(cmp){ Object.keys(DATA.conditions).forEach(function(cond){
+    var g = rows.filter(function(r){ return r.cmp === cmp && r.cond === cond; });
+    var n = function(p){ return g.filter(function(r){ return r.preferred === p; }).length; };
+    var a = n("A"), b = n("B"), d = n("differ"), s = n("same");
+    var p = Math.min(1, 2 * atLeast(Math.max(a, b), a + b));
+    var reading = g.length < 10 ? "Too few answers yet"
+      : a + b >= 6 && p < 0.05 ? (a > b ? "You prefer the JPG" : "You prefer the RAW")
+      : s >= g.length * 0.6 ? "No visible difference" : "No clear preference";
+    html += "<tr><td>" + DATA.comparisons[cmp].title + "</td><td>" + DATA.conditions[cond] + "</td>" +
+      [a, b, d, s].map(function(v){ return '<td class="n">' + v + "</td>"; }).join("") + "<td>" + reading + "</td></tr>";
+  }); });
+  $("rows").innerHTML = html;
+  $("resNote").textContent = rows.length + " of " + S.order.length + " pairs answered.";
+  $("resume").hidden = rows.length >= S.order.length;
+}
+$("copy").onclick = function(){
+  var text = JSON.stringify({build: DATA.build, answers: S.order.map(function(o){ return S.answers[o.id]; }).filter(Boolean),
+    earlier: earlier()});
+  var manual = function(){ $("raw").hidden = false; $("raw").value = text; $("raw").select(); };
+  if (!navigator.clipboard) return manual();
+  navigator.clipboard.writeText(text).then(function(){ $("copy").textContent = "Copied"; }, manual);
+};
+$("again").onclick = function(){
+  if (confirm("Start over? This clears the " + answered() + " answers given here.")) { S = fresh(); save(); begin(); }
+};
+
+/* ---- wiring ---- */
+function begin(){
+  if (!S) { S = fresh(); save(); }
+  page("run");
+  var full = document.documentElement.requestFullscreen;
+  if (full && !document.fullscreenElement) full.call(document.documentElement).catch(function(){});
+  var first = S.order.findIndex(function(o){ return !S.answers[o.id]; });
+  open(first < 0 ? 0 : first);
+}
+function toggleFull(){
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen().catch(function(){});
+}
+$("start").onclick = $("resume").onclick = begin;
+$("toResults").onclick = $("stop").onclick = results;
+$("stage").onclick = flip;
+$("b1").onclick = function(){ show(1); }; $("b2").onclick = function(){ show(2); };
+$("better").onclick = function(){ answer("better"); };
+$("same").onclick = function(){ answer("same"); };
+$("differ").onclick = function(){ answer("differ"); };
+$("back").onclick = function(){ open(at - 1); }; $("skip").onclick = next; $("full").onclick = toggleFull;
+$("note").onchange = keepNote;
+addEventListener("resize", place);
+document.addEventListener("keydown", function(e){
+  if ($("run").hidden || e.ctrlKey || e.altKey || e.metaKey) return;
+  if (e.target === $("note")) {
+    if (e.key === "Enter" || e.key === "Escape") { keepNote(); $("note").blur(); e.preventDefault(); }
+    return;
+  }
+  var act = {ArrowLeft: flip, ArrowRight: flip, " ": flip,
+    "1": function(){ show(1); }, "2": function(){ show(2); },
+    Enter: function(){ answer("better"); }, s: function(){ answer("same"); }, d: function(){ answer("differ"); },
+    ArrowUp: function(){ if (at > 0) open(at - 1); }, ArrowDown: next,
+    f: toggleFull, n: function(){ $("note").focus(); }}[e.key.length === 1 ? e.key.toLowerCase() : e.key];
+  if (!act) return;
+  e.preventDefault();
+  // Held keys may flip, but never answer or skip.
+  if (!e.repeat || act === flip) act();
+});
+// A clicked button must not swallow Space and Enter afterwards.
+document.addEventListener("click", function(){ if (document.activeElement !== $("note")) document.activeElement.blur(); });
+
+if (answered()) { $("start").textContent = "Carry on (" + answered() + " of " + S.order.length + " done)"; $("toResults").hidden = false; }
+var old = earlier().length;
+$("introNote").textContent = DATA.trials.length + " pairs, made for a " + DATA.screen.join(" × ") + " screen." +
+  (old ? " Your " + old + " answers from the earlier, smaller page are kept and copied along with the new ones." : "");
+})();
+</script>
+</html>

@@ -41,8 +41,10 @@ sys.path.insert(0, str(ROOT))
 RAW_SUFFIXES = (".orf", ".dng", ".nef", ".cr2", ".cr3", ".arw", ".rw2", ".raf")
 MAX_ISO = 400
 BRACKET_SECONDS = 3.0
-FIT = (1400, 1000)
-CROP = 700
+TILE = 700  # sharpness is judged on tiles this size
+PANEL = 160  # CSS px of the page's side panel, see raw_page.html
+MAX_SHIFT = 2.0  # px between the two versions, middle of the picture
+MAX_BEND = 5.0  # the same in any quarter of it
 # Below this the two do not line up: on some lenses (wide angles) the camera
 # straightens its JPG more than the RAW develop does. Flipping would show the
 # picture bend, which gives the RAW away and says nothing about quality.
@@ -85,11 +87,10 @@ def exposure_and_sharpness(path: Path):
     # Tiles need contrast as well as detail, see USABLE in build_set.py.
     best = (0.0, 0.5, 0.5)
     height, width = grey.shape
-    for y in range(CROP // 2, height - CROP // 2, CROP // 2):
-        for x in range(CROP // 2, width - CROP // 2, CROP // 2):
-            box = np.s_[
-                y - CROP // 2 : y + CROP // 2, x - CROP // 2 : x + CROP // 2
-            ]
+    half = TILE // 2
+    for y in range(half, height - half, half):
+        for x in range(half, width - half, half):
+            box = np.s_[y - half : y + half, x - half : x + half]
             if grey[box].std() >= 15 and detail[box].mean() > best[0]:
                 best = (float(detail[box].mean()), x / width, y / height)
     return float(np.median(grey)), float((grey > 250).mean()), *best
@@ -324,15 +325,48 @@ def offset(a: np.ndarray, b: np.ndarray):
     return cv2.phaseCorrelate(grey[0], grey[1], window)
 
 
-def crop(arr: np.ndarray, x: float, y: float) -> np.ndarray:
+def bend(a: np.ndarray, b: np.ndarray) -> float:
+    """The largest shift in any quarter of the picture that has detail."""
+    half_h, half_w = a.shape[0] // 2, a.shape[1] // 2
+    worst = 0.0
+    for top in (0, half_h):
+        for left in (0, half_w):
+            box = np.s_[top : top + half_h, left : left + half_w]
+            shift, sure = offset(a[box], b[box])
+            if sure > 0.1:
+                worst = max(worst, *map(abs, shift))
+    return worst
+
+
+def corner(arr: np.ndarray, x: float, y: float, size) -> tuple:
+    """Top left of a view of this size around x, y (shares of the picture)."""
     height, width = arr.shape[:2]
-    left = int(np.clip(x * width - CROP / 2, 0, width - CROP))
-    top = int(np.clip(y * height - CROP / 2, 0, height - CROP))
-    return arr[top : top + CROP, left : left + CROP]
+    return (
+        int(np.clip(x * width - size[0] / 2, 0, max(0, width - size[0]))),
+        int(np.clip(y * height - size[1] / 2, 0, max(0, height - size[1]))),
+    )
 
 
-def build_page(picks, renders: Path, out: Path) -> None:
+def same_spot(a: np.ndarray, b: np.ndarray, x: float, y: float, size):
+    """The same part of both at 100%. Camera and RAW frames can differ by a few
+    pixels, so b's view follows what a shows, and both lose the same edge."""
+    left, top = corner(a, x, y, size)
+    va = a[top : top + size[1], left : left + size[0]]
+    vb = b[top : top + size[1], left : left + size[0]]
+    dx, dy = (int(round(v)) for v in offset(va, vb)[0])
+    if (dx or dy) and max(abs(dx), abs(dy)) < 60:
+        height, width = a.shape[:2]
+        x0, y0 = max(left, -dx), max(top, -dy)
+        x1 = min(left + size[0], width, width - dx)
+        y1 = min(top + size[1], height, height - dy)
+        va, vb = a[y0:y1, x0:x1], b[y0 + dy : y1 + dy, x0 + dx : x1 + dx]
+    return va, vb
+
+
+def build_page(picks, renders: Path, out: Path, screen, scale: float) -> None:
     from build_set import metrics
+
+    area = (int(screen[0] - PANEL * scale), screen[1])
 
     images = out / "img"
     images.mkdir(parents=True, exist_ok=True)
@@ -354,33 +388,36 @@ def build_page(picks, renders: Path, out: Path) -> None:
             if a.shape != b.shape:
                 rejected.append(f"{stem} {key}: {a.shape} and {b.shape}")
                 continue
-            scale = min(FIT[0] / a.shape[1], FIT[1] / a.shape[0])
-            size = (round(a.shape[1] * scale), round(a.shape[0] * scale))
+            fit = min(area[0] / a.shape[1], area[1] / a.shape[0], 1.0)
+            size = (round(a.shape[1] * fit), round(a.shape[0] * fit))
             views = {
-                "settled_fit": [cv2.resize(v, size, None, 0, 0, 3) for v in (a, b)],
-                "zoom100": [crop(v, x, y) for v in (a, b)],
+                "settled_fit": [
+                    cv2.resize(v, size, interpolation=cv2.INTER_AREA) for v in (a, b)
+                ],
+                "zoom100": same_spot(a, b, x, y, area),
             }
             for cond, (va, vb) in views.items():
-                (dx, dy), _response = offset(va, vb)
-                if cond == "zoom100" and 0.5 < max(abs(dx), abs(dy)) < 60:
-                    # Lens correction differs a little between camera and
-                    # RAW: show the same spot in both.
-                    vb = crop(b, x + dx / b.shape[1], y + dy / b.shape[0])
-                    (dx, dy), _response = offset(va, vb)
-                if max(abs(dx), abs(dy)) > 2:
-                    rejected.append(
-                        f"{stem} {key} {cond}: moved by {dx:.1f}, {dy:.1f} px"
-                    )
-                    continue
+                (dx, dy), _sure = offset(va, vb)
+                bent = bend(va, vb)
                 measured = metrics(va, vb)
-                if measured["ssim"] < MIN_SSIM[cond]:
-                    rejected.append(f"{stem} {key} {cond}: lens correction differs")
+                found = (
+                    f"{stem} {key} {cond}: moved {max(abs(dx), abs(dy)):.1f} px, "
+                    f"bent {bent:.1f} px, ssim {measured['ssim']:.2f}"
+                )
+                if (
+                    max(abs(dx), abs(dy)) > MAX_SHIFT
+                    or bent > MAX_BEND
+                    or measured["ssim"] < MIN_SSIM[cond]
+                ):
+                    rejected.append(found)
                     continue
+                print(" ", found)
                 names = []
                 for side, view in (("A", va), ("B", vb)):
-                    name = f"{number:02d}_{key}_{cond}_{side}.webp"
+                    name = f"{number:02d}_{key}_{cond}_{side}.jpg"
+                    # Lossless would be over a gigabyte at this size.
                     Image.fromarray(view).save(
-                        images / name, "WEBP", lossless=True, method=2
+                        images / name, "JPEG", quality=97, subsampling=0
                     )
                     names.append(name)
                 trials.append(
@@ -398,26 +435,18 @@ def build_page(picks, renders: Path, out: Path) -> None:
                     )
                 )
     data = dict(
-        crop=CROP,
-        viewport=list(FIT),
+        build=time.strftime("%Y-%m-%d %H:%M:%S"),
+        screen=list(screen),
         conditions=CONDITIONS,
         comparisons=COMPARISONS,
         trials=trials,
-        refs={},
     )
-    page = (HERE / "page_template.html").read_text("utf-8")
-    # Works from a file: the data inside the page, no web fonts, and actual
-    # size to begin with.
-    page = re.sub(r"<link [^>]*(googleapis|gstatic)[^>]*>\n", "", page)
-    page = page.replace("ZOOM=2, zoomUsed=2", "ZOOM=1, zoomUsed=1")
-    fetch = 'fetch("data.json").then(function(r){return r.json();})'
-    if fetch not in page:
-        raise SystemExit("page_template.html changed: its data.json line is gone")
+    # The data goes inside the page, so that it works from a file.
+    page = (HERE / "raw_page.html").read_text("utf-8")
+    if "/*DATA*/null" not in page:
+        raise SystemExit("raw_page.html changed: its /*DATA*/ marker is gone")
     packed = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
-    page = page.replace(fetch, f"Promise.resolve({packed})")
-    (out / "index.html").write_text(
-        '<!doctype html><meta charset="utf-8">\n' + page, "utf-8"
-    )
+    (out / "index.html").write_text(page.replace("/*DATA*/null", packed), "utf-8")
     print(f"{len(trials)} pairs from {len({t['scene'] for t in trials})} photos")
     for line in rejected:
         print("  left out:", line)
@@ -433,11 +462,29 @@ def main() -> None:
         default=18,
         help="photos to try; those whose versions do not line up are left out",
     )
+    ap.add_argument("--screen", default="3840x2400", help="its pixels, WxH")
+    ap.add_argument("--scale", type=float, default=2.0, help="its display scaling")
+    ap.add_argument(
+        "--renders",
+        type=Path,
+        help="keep the full-size versions here, and use them again if they exist",
+    )
     ap.add_argument("--drive", type=Path, help=argparse.SUPPRESS)
     ap.add_argument("--raw-mode", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.drive:
         drive(args.drive, args.raw_mode, args.out)
+        return
+    screen = tuple(int(v) for v in args.screen.lower().split("x"))
+    args.out.mkdir(parents=True, exist_ok=True)
+    listed = args.renders / "picks.json" if args.renders else None
+    if listed is not None and listed.exists():
+        picks = [
+            (detail, Path(jpg), Path(raw), x, y)
+            for detail, jpg, raw, x, y in json.loads(listed.read_text("utf-8"))
+        ]
+        build_page(picks, args.renders, args.out, screen, args.scale)
+        print(f"open {args.out / 'index.html'}")
         return
     if not args.photos or not args.photos.is_dir():
         ap.error("--photos must be a folder")
@@ -445,11 +492,10 @@ def main() -> None:
     picks = choose(args.photos, args.count)
     if not picks:
         raise SystemExit("no well-lit single shots with a RAW found")
-    args.out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="work-", dir=args.out) as tmp:
         work = Path(tmp).resolve()
-        renders = work / "renders"
-        renders.mkdir()
+        renders = args.renders.resolve() if args.renders else work / "renders"
+        renders.mkdir(parents=True, exist_ok=True)
         for raw_mode in (False, True):
             folder = work / ("raw" if raw_mode else "jpg")
             folder.mkdir()
@@ -462,7 +508,9 @@ def main() -> None:
             shutil.rmtree(folder)
         for log_path in work.glob("*.log"):
             shutil.copy2(log_path, args.out)
-        build_page(picks, renders, args.out)
+        if listed is not None:
+            listed.write_text(json.dumps(picks, default=str), "utf-8")
+        build_page(picks, renders, args.out, screen, args.scale)
     print(f"open {args.out / 'index.html'}")
 
 
