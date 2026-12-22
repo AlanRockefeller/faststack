@@ -16,6 +16,7 @@ Item {
     required property bool isFolder
     required property bool isStacked
     required property bool isUploaded
+    required property bool isUploadedInat
     required property bool isEdited
     required property bool isRestacked
     required property bool isFavorite
@@ -36,6 +37,7 @@ Item {
     property bool tileIsFolder: isFolder || false
     property bool tileIsStacked: isStacked || false
     property bool tileIsUploaded: isUploaded || false
+    property bool tileIsUploadedInat: isUploadedInat || false
     property bool tileIsEdited: isEdited || false
     property bool tileIsRestacked: isRestacked || false
     property bool tileIsFavorite: isFavorite || false
@@ -190,16 +192,17 @@ Item {
                 spacing: 2
                 visible: !tile.tileIsFolder
 
-                // Uploaded badge (U) - Green
+                // Uploaded badge - green: "iNat" for a confirmed iNaturalist
+                // upload, "U" for dragged out or marked by hand
                 Rectangle {
                     visible: tile.tileIsUploaded
-                    width: 18
+                    width: tile.tileIsUploadedInat ? 30 : 18
                     height: 18
                     radius: 3
                     color: tile.uploadedColor
                     Text {
                         anchors.centerIn: parent
-                        text: "U"
+                        text: tile.tileIsUploadedInat ? "iNat" : "U"
                         font.pixelSize: 11
                         font.bold: true
                         color: "white"

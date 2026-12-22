@@ -3971,7 +3971,13 @@ class AppController(
         if not (
             self._filter_enabled
             and self._filter_flags
-            and flag_attr in self._filter_flags
+            and (
+                flag_attr in self._filter_flags
+                # "Uploaded to iNat" is set and cleared along with "uploaded".
+                or (
+                    flag_attr == "uploaded" and "uploaded_inat" in self._filter_flags
+                )
+            )
         ):
             return False
 
@@ -6437,6 +6443,7 @@ class AppController(
                 return {
                     "stacked": False,
                     "uploaded": False,
+                    "uploaded_inat": False,
                     "edited": False,
                     "restacked": False,
                     "favorite": False,
@@ -6446,6 +6453,7 @@ class AppController(
             return {
                 "stacked": meta.stacked,
                 "uploaded": meta.uploaded,
+                "uploaded_inat": meta.uploaded_inat,
                 "edited": meta.edited,
                 "restacked": meta.restacked,
                 "favorite": meta.favorite,
@@ -6457,6 +6465,7 @@ class AppController(
             return {
                 "stacked": False,
                 "uploaded": False,
+                "uploaded_inat": False,
                 "edited": False,
                 "restacked": False,
                 "favorite": False,
@@ -6487,6 +6496,7 @@ class AppController(
                 bulk_map[str(img.path)] = {
                     "stacked": getattr(meta, "stacked", False),
                     "uploaded": getattr(meta, "uploaded", False),
+                    "uploaded_inat": getattr(meta, "uploaded_inat", False),
                     "edited": getattr(meta, "edited", False),
                     "restacked": getattr(meta, "restacked", False),
                     "favorite": getattr(meta, "favorite", False),
@@ -6600,7 +6610,14 @@ class AppController(
         return True
 
     def toggle_uploaded(self):
-        """Toggle uploaded flag for the current image."""
+        """Toggle uploaded flag for the current image.
+
+        Clearing it clears "Uploaded to iNat" as well; the date of a confirmed
+        iNaturalist upload is kept, so pressing U again brings both back.
+        """
+        if 0 <= self.current_index < len(self.image_files):
+            meta = self.sidecar.get_metadata(self.image_files[self.current_index].path)
+            meta.uploaded_inat = not meta.uploaded and bool(meta.uploaded_inat_date)
         return self._toggle_user_flag(
             flag_attr="uploaded",
             date_attr="uploaded_date",
@@ -6724,6 +6741,8 @@ class AppController(
             "stacked_date": (meta.stacked_date or "") if meta else "",
             "uploaded": meta.uploaded if meta else False,
             "uploaded_date": (meta.uploaded_date or "") if meta else "",
+            "uploaded_inat": meta.uploaded_inat if meta else False,
+            "uploaded_inat_date": (meta.uploaded_inat_date or "") if meta else "",
             "edited": meta.edited if meta else False,
             "edited_date": (meta.edited_date or "") if meta else "",
             "restacked": meta.restacked if meta else False,
@@ -13157,7 +13176,7 @@ class AppController(
         )
 
     def _on_inat_upload_finished(self, uploaded_paths, all_done: bool) -> None:
-        """Mark the photos uploaded in the sidecar, like an accepted drag.
+        """Mark the photos "Uploaded to iNat" (and uploaded) in the sidecar.
 
         Batches are cleared only once every card went up, so a partial run
         leaves the failed photos batched for another try.
@@ -13169,10 +13188,14 @@ class AppController(
             catalogue_paths.append(Path(path))
         if not catalogue_paths:
             return
+        today = datetime.now().strftime("%Y-%m-%d")
+        for path in catalogue_paths:
+            meta = self.sidecar.get_metadata(path)
+            meta.uploaded_inat = True
+            meta.uploaded_inat_date = today
         if all_done:
             self._mark_drag_uploaded(catalogue_paths, "inaturalist upload")
         else:
-            today = datetime.now().strftime("%Y-%m-%d")
             for path in catalogue_paths:
                 meta = self.sidecar.get_metadata(path)
                 meta.uploaded = True

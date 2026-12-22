@@ -1179,6 +1179,19 @@ class UIState(QObject):
         return self.app_controller.get_current_metadata().get("uploaded_date", "")
 
     @Property(bool, notify=metadataChanged)
+    def isUploadedInat(self):
+        """True for an iNaturalist upload FastStack made and saw succeed."""
+        if not self.app_controller.image_files:
+            return False
+        return self.app_controller.get_current_metadata().get("uploaded_inat", False)
+
+    @Property(str, notify=metadataChanged)
+    def uploadedInatDate(self):
+        if not self.app_controller.image_files:
+            return ""
+        return self.app_controller.get_current_metadata().get("uploaded_inat_date", "")
+
+    @Property(bool, notify=metadataChanged)
     def isTodo(self):
         if not self.app_controller.image_files:
             return False

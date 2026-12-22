@@ -89,6 +89,14 @@ Dialog {
                 onCheckedChanged: filterDialog._collectFlags()
             }
             CheckBox {
+                id: cbUploadedInat
+                text: "Uploaded to iNat"
+                checked: false
+                Material.foreground: filterDialog.textColor
+                Material.accent: "#4fc3f7"
+                onCheckedChanged: filterDialog._collectFlags()
+            }
+            CheckBox {
                 id: cbStacked
                 text: "Stacked"
                 checked: false
@@ -143,6 +151,7 @@ Dialog {
     function _collectFlags() {
         var flags = []
         if (cbUploaded.checked) flags.push("uploaded")
+        if (cbUploadedInat.checked) flags.push("uploaded_inat")
         if (cbStacked.checked) flags.push("stacked")
         if (cbEdited.checked) flags.push("edited")
         if (cbRestacked.checked) flags.push("restacked")
@@ -171,6 +180,7 @@ Dialog {
         // Load current filter flags from controller
         var currentFlags = filterDialog.controllerRef && filterDialog.controllerRef.get_filter_flags ? filterDialog.controllerRef.get_filter_flags() : []
         cbUploaded.checked = currentFlags.indexOf("uploaded") >= 0
+        cbUploadedInat.checked = currentFlags.indexOf("uploaded_inat") >= 0
         cbStacked.checked = currentFlags.indexOf("stacked") >= 0
         cbEdited.checked = currentFlags.indexOf("edited") >= 0
         cbRestacked.checked = currentFlags.indexOf("restacked") >= 0

@@ -108,6 +108,11 @@ class EntryMetadata:
     stacked_date: Optional[str] = None
     uploaded: bool = False
     uploaded_date: Optional[str] = None
+    # Confirmed by an iNaturalist upload FastStack made. ``uploaded`` is then
+    # set too: on its own it means dragged out or marked by hand (U), so
+    # probably uploaded, as are all flags from before this field existed.
+    uploaded_inat: bool = False
+    uploaded_inat_date: Optional[str] = None
     edited: bool = False
     edited_date: Optional[str] = None
     edit_state: Optional[Dict[str, Any]] = None

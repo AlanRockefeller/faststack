@@ -1490,6 +1490,7 @@ ApplicationWindow {
             { label: "Favorites", flag: "favorite" },
             { label: "Batch",     flag: "batch" },
             { label: "Uploaded",  flag: "uploaded" },
+            { label: "Uploaded to iNat", flag: "uploaded_inat" },
             { label: "Stacked",   flag: "stacked" },
             { label: "Restacked", flag: "restacked" },
             { label: "Edited",    flag: "edited" },
@@ -2057,7 +2058,10 @@ ApplicationWindow {
                 visible: root.uiStateRef ? (root.uiStateRef.imageCount > 0 && root.uiStateRef.isStacked) : false
             }
             Label {
-                text: root.uiStateRef ? ` Uploaded on ${root.uiStateRef.uploadedDate}` : ""
+                // "Uploaded": dragged out or marked with U, so probably uploaded.
+                text: !root.uiStateRef ? ""
+                      : root.uiStateRef.isUploadedInat ? ` Uploaded to iNat on ${root.uiStateRef.uploadedInatDate}`
+                      : ` Uploaded on ${root.uiStateRef.uploadedDate}`
                 color: "lightgreen"
                 visible: root.uiStateRef ? (root.uiStateRef.imageCount > 0 && root.uiStateRef.isUploaded) : false
             }
@@ -2522,7 +2526,7 @@ ApplicationWindow {
                           "<b>Flag Toggles:</b><br>" +
                           "&nbsp;&nbsp;D: Toggle todo flag<br>" +
                           "&nbsp;&nbsp;F: Toggle favorite flag<br>" +
-                          "&nbsp;&nbsp;U: Toggle uploaded flag<br>" +
+                          "&nbsp;&nbsp;U: Toggle uploaded flag (uploads to iNaturalist from FastStack are marked by themselves)<br>" +
                           "&nbsp;&nbsp;Ctrl+E: Toggle edited flag<br>" +
                           "&nbsp;&nbsp;Ctrl+S: Toggle stacked flag<br><br>" +
                           "<b>File Management:</b><br>" +
