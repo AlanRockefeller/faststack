@@ -224,13 +224,18 @@ def drive(folder: Path, raw_mode: bool, out: Path) -> None:
                 if raw_mode:
                     gui(controller.enable_raw_editing)
                     scene = raw_scene.scene_path_for(path)
+
+                    def loaded(s=scene):
+                        editor = controller.image_editor
+                        return gui(lambda: str(editor.current_filepath or "")) == str(s)
+
                     until(
-                        lambda s=scene: gui(
-                            lambda: str(controller.image_editor.current_filepath or "")
-                        )
-                        == str(s),
+                        lambda: loaded()
+                        or not gui(controller.is_raw_developing_current),
                         "RAW develop",
                     )
+                    # A failed develop (the log says why) never loads.
+                    until(loaded, "RAW develop did not load", 20)
                     values, look, _info = raw_scene.read_scene_tiff(scene)
                     Image.fromarray(raw_scene.render_preview_u8(values, look)).save(
                         out / f"{stem}__raw.png", compress_level=1
@@ -247,6 +252,9 @@ def drive(folder: Path, raw_mode: bool, out: Path) -> None:
                 )
                 if raw_mode:
                     scene.unlink()  # 120 MB each
+                    for used in folder.glob(f"{stem}.*"):
+                        if used.suffix.lower() in RAW_SUFFIXES:
+                            used.unlink()
                 print(f"  {stem}: done", flush=True)
             except Exception:
                 print(f"  {stem}: {traceback.format_exc()}", flush=True)
