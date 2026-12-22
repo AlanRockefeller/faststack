@@ -97,9 +97,9 @@ log = logging.getLogger(__name__)
 
 CONFIG_SECTION = "inat"
 INAT_CONFIG_DEFAULTS = {
-    "time_gap_minutes": "10",
-    "distance_meters": "100",
-    "spread_warning_meters": "100",
+    "time_gap_minutes": "5",
+    "distance_meters": "22",
+    "spread_warning_meters": "50",
     "tile_cache_dir": "",
     "tile_cache_mb": "0",  # 0 = size from free disk space
     "geoprivacy": "open",
@@ -834,15 +834,15 @@ class INatUploadController(QObject):
 
     @Property(int, notify=settingsChanged)
     def timeGapMinutes(self) -> int:
-        return self._config.getint(CONFIG_SECTION, "time_gap_minutes", 10)
+        return self._config.getint(CONFIG_SECTION, "time_gap_minutes", 5)
 
     @Property(int, notify=settingsChanged)
     def distanceMeters(self) -> int:
-        return self._config.getint(CONFIG_SECTION, "distance_meters", 100)
+        return self._config.getint(CONFIG_SECTION, "distance_meters", 22)
 
     @Property(int, notify=settingsChanged)
     def spreadWarningMeters(self) -> int:
-        return self._config.getint(CONFIG_SECTION, "spread_warning_meters", 100)
+        return self._config.getint(CONFIG_SECTION, "spread_warning_meters", 50)
 
     @Property(str, notify=settingsChanged)
     def defaultGeoprivacy(self) -> str:

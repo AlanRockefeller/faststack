@@ -1556,6 +1556,16 @@ ApplicationWindow {
             }
             MenuActionItem {
                 width: 200
+                text: "Take the Tour"
+                hoverFillColor: root.menuHoverColor
+                defaultTextColor: root.currentTextColor
+                onClicked: {
+                    if (root.uiStateRef) root.uiStateRef.startTour()
+                    helpMenu.close()
+                }
+            }
+            MenuActionItem {
+                width: 200
                 text: "View Readme"
                 hoverFillColor: root.menuHoverColor
                 defaultTextColor: root.currentTextColor
@@ -1879,6 +1889,17 @@ ApplicationWindow {
                 }
             }
         }
+    }
+
+    // -------- NEW-USER TOUR --------
+    TourCard {
+        z: 102
+        uiStateRef: root.uiStateRef
+        isDarkTheme: root.isDarkTheme
+        visible: root.uiStateRef ? root.uiStateRef.tourVisible : false
+        anchors.right: parent.right
+        anchors.bottom: footerRect.top
+        anchors.margins: 16
     }
 
     // -------- STACK VERSION PICKER (Improve Stack) --------
@@ -2508,6 +2529,8 @@ ApplicationWindow {
                           "&nbsp;&nbsp;]: Mark stack end<br>" +
                           "&nbsp;&nbsp;C: Clear all stacks<br>" +
                           "&nbsp;&nbsp;S: Toggle current image in/out of stack<br>" +
+                          "&nbsp;&nbsp;V / Shift+V: Compare the versions made by Actions > Improve Stack<br>" +
+                          "&nbsp;&nbsp;Ctrl+Enter: Keep the version shown<br>" +
                           "&nbsp;&nbsp;X: Remove current image from batch/stack"
                     padding: 10
                     wrapMode: Text.WordWrap

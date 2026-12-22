@@ -1401,10 +1401,10 @@ class AppController(
         # Track if any dialog is open to disable keybindings
         self._dialog_open = False
 
-        self.auto_level_threshold = config.getfloat("core", "auto_level_threshold", 0.1)
+        self.auto_level_threshold = config.getfloat("core", "auto_level_threshold", 0.005)
         # 0 == follow auto_level_threshold. See _black_threshold_percent().
         self.auto_level_black_threshold = config.getfloat(
-            "core", "auto_level_black_threshold", 0.0
+            "core", "auto_level_black_threshold", 0.01
         )
         # 0 == follow auto_level_threshold. See _white_threshold_percent().
         self.auto_level_white_threshold = config.getfloat(
@@ -1412,7 +1412,7 @@ class AppController(
         )
         self.auto_level_strength = config.getfloat("core", "auto_level_strength", 1.0)
         self.auto_level_strength_auto = config.getboolean(
-            "core", "auto_level_strength_auto", False
+            "core", "auto_level_strength_auto", True
         )
         self.auto_vibrance_enabled = config.getboolean(
             "core", "auto_vibrance_enabled", True
@@ -5381,7 +5381,7 @@ class AppController(
                 1.0 if self.auto_level_strength_auto else self.auto_level_strength
             )
             # Ceiling on the endpoint stretch. This used to apply only when
-            # auto_level_strength_auto was on — which is off by default, so the
+            # auto_level_strength_auto was on — off by default then, so the
             # default path had no bound at all and a very flat image could be
             # stretched arbitrarily far. Measured on ~90 finished photos the
             # honest stretch never exceeds ~2.7x even for a 2x under-exposure,
@@ -18822,7 +18822,7 @@ class AppController(
             return None
 
         t_awb_start = time.perf_counter()
-        strength = config.getfloat("awb", "strength", 0.7)
+        strength = config.getfloat("awb", "strength", 1.0)
         warm_bias = config.getint("awb", "warm_bias", 6)
         tint_bias = config.getint("awb", "tint_bias", 0)
         tint_damp = config.getfloat("awb", "tint_damp", 0.6)

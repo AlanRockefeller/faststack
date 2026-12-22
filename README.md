@@ -23,6 +23,7 @@ This tool is optimized for speed, using `libjpeg-turbo` for decoding, aggressive
 - **Halo Removal:** The compact editor's "Halo" brush removes the halo a focus stack leaves around a subject: paint loosely over it and FastStack rebuilds the background there with the LaMa inpainting model, leaving the in-focus subject alone. The model (about 230 MB) is downloaded only after you agree, the first time you press Halo, and runs offline.
 - **Background Selection:** The compact editor's "Bkgd" button selects the background by estimated depth, as a dodge & burn layer: an Amount slider sets how much of the scene, back to front, is selected, the sliders then change only that part, and the brush adds to or removes from the selection. The depth model (Depth Anything V2 Small, about 100 MB) is downloaded only after you agree, the first time you press Bkgd, and runs offline.
 - **Quick Auto Adjust:** Press `l` for quick auto-levels, `L` for auto white balance + auto-levels together, `A` for auto white balance, `-`/`_` to keep adjusting the highlight/white side in 14-point steps, and `=`/`+` to adjust the shadow/black side in 7-point steps. These update the live in-memory edit session immediately and save once when you navigate away, start a drag, or explicitly save. Auto-levels treats its clip threshold as a budget (a few already-clipped specular pixels won't disable the stretch), brightens underexposed midtones toward a configurable target, and rolls off stretched highlights smoothly instead of hard-clipping them. Auto white balance analyzes only the cropped area, fades its correction when the scene lacks reliable neutrals, and damps magenta/green corrections so foliage isn't mistaken for a color cast. The midtone target, channel clip budget, highlight rolloff, export dithering, and tint correction strength are all adjustable in Settings.
+- **Improve Stack:** Actions > Improve Stack takes a focus stack your camera made ("... stacked.JPG") and stacks its input frames again with OpenFocus, several ways, in the background, on one photo or the whole batch. Flip between the versions with `V` and keep the best with `Ctrl+Enter`. The version made from the RAW frames can then be edited in 16-bit in RAW mode.
 - **iNaturalist Upload:** Actions > iNaturalist upload groups the batched photos into observations by time and GPS, identifies each with MycoMap Vision (or with Codex, when the Codex CLI is installed and signed in), lets you split, merge or drag photos between observation cards, place GPS-less finds on an OpenStreetMap map, and uploads them to your iNaturalist account. It corrects for a camera clock set to the wrong time zone, and photos of a find you already put on iNaturalist (from your phone, say) can be added to that observation instead of making a duplicate.
 - **Photoshop / GIMP Integration:** Edit the current image in Photoshop or GIMP (P key). Photoshop gets the RAW file when one exists; GIMP gets the JPG.
 - **Image Filtering:** Filter images by filename
@@ -189,6 +190,8 @@ faststack "C:\path\to\photos"
 - `F11`: Toggle Fullscreen (Loupe View)
 - `Space` (hold in loupe view): Show the original with the current crop, hiding other edits until released
 - `S`: Toggle current image in/out of stack
+- `V` / `Shift+V`: Compare the versions made by Actions > Improve Stack
+- `Ctrl+Enter`: Keep the version shown (`Ctrl+Z` puts the old photo back)
 - `X`: Remove current image from batch/stack
 - `B`: Toggle current image in/out of batch
 - `D`: Toggle todo flag - shows up red on the sparkline so you can see if you have flagged images to work on later
@@ -198,7 +201,7 @@ faststack "C:\path\to\photos"
 - `{`: Begin new drag & drop batch
 - `}`: End current drag & drop batch
 - Actions > Clear Batches: Clear drag & drop batch, after confirmation (Ctrl+Z restores it)
-- `U`: Toggle uploaded flag
+- `U`: Toggle uploaded flag. Photos you drag out are marked "Uploaded"; photos FastStack uploads to iNaturalist are marked "Uploaded to iNat"
 - `F`: Toggle favorite flag
 - `Ctrl+E`: Toggle edited flag
 - `Ctrl+S`: Toggle stacked flag
@@ -416,7 +419,8 @@ change; **Cancel** (or `Esc`) discards them.
   files of an in-camera stack: the root of your stacked photos plus one or
   more RAW source directories. Stack paint searches the same places.
 - **Cache Size (GB)**: RAM budget for decoded images. More cache means fewer
-  re-decodes when flipping back and forth. The dialog shows current usage.
+  re-decodes when flipping back and forth. The dialog shows current usage. A
+  new install gets an eighth of the computer's memory, from 1.5 to 6 GB.
 - **Prefetch Radius**: How many images on either side of the current one are
   decoded ahead of time (default 20). Raise it for long held-key bursts.
 - **Held-key Speed (FPS)** and **Held-key Image Quality**: How fast images flip

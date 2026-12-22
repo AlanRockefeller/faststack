@@ -825,10 +825,14 @@ class UIState(QObject):
     stackVersionsChanged = Signal()
     stackVersionsStatusChanged = Signal()
 
+    tourVisibleChanged = Signal()
+
     def __init__(self, app_controller, clock_func=None):
         super().__init__()
         self.app_controller = app_controller
         self._stack_versions_status = ""
+        # Shown on a new install until it is finished or closed.
+        self._tour_visible = not config.getboolean("core", "tour_seen", fallback=True)
         # Both follow the photo on screen.
         self.variantBadgesChanged.connect(self.stackVersionsChanged)
         self._clock = clock_func or time.monotonic
@@ -2957,6 +2961,28 @@ class UIState(QObject):
         if self._stack_versions_status != new_value:
             self._stack_versions_status = new_value
             self.stackVersionsStatusChanged.emit()
+
+    # --- New-user tour (TourCard.qml) ---
+
+    @Property(bool, notify=tourVisibleChanged)
+    def tourVisible(self) -> bool:
+        return self._tour_visible
+
+    @Slot()
+    def startTour(self) -> None:
+        if not self._tour_visible:
+            self._tour_visible = True
+            self.tourVisibleChanged.emit()
+
+    @Slot()
+    def endTour(self) -> None:
+        """Finished or closed: don't open it by itself again."""
+        if not config.getboolean("core", "tour_seen", fallback=True):
+            config.set("core", "tour_seen", "True")
+            config.save()
+        if self._tour_visible:
+            self._tour_visible = False
+            self.tourVisibleChanged.emit()
 
     # --- Grid View Properties ---
 
