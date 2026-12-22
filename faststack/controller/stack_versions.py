@@ -750,6 +750,7 @@ class StackVersionsMixin:
                 log.warning("Could not restore %s", folder, exc_info=True)
             self._stack_version_sets[info["key"]] = manifest
             self.ui_state.stackVersionsChanged.emit()
+        return message
 
     @Slot()
     def discard_stack_versions(self) -> None:
