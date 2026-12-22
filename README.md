@@ -39,8 +39,8 @@ This tool is optimized for speed, using `libjpeg-turbo` for decoding, aggressive
 
 ### Download a build (Recommended)
 
-Most users should grab a prebuilt **Windows** or **macOS** build — no Python
-setup required. Download the latest release for your platform from the
+Most users should grab a prebuilt **Windows**, **macOS** or **Linux** build — no
+Python setup required. Download the latest release for your platform from the
 [GitHub Releases](https://github.com/AlanRockefeller/faststack/releases) page:
 
 - **Windows:** Download the Windows build, unzip it, and run
@@ -48,12 +48,16 @@ setup required. Download the latest release for your platform from the
 - **macOS:** Download the macOS ZIP archive, extract it, and move FastStack to
   your Applications folder. On first launch you need to right-click the app
   and choose **Open** to bypass Gatekeeper.
+- **Linux (x64):** Download `FastStack-linux-x64.tar.gz`, extract it, and run
+  `FastStack/FastStack`. It needs a distribution with glibc 2.39 or newer
+  (Ubuntu 24.04, Debian 13, Fedora 40, current Arch); on older ones, install
+  from source. See [Installing FastStack on Linux](docs/install/INSTALL-Linux.md).
 
 FastStack checks GitHub Releases for newer versions when update checks are enabled in Settings.
 
 ### Install from source
 
-Power users and Linux users can install from source. FastStack supports Python
+Power users can install from source. FastStack supports Python
 3.11 through 3.14; release builds are tested and packaged with Python 3.14.10.
 
 #### macOS

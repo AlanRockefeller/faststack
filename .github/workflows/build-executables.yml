@@ -26,6 +26,10 @@ jobs:
           - os: macos-15
             python_architecture: arm64
             artifact: macos-arm64
+          # The build runs on distributions with this one's glibc (2.39) or newer.
+          - os: ubuntu-24.04
+            python_architecture: x64
+            artifact: linux-x64
 
     steps:
       - name: Check out repository
@@ -40,6 +44,15 @@ jobs:
           architecture: ${{ matrix.python_architecture }}
           cache: pip
           cache-dependency-path: pyproject.toml
+
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libglib2.0-0t64 libxkbcommon0 libxkbcommon-x11-0 \
+            libdbus-1-3 libfontconfig1 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libturbojpeg
 
       - name: Install build dependencies
         run: |
@@ -71,11 +84,29 @@ jobs:
           mkdir -p artifacts
           ditto -c -k --sequesterRsrc --keepParent dist/FastStack.app artifacts/FastStack-${{ matrix.artifact }}.zip
 
+      - name: Check that the Linux build starts
+        if: runner.os == 'Linux'
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          mkdir -p "$RUNNER_TEMP/photos" "$RUNNER_TEMP/data/faststack"
+          status=0
+          APPDATA="$RUNNER_TEMP/data" timeout -s INT 20 \
+            dist/FastStack/FastStack "$RUNNER_TEMP/photos" || status=$?
+          # 124: still running when the time was up, which is what we want.
+          test "$status" -eq 124
+
+      - name: Package Linux artifact
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p artifacts
+          tar -C dist -czf artifacts/FastStack-${{ matrix.artifact }}.tar.gz FastStack
+
       - name: Upload artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: FastStack-${{ matrix.artifact }}
-          path: artifacts/*.zip
+          path: artifacts/*
           if-no-files-found: error
 
   release:
@@ -129,7 +160,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          mapfile -t assets < <(find release-artifacts -type f -name 'FastStack-*.zip' | sort)
+          mapfile -t assets < <(find release-artifacts -type f \( -name 'FastStack-*.zip' -o -name 'FastStack-*.tar.gz' \) | sort)
           if [ "${#assets[@]}" -eq 0 ]; then
             echo "No release assets were downloaded." >&2
             find release-artifacts -maxdepth 4 -type f -print >&2

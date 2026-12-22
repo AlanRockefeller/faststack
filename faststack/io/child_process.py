@@ -103,7 +103,30 @@ def inherited_output_kwargs() -> dict:
 
 def child_environment() -> dict[str, str]:
     """Environment for child processes, without FastStack-internal debug flags."""
-    return wayland_drag.child_environment()
+    env = wayland_drag.child_environment()
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if bundle_root:
+        _drop_bundle_paths(env, bundle_root)
+    return env
+
+
+def _drop_bundle_paths(env: dict[str, str], bundle_root: str) -> None:
+    """Undo what a packaged FastStack sets up for itself.
+
+    PyInstaller points the library path and Qt's plugin path into the bundle.
+    A child that inherits them (OpenFocus, RawTherapee) loads FastStack's
+    copies of Qt and other libraries in place of its own, and crashes.
+    """
+    if sys.platform.startswith("linux"):
+        original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        if original:
+            env["LD_LIBRARY_PATH"] = original
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    for name, value in list(env.items()):
+        # _PYI_*: PyInstaller's own, which a respawned FastStack reads.
+        if value.startswith(bundle_root) and not name.startswith("_PYI"):
+            del env[name]
 
 
 def child_popen_kwargs() -> dict:

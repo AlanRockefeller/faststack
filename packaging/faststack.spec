@@ -97,6 +97,8 @@ for candidate in (
     "C:/Program Files/libjpeg-turbo/bin/turbojpeg.dll",
     "/opt/homebrew/opt/jpeg-turbo/lib/libturbojpeg.dylib",
     "/usr/local/opt/jpeg-turbo/lib/libturbojpeg.dylib",
+    "/usr/lib/x86_64-linux-gnu/libturbojpeg.so.0",
+    "/usr/lib/libturbojpeg.so.0",
 ):
     if candidate:
         binary = existing_binary(candidate)
