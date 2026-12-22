@@ -525,6 +525,7 @@ from faststack.controller.loupe_display import LoupeDisplayMixin
 from faststack.controller.navigation import NavigationMixin
 from faststack.controller.raw_white_balance import RawWhiteBalanceMixin
 from faststack.controller.save_pipeline import SavePipelineMixin
+from faststack.controller.stack_versions import StackVersionsMixin
 from faststack.controller.white_balance_picker import WhiteBalancePickerMixin
 
 
@@ -538,6 +539,7 @@ class AppController(
     DepthSelectMixin,
     WhiteBalancePickerMixin,
     ClipboardImageMixin,
+    StackVersionsMixin,
     QObject,
 ):
     dataChanged = Signal()  # New signal for general data changes
@@ -591,6 +593,10 @@ class AppController(
     _stackSourceReady = Signal(object)  # Stack paint: decoded + registered input
     _haloResultReady = Signal(object)  # Halo removal: one layer's correction
     _clipboardImageReady = Signal(object)  # Ctrl+Shift+C: encoded photo
+    _stackVersionsLoaded = Signal(object)  # Improve Stack: versions from disk
+    _stackVersionsProgress = Signal(object)  # Improve Stack: (photo, method)
+    _stackVersionsFinished = Signal(object)  # Improve Stack: one photo done
+    _stackPickStaged = Signal(object)  # Improve Stack: picked files copied
     _haloInstallProgress = Signal(object)  # Halo removal: download progress
     _haloInstallDone = Signal(object)  # Halo removal: download finished/failed
     _depthResultReady = Signal(object)  # Background selection: the depth map
@@ -1167,6 +1173,8 @@ class AppController(
         self._init_depth_select()
         # Ctrl+Shift+C: copy the photo itself (faststack/controller/clipboard_image.py).
         self._init_clipboard_image()
+        # Improve Stack (faststack/controller/stack_versions.py).
+        self._init_stack_versions()
         self.is_zoomed = False  # Track zoom state for high-res loading logic
 
         # Connect model selection changes to UIState for QML property notification
@@ -3898,7 +3906,11 @@ class AppController(
                 else None
             )
             override_norm = norm_path(Path(self.view_override_path))
-            if current_group is None or not any(
+            if self._viewing_stack_version():
+                # Not in the photo's folder: valid while the photo has it.
+                if self._current_stack_set() is None:
+                    self._clear_variant_override()
+            elif current_group is None or not any(
                 norm_path(info.path) == override_norm
                 for info in current_group.all_files
             ):
@@ -4735,7 +4747,7 @@ class AppController(
                 "Apply or cancel the crop before auto-adjusting."
             )
             return True
-        return False
+        return self._block_edit_of_stack_version()
 
     def _schedule_auto_adjust_save(self, action_type: str) -> None:
         """Legacy no-op: quick auto-adjust saves are now session-based."""
@@ -11709,6 +11721,8 @@ class AppController(
             "raw_white_balance",
             # P; IMAGE_EDITOR_EDIT_ACTION in controller/image_editor_handoff.py
             "image_editor_edit",
+            # Improve Stack; STACK_VERSION_ACTION in controller/stack_versions.py
+            "stack_version",
         }:
             try:
                 (
@@ -11741,6 +11755,8 @@ class AppController(
                     metadata_restored = self._restore_metadata_snapshot(
                         restore_sidecar, restore_metadata_path, metadata_before
                     )
+                    if action_type == "stack_version":
+                        self._undo_stack_version_pick(action_data)
                     self._post_undo_refresh_and_select(
                         Path(saved_path),
                         update_hist=action_type != "crop",
@@ -11760,6 +11776,10 @@ class AppController(
                     elif action_type == "image_editor_edit":
                         self.update_status_message(
                             "Undid image editor save (backup restored)"
+                        )
+                    elif action_type == "stack_version":
+                        self.update_status_message(
+                            "Undid the stack version (press V to compare again)"
                         )
                     else:
                         self.update_status_message("Undid crop")
@@ -11962,6 +11982,7 @@ class AppController(
         self._shutdown_halo_removal()
         self._shutdown_depth_select()
         self._shutdown_clipboard_image()
+        self._shutdown_stack_versions()
         # wait=True ensures pending saves/deletes complete to avoid data loss/corruption
         self._safe_shutdown_executor(
             self._save_executor, "save", wait=True, cancel_futures=False
@@ -13244,7 +13265,10 @@ class AppController(
             return
 
         image_file = self.image_files[self.current_index]
-        if not image_file.has_raw:
+        # An improved stack has a scene develop but no RAW of its own.
+        if not image_file.has_raw and not self.is_valid_raw_scene(
+            image_file.raw_scene_path
+        ):
             self.update_status_message("No RAW file available.")
             return
 
@@ -14187,7 +14211,9 @@ class AppController(
         suffix = image_file.path.suffix.lower()
         if suffix in RAW_EXTENSIONS and suffix not in JPG_EXTENSIONS:
             return "raw"
-        if suffix not in JPG_EXTENSIONS or not image_file.has_raw:
+        if suffix not in JPG_EXTENSIONS or not (
+            image_file.has_raw or self._has_stack_scene(image_file)
+        ):
             return "jpeg"
         try:
             chosen = self._edit_source_mode_by_key.get(self._key(image_file.path))
@@ -14195,6 +14221,12 @@ class AppController(
             chosen = None
         if chosen is None:
             chosen = "raw" if self._raw_recipe_is_newer(image_file) else "jpeg"
+            if (
+                chosen == "jpeg"
+                and not image_file.has_raw
+                and not self._saved_recipe_time(image_file.path, raw=False)
+            ):
+                chosen = "raw"  # an improved stack picked in 16-bit, unedited
         if chosen == "raw" and not self.is_valid_raw_scene(image_file.raw_scene_path):
             return "jpeg"
         return chosen
@@ -14262,6 +14294,8 @@ class AppController(
     def load_image_for_editing_preview(self):
         """Prepare a detached editor on a worker; install it on the Qt thread."""
         self._editor_load_token += 1
+        if self._viewing_stack_version():
+            return False
         token = self._editor_load_token
         index = self.current_index
         if (
@@ -14409,6 +14443,10 @@ class AppController(
         """
         if self.ui_state.isCropping:
             self.update_status_message("Apply or cancel the crop before editing")
+            return False
+        if self._block_edit_of_stack_version():
+            if self.image_editor.current_filepath is None:
+                self.ui_state.isEditorOpen = False
             return False
         if not 0 <= self.current_index < len(self.image_files):
             log.debug(
@@ -15680,8 +15718,11 @@ class AppController(
 
     _STACKED_JPG_RE = re.compile(r"([A-Z]+)(\d+)\s+stacked\.jpe?g$", re.IGNORECASE)
 
-    def _find_stack_input_jpgs(self, image_path: Path) -> list[Path]:
-        """Input JPGs of an in-camera stacked JPG, near to far focus.
+    def _find_stack_input_jpgs(
+        self, image_path: Path, extensions: Optional[set[str]] = None
+    ) -> list[Path]:
+        """Input JPGs (or files with the given extensions, such as RAWs) of an
+        in-camera stacked JPG, near to far focus.
 
         Pure filesystem work; safe to run on a worker thread.
         """
@@ -15708,7 +15749,7 @@ class AppController(
                 if not directory.is_dir():
                     continue
                 found = self._find_restack_raws_in_dir(
-                    directory, prefix, number, extensions=JPG_EXTENSIONS
+                    directory, prefix, number, extensions=extensions or JPG_EXTENSIONS
                 )
             except OSError as exc:
                 log.debug("Stack input search failed in %s: %s", directory, exc)
@@ -16632,6 +16673,12 @@ class AppController(
             return
         if self.ui_state.isBrushMode and self.ui_state.brushTool == "stack":
             self._schedule_stack_hover()
+        if (
+            self._viewing_stack_version()
+            and self._is_current_live_edit_session_dirty()
+        ):
+            # A slider moved in the open editor: it edits the photo, so show it.
+            self.show_stack_version("")
 
         render_full_resolution = (
             self._should_render_live_preview_full_resolution()
@@ -17440,6 +17487,8 @@ class AppController(
         else:
             if self.ui_state.isEditorOpen and self.ui_state.isEditorExpanded:
                 self.update_status_message("Collapse the editor before cropping")
+                return
+            if self._block_edit_of_stack_version():
                 return
             self.exit_local_brush_mode()
 

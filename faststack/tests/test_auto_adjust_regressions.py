@@ -79,6 +79,7 @@ class _Qt(IntFlag):
     Key_Delete = 126
     Key_Backspace = 127
     Key_Z = 128
+    Key_V = 0x56
     Key_E = 129
     Key_0 = 130
     Key_1 = 131

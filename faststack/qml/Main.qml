@@ -1010,7 +1010,7 @@ ApplicationWindow {
             // Re-develop RAW: only after changing RawTherapee or its settings
             MenuActionItem {
                 width: 220
-                visible: root.uiStateRef ? (root.uiStateRef.hasRaw && root.uiStateRef.hasRawDevelop) : false
+                visible: root.uiStateRef ? (root.uiStateRef.hasRawFile && root.uiStateRef.hasRawDevelop) : false
                 text: "Re-develop RAW"
                 enabled: root.uiStateRef ? !root.uiStateRef.isRawDeveloping : false
                 hoverFillColor: root.menuHoverColor
@@ -1336,6 +1336,30 @@ ApplicationWindow {
                 onClicked: {
                     if (root.uiStateRef) root.uiStateRef.stack_source_raws();
                     actionsMenu.close()
+                }
+            }
+            // Stack the current in-camera stack, or those in the batch, again
+            MenuActionItem {
+                width: 220
+                text: "Improve Stack"
+                enabled: root.uiStateRef ? (root.uiStateRef.isStackedJpg || root.uiStateRef.batchInfoText !== "") : false
+                hoverFillColor: root.menuHoverColor
+                defaultTextColor: root.currentTextColor
+                disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
+                onClicked: {
+                    if (root.controllerRef) root.controllerRef.improve_stacks()
+                    actionsMenu.close()
+                }
+            }
+            MenuActionItem {
+                width: 220
+                visible: root.uiStateRef ? root.uiStateRef.stackVersionsWaiting > 0 : false
+                text: root.uiStateRef ? `Next Improved Stack (${root.uiStateRef.stackVersionsWaiting})` : ""
+                hoverFillColor: root.menuHoverColor
+                defaultTextColor: root.currentTextColor
+                onClicked: {
+                    actionsMenu.close()
+                    if (root.controllerRef) root.controllerRef.next_improved_stack()
                 }
             }
 
@@ -1856,6 +1880,89 @@ ApplicationWindow {
         }
     }
 
+    // -------- STACK VERSION PICKER (Improve Stack) --------
+    Rectangle {
+        id: stackVersionBar
+        property var entries: root.toArray(root.uiStateRef ? root.uiStateRef.stackVersions : null)
+        readonly property bool versionShown: entries.length > 1 && !entries[0].active
+
+        z: 101
+        anchors.bottom: footerRect.top
+        anchors.bottomMargin: 10
+        anchors.horizontalCenter: parent.horizontalCenter
+        visible: entries.length > 1
+                 && root.uiStateRef
+                 && !root.uiStateRef.isGridViewActive
+                 && !root.uiStateRef.isCropping
+        width: stackVersionRow.implicitWidth + 20
+        height: 40
+        radius: 6
+        color: "#e0202020"
+        border.color: "#666666"
+
+        component BarButton: Rectangle {
+            id: barButton
+            property string label: ""
+            property bool active: false
+            property color fill: "#555555"
+            signal clicked()
+            width: barButtonText.implicitWidth + 16
+            height: 26
+            radius: 4
+            opacity: enabled ? 1 : 0.4
+            color: active ? "white" : (barButtonArea.containsMouse ? Qt.lighter(fill, 1.3) : fill)
+            Text {
+                id: barButtonText
+                anchors.centerIn: parent
+                text: barButton.label
+                font.pixelSize: 12
+                font.bold: true
+                color: barButton.active ? "black" : "white"
+            }
+            MouseArea {
+                id: barButtonArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: barButton.clicked()
+            }
+        }
+
+        Row {
+            id: stackVersionRow
+            anchors.centerIn: parent
+            spacing: 6
+
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Compare (V)"
+                color: "#cccccc"
+                font.pixelSize: 12
+            }
+            Repeater {
+                model: stackVersionBar.entries
+                delegate: BarButton {
+                    required property var modelData
+                    label: modelData.label
+                    active: modelData.active
+                    onClicked: if (root.controllerRef) root.controllerRef.show_stack_version(modelData.id)
+                }
+            }
+            Item { width: 8; height: 1 }
+            BarButton {
+                label: "Keep this (Ctrl+Enter)"
+                fill: "#2e7d32"
+                enabled: stackVersionBar.versionShown
+                onClicked: if (root.controllerRef) root.controllerRef.keep_stack_version()
+            }
+            BarButton {
+                label: "Discard all"
+                fill: "#7a3030"
+                onClicked: if (root.controllerRef) root.controllerRef.discard_stack_versions()
+            }
+        }
+    }
+
     // -------- STATUS BAR OVERLAY --------
     Rectangle {
         z: 100
@@ -2134,6 +2241,36 @@ ApplicationWindow {
                     color: root.currentTextColor
                     anchors.verticalCenter: parent.verticalCenter
                     Layout.preferredWidth: 40
+                }
+            }
+
+            // Improve Stack progress, with a button to stop it.
+            Row {
+                visible: root.uiStateRef ? root.uiStateRef.stackVersionsStatus !== "" : false
+                spacing: 6
+                Layout.rightMargin: 10
+
+                Label {
+                    text: root.uiStateRef ? root.uiStateRef.stackVersionsStatus : ""
+                    color: "#4FC3F7"
+                    font.pixelSize: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+                Text {
+                    text: "✕"
+                    color: root.currentTextColor
+                    font.pixelSize: 14
+                    anchors.verticalCenter: parent.verticalCenter
+                    MouseArea {
+                        id: stopImproveArea
+                        anchors.fill: parent
+                        anchors.margins: -5
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: if (root.controllerRef) root.controllerRef.cancel_improve_stacks()
+                    }
+                    ToolTip.visible: stopImproveArea.containsMouse
+                    ToolTip.text: "Stop improving stacks"
                 }
             }
 

@@ -964,7 +964,8 @@ class SavePipelineMixin:
         # we want to save IN-PLACE (overwrite the developed file) rather than
         # overwriting the Main source file. This prevents accidental data loss/confusion.
         # Editing a "backup" still targets the Main file (restore behavior).
-        if self.view_override_kind == "developed":
+        # A stack version is only looked at; the editor still holds the photo.
+        if self.view_override_kind in ("developed", "stack_version"):
             return None
 
         if self.current_index is not None and 0 <= self.current_index < len(

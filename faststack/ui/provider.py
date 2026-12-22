@@ -821,9 +821,16 @@ class UIState(QObject):
     variantBadgesChanged = Signal()
     variantSaveHintChanged = Signal()
 
+    # Improve Stack
+    stackVersionsChanged = Signal()
+    stackVersionsStatusChanged = Signal()
+
     def __init__(self, app_controller, clock_func=None):
         super().__init__()
         self.app_controller = app_controller
+        self._stack_versions_status = ""
+        # Both follow the photo on screen.
+        self.variantBadgesChanged.connect(self.stackVersionsChanged)
         self._clock = clock_func or time.monotonic
         self._last_prefetch_data = (
             None  # (startIndex, endIndex, maxCount, visibleStartIndex, visibleEndIndex)
@@ -1223,6 +1230,16 @@ class UIState(QObject):
 
     @Property(bool, notify=metadataChanged)
     def hasRaw(self):
+        files = self.app_controller.image_files
+        idx = self.app_controller.current_index
+        if not files or not (0 <= idx < len(files)):
+            return False
+        # An improved stack has a 16-bit develop but no RAW of its own.
+        return files[idx].has_raw or files[idx].has_raw_scene
+
+    @Property(bool, notify=metadataChanged)
+    def hasRawFile(self):
+        """True when there is a RAW file to develop (again)."""
         files = self.app_controller.image_files
         idx = self.app_controller.current_index
         if not files or not (0 <= idx < len(files)):
@@ -2900,6 +2917,33 @@ class UIState(QObject):
         """Switch loupe view to a different variant file."""
         if hasattr(self.app_controller, "set_variant_override"):
             self.app_controller.set_variant_override(path_str)
+
+    # --- Improve Stack ---
+
+    @Property("QVariantList", notify=stackVersionsChanged)
+    def stackVersions(self) -> list:
+        """The current photo's stack versions to compare; empty for none."""
+        if hasattr(self.app_controller, "get_stack_versions"):
+            return self.app_controller.get_stack_versions()
+        return []
+
+    @Property(int, notify=stackVersionsChanged)
+    def stackVersionsWaiting(self) -> int:
+        """Photos in the list that have stack versions to compare."""
+        if hasattr(self.app_controller, "stack_versions_waiting"):
+            return self.app_controller.stack_versions_waiting()
+        return 0
+
+    @Property(str, notify=stackVersionsStatusChanged)
+    def stackVersionsStatus(self) -> str:
+        """What Improve Stack is doing; "" when idle."""
+        return self._stack_versions_status
+
+    @stackVersionsStatus.setter
+    def stackVersionsStatus(self, new_value: str):
+        if self._stack_versions_status != new_value:
+            self._stack_versions_status = new_value
+            self.stackVersionsStatusChanged.emit()
 
     # --- Grid View Properties ---
 

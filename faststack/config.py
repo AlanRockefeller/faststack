@@ -715,6 +715,12 @@ DEFAULT_CONFIG = {
         "exe": "C:\\Program Files\\Helicon Software\\Helicon Focus 8\\HeliconFocus.exe",
         "args": "",
     },
+    "stack_versions": {
+        # Improve Stack: which versions to make, in the order V shows them.
+        # openfocus_a, openfocus_b, openfocus_c and dtcwt stack the JPG
+        # frames; raw stacks the RAW frames in 16-bit.
+        "methods": "openfocus_b, openfocus_c, dtcwt, raw",
+    },
     "photoshop": {
         "exe": "C:\\Program Files\\Adobe\\Adobe Photoshop 2026\\Photoshop.exe",
         "args": "",
