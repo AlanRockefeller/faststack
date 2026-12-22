@@ -11775,7 +11775,7 @@ class AppController(
                         restore_sidecar, restore_metadata_path, metadata_before
                     )
                     if action_type == "stack_version":
-                        self._undo_stack_version_pick(action_data)
+                        stack_undo_message = self._undo_stack_version_pick(action_data)
                     self._post_undo_refresh_and_select(
                         Path(saved_path),
                         update_hist=action_type != "crop",
@@ -11797,9 +11797,7 @@ class AppController(
                             "Undid image editor save (backup restored)"
                         )
                     elif action_type == "stack_version":
-                        self.update_status_message(
-                            "Undid the stack version (press V to compare again)"
-                        )
+                        self.update_status_message(stack_undo_message)
                     else:
                         self.update_status_message("Undid crop")
             except (FileNotFoundError, OSError, shutil.Error) as e:

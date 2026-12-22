@@ -716,13 +716,21 @@ class StackVersionsMixin:
         meta = self.sidecar.get_metadata(image_file.path, create=False)
         return bool(getattr(meta, "restacked", False)) and image_file.has_raw_scene
 
-    def _undo_stack_version_pick(self, data: Any) -> None:
-        """After undo put the backup back: the rest of what the pick changed."""
+    def _undo_stack_version_pick(self, data: Any) -> str:
+        """After undo put the backup back: the rest of what the pick changed.
+
+        Returns what to tell the user."""
+        message = "Undid the stack version (press V to compare again)."
         info = data.get("stack_version") if isinstance(data, dict) else None
         if not info:
-            return
+            return message
         photo = Path(data["saved_path"])
         if info["scene_installed"]:
+            developed = photo.with_name(f"{photo.stem}-developed.jpg")
+            if developed.exists():
+                # Edits made on the picked RAW version; picking it again
+                # opens with them.
+                message += f" Its edits stay in {developed.name}."
             scene = raw_scene.scene_path_for(photo)
             try:
                 scene.unlink(missing_ok=True)
