@@ -26,6 +26,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from faststack.imaging.raw_detail import DEFAULT_STRENGTHS, apply_detail, fit_detail
+from faststack.imaging.raw_highlights import roll_off_saturated
 from faststack.imaging.raw_look import (
     LookFit,
     RawLook,
@@ -250,8 +251,8 @@ def render_preview_u8(scene: np.ndarray, look: RawLook) -> np.ndarray:
     """An 8-bit sRGB rendering of scene data through the look."""
     display = look.apply(scene)
     compress_gamut(display)
-    np.clip(display, 0.0, 1.0, out=display)
-    return np.rint(srgb_encode_extended(display) * 255.0).astype(np.uint8)
+    shown = roll_off_saturated(np.clip(display, 0.0, 1.0), display)
+    return np.rint(srgb_encode_extended(shown) * 255.0).astype(np.uint8)
 
 
 def _resize(arr: np.ndarray, size: tuple[int, int]) -> np.ndarray:
