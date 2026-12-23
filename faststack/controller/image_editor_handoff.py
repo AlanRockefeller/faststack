@@ -263,7 +263,7 @@ class ImageEditorHandoffMixin:
                 )
         # Saves over a JPG whose handoff is no longer tracked (a day old, or
         # from before the folder was left and opened again).
-        in_use = {
+        in_use = self._originals_undo_needs() | {
             state.original.copy
             for state in self._photoshop_handoffs.values()
             if state.original is not None
@@ -271,6 +271,15 @@ class ImageEditorHandoffMixin:
         if editor_originals.settle(self.image_dir, skip=in_use):
             self._index_rescan_needed = True
         return overwritten
+
+    def _originals_undo_needs(self) -> set[Path]:
+        """The files Ctrl+Z would restore. One of them is still a held copy
+        when no backup could be written beside the photo; it must stay put."""
+        return {
+            Path(data["backup_path"])
+            for action, data, _when in self.undo_history
+            if action == IMAGE_EDITOR_EDIT_ACTION
+        }
 
     def _persist_photoshop_overwrite_batches(self, paths: list[Path]) -> int:
         """Persist auto-batch flags before the watcher rebuilds runtime ranges."""

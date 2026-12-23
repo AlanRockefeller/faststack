@@ -55,6 +55,19 @@ def resolve_configured_path(value: str) -> Path:
     return Path(cleaned)
 
 
+def make_private_dir(path: Path) -> None:
+    """Create a folder for copies of photos that only this user can open.
+
+    The photos' own folders may be private, and the app-data folder can fall
+    back to a shared place. Windows' app-data folder is per user already."""
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            path.chmod(0o700)
+        except OSError as exc:
+            log.warning("Could not make %s private: %s", path, exc)
+
+
 def fsync_directory(path: Path) -> None:
     """Best-effort fsync for a directory entry update."""
     if os.name == "nt":

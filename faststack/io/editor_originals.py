@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Collection, Optional
 
-from faststack.io.utils import atomic_write_text, fsync_directory
+from faststack.io.utils import atomic_write_text, fsync_directory, make_private_dir
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +47,7 @@ class HeldOriginal:
     size: int
     mtime_ns: int
     held_at: float
+    device: Optional[int]  # st_dev of the drive the JPG was on
 
 
 def _root() -> Path:
@@ -67,7 +68,7 @@ def hold(jpg: Path) -> Optional[HeldOriginal]:
     record = root / f"{name}.json"
     with _lock:
         try:
-            root.mkdir(parents=True, exist_ok=True)
+            make_private_dir(root)
             stat = jpg.stat()
             with open(jpg, "rb") as src, open(copy, "xb") as dst:
                 shutil.copyfileobj(src, dst, 1024 * 1024)
@@ -75,7 +76,13 @@ def hold(jpg: Path) -> Optional[HeldOriginal]:
                 os.fsync(dst.fileno())
             shutil.copystat(jpg, copy)
             held = HeldOriginal(
-                copy, record, jpg, stat.st_size, stat.st_mtime_ns, time.time()
+                copy,
+                record,
+                jpg,
+                stat.st_size,
+                stat.st_mtime_ns,
+                time.time(),
+                stat.st_dev,
             )
             atomic_write_text(
                 record,
@@ -86,6 +93,7 @@ def hold(jpg: Path) -> Optional[HeldOriginal]:
                         "size": held.size,
                         "mtime_ns": held.mtime_ns,
                         "held_at": held.held_at,
+                        "device": held.device,
                     }
                 ),
             )
@@ -128,6 +136,7 @@ def _load_all() -> list[HeldOriginal]:
                 int(data["size"]),
                 int(data["mtime_ns"]),
                 float(data["held_at"]),
+                data.get("device"),
             )
         except (OSError, ValueError, KeyError, TypeError):
             log.warning("Unreadable record of an editor original: %s", record)
@@ -147,6 +156,15 @@ def _is_unchanged(held: HeldOriginal) -> bool:
     if stat.st_mtime_ns == held.mtime_ns:
         return True
     return filecmp.cmp(held.copy, held.jpg, shallow=False)
+
+
+def _drive_is_connected(held: HeldOriginal) -> bool:
+    """Whether the JPG's folder is there, on the drive the JPG was on: the
+    mount point of a drive that is not connected can be a folder too."""
+    try:
+        return held.jpg.parent.stat().st_dev == held.device
+    except OSError:
+        return False
 
 
 def find(jpg: Path) -> Optional[HeldOriginal]:
@@ -222,11 +240,15 @@ def settle(folder: Optional[Path] = None, *, skip: Collection[Path] = ()) -> int
                 continue
             try:
                 if not held.jpg.exists():
-                    # Deleted or renamed. A folder that is not there may be on
-                    # a drive that is not connected.
-                    if old and held.jpg.parent.is_dir():
+                    # Deleted or renamed, or on a drive that is not connected.
+                    if old and _drive_is_connected(held):
                         drop(held)
-                elif _is_unchanged(held):
+                elif _is_unchanged(held) and (
+                    # Before the copy goes for good, look at the content: an
+                    # editor could keep both the size and the time.
+                    not old
+                    or filecmp.cmp(held.copy, held.jpg, shallow=False)
+                ):
                     if old:
                         drop(held)
                 elif put_beside(held) is not None:

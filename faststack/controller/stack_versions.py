@@ -41,7 +41,7 @@ from faststack.imaging.editor import _safe_replace, create_backup_file
 from faststack.io.child_process import child_environment, log_tool_output
 from faststack.io.helicon import openfocus_cli_command
 from faststack.io.indexer import JPG_EXTENSIONS, RAW_EXTENSIONS
-from faststack.io.utils import fsync_file
+from faststack.io.utils import fsync_file, make_private_dir
 from faststack.io.utils import normalize_path_key as norm_path
 
 log = logging.getLogger(__name__)
@@ -250,7 +250,7 @@ class StackVersionsMixin:
             if cancel.is_set():
                 raise stack_versions.StackingCancelled()
             root = self._stack_versions_root
-            root.mkdir(parents=True, exist_ok=True)
+            make_private_dir(root)
             if shutil.disk_usage(root).free < stack_versions.MIN_FREE_BYTES:
                 raise RuntimeError(f"less than 3 GB free on the disk of {root}")
             jpg_frames = self._find_stack_input_jpgs(job.photo)
@@ -466,6 +466,21 @@ class StackVersionsMixin:
 
     def _refresh_after_version_switch(self) -> None:
         self.ui_refresh_generation += 1
+        # Back on a photo in RAW mode, the loupe shows the editor's render, not
+        # the decoded JPG: keep the last one valid, and render it again in case
+        # there is none for the present zoom.
+        scene_render = (
+            not self.view_override_path and self._loupe_shows_scene_render()
+        )
+        if not self.view_override_path:
+            with self._preview_lock:
+                if (
+                    self._last_rendered_preview is not None
+                    and self._last_rendered_preview_index == self.current_index
+                    and self._last_rendered_preview_session_key
+                    == self._get_current_live_preview_session_key()
+                ):
+                    self._last_rendered_preview_gen = self.ui_refresh_generation
         self._maybe_decode_current_image(
             reason="stack-version",
             override_path=(
@@ -476,6 +491,8 @@ class StackVersionsMixin:
         self.ui_state.variantSaveHintChanged.emit()
         self.ui_state.stackVersionsChanged.emit()
         self.ui_state.currentImageSourceChanged.emit()
+        if scene_render:
+            self._kick_preview_worker()
 
     def _block_edit_of_stack_version(self) -> bool:
         """True (with a message) while a version is shown: edits would go to
@@ -668,27 +685,38 @@ class StackVersionsMixin:
         self._suppress_watcher_paths(photo, backup, scene_target)
         # RAW mode must never show another version than the JPG does: the
         # 16-bit file and the JPG change together or not at all. An earlier
-        # pick's 16-bit file is set aside, as the JPG is, for undo.
+        # pick's 16-bit file is set aside, as the JPG is, for undo. The new one
+        # goes in last: if FastStack is killed in between, the photo is left
+        # without a 16-bit file rather than with that of another version.
         scene_backup: Optional[Path] = None
-        scene_installed = False
+        jpg_replaced = scene_installed = False
         try:
             if payload["scene_is_ours"] and scene_target.exists():
                 aside = _free_scene_backup_path(scene_target)
                 scene_target.rename(aside)
                 scene_backup = aside
+            _safe_replace(payload["jpg"], photo)
+            jpg_replaced = True
             if payload.get("scene") is not None:
                 _safe_replace(payload["scene"], scene_target)
                 scene_installed = True
-            _safe_replace(payload["jpg"], photo)
         except OSError as exc:
             log.exception("Could not put a stack version in place of %s", photo)
-            try:
-                if scene_installed:
-                    scene_target.unlink(missing_ok=True)
-                if scene_backup is not None:
+            if jpg_replaced:
+                try:
+                    _safe_replace(backup, photo)
+                except OSError:
+                    log.exception("Could not put %s back", photo)
+                    return (
+                        f"its 16-bit file could not be written ({exc}). "
+                        f"{photo.name} is the new version; the old one is "
+                        f"{backup.name}."
+                    )
+            if scene_backup is not None:
+                try:
                     scene_backup.rename(scene_target)
-            except OSError:
-                log.exception("Could not put %s back", scene_target)
+                except OSError:
+                    log.exception("Could not put %s back", scene_target)
             backup.unlink(missing_ok=True)
             return f"could not replace {photo.name}: {exc}"
         try:

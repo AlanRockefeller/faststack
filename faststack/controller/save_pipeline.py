@@ -774,12 +774,18 @@ class SavePipelineMixin:
                 state.submitted_revision = revision
                 state.submitted_has_meaningful_edits = has_meaningful_edits
 
+    def _finished_save_session_provenance(self):
+        """The photo's session, also while a stack version is shown."""
+        if self._viewing_stack_version():
+            return self._get_current_preview_session_provenance(of_photo=True)
+        return self._get_current_preview_session_provenance()
+
     def _mark_current_live_edit_session_persisted(
         self, revision: int, has_meaningful_edits: bool
     ) -> None:
         """Record that the current session revision has been written to disk."""
         state = self._live_edit_session_state
-        info = self._get_current_preview_session_provenance()
+        info = self._finished_save_session_provenance()
         if state is None or info is None:
             return
 
@@ -813,7 +819,7 @@ class SavePipelineMixin:
     def _mark_current_live_edit_session_save_failed(self, revision: int) -> None:
         """Rollback the submitted revision watermark when the latest save fails."""
         state = self._live_edit_session_state
-        info = self._get_current_preview_session_provenance()
+        info = self._finished_save_session_provenance()
         if state is None or info is None:
             return
 
@@ -1637,6 +1643,17 @@ class SavePipelineMixin:
             and len(save_session_token) >= 3
             and current_session_token[:3] == save_session_token[:3]
         )
+        # Comparing stack versions leaves the photo's own session as it is: how
+        # its save ended still counts, or keeping a version could drop edits
+        # that were never written.
+        same_photo_session = still_on_same_session or (
+            save_session_token is not None
+            and len(save_session_token) >= 3
+            and self._viewing_stack_version()
+            and save_session_token[1] is None
+            and (current_session_token[0], current_session_token[2])
+            == (save_session_token[0], save_session_token[2])
+        )
         still_on_identical_revision = (
             still_on_same_session
             and len(save_session_token) >= 4
@@ -1667,7 +1684,7 @@ class SavePipelineMixin:
             save_result["error"] = "Save did not produce a valid output and backup"
 
         if not save_result.get("success"):
-            if still_on_same_session and save_revision is not None:
+            if same_photo_session and save_revision is not None:
                 self._mark_current_live_edit_session_save_failed(int(save_revision))
             error_msg = save_result.get("error", "Save failed")
             request = save_result.get("request")
@@ -1750,7 +1767,7 @@ class SavePipelineMixin:
             # Read frozen save context — these were captured at save-initiation
             # time and are immune to editor/navigation changes during the save.
             editor_was_open = save_result.get("editor_was_open", False)
-            if still_on_same_session and save_revision is not None:
+            if same_photo_session and save_revision is not None:
                 self._mark_current_live_edit_session_persisted(
                     int(save_revision),
                     bool(save_result.get("save_has_meaningful_edits", True)),

@@ -3274,10 +3274,11 @@ class AppController(
         # post-watch snapshot that closes the startup/switch observation gap.
         # Originals of photos the image editor saved over while this folder was
         # not open become backups before the scan lists them.
-        editor_originals.settle(self.image_dir)
+        in_use = self._originals_undo_needs()
+        editor_originals.settle(self.image_dir, skip=in_use)
         if first_load:
             try:
-                self._exif_restore_executor.submit(editor_originals.settle)
+                self._exif_restore_executor.submit(editor_originals.settle, skip=in_use)
             except RuntimeError:
                 pass  # shutting down
         self.refresh_image_list(notify=False)  # Initial scan from disk

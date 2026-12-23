@@ -447,7 +447,13 @@ def respawn_for_directory(
         # window that spawned it, so its output is not relayed through this
         # process. The clean environment keeps the Wayland drag monitor's
         # WAYLAND_DEBUG and stderr pipe out of the child.
-        process = subprocess.Popen(args, shell=False, **child_popen_kwargs())
+        popen_kwargs = child_popen_kwargs()
+        if getattr(sys, "frozen", False):
+            # PyInstaller must set the new window up from scratch instead of
+            # taking it for a worker of this one, which would leave it without
+            # the library path that child_environment() removed.
+            popen_kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        process = subprocess.Popen(args, shell=False, **popen_kwargs)
     except OSError as e:
         log.warning("Failed to respawn FastStack for %s: %s", directory, e)
         return False

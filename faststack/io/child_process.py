@@ -144,11 +144,6 @@ def child_popen_kwargs() -> dict:
     """
     kwargs = inherited_output_kwargs()
     kwargs["env"] = child_environment()
-    if getattr(sys, "frozen", False):
-        # Another packaged FastStack: PyInstaller must set it up from scratch
-        # instead of taking it for a worker of this one, which would leave it
-        # without the library path removed above.
-        kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     return kwargs
 
 
