@@ -280,6 +280,17 @@ a = Analysis(
 a.binaries = prune_bundle(a.binaries, "binary")
 a.datas = prune_bundle(a.datas, "data")
 
+if sys.platform.startswith("linux"):
+    # Fonts belong to the system: a bundled fontconfig reads the system's font
+    # configuration, prints a warning for everything in it that is newer than
+    # itself, and cannot use the system's font cache. Every desktop has both
+    # libraries. They go together because fontconfig is built against freetype.
+    # (Pillow's own copy, libfreetype-<hash>.so, is another file and stays.)
+    system_font_libs = {"libfontconfig.so.1", "libfreetype.so.6"}
+    a.binaries = [
+        entry for entry in a.binaries if Path(entry[0]).name not in system_font_libs
+    ]
+
 pyz = PYZ(a.pure)
 
 exe = EXE(
