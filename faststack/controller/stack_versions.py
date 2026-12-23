@@ -60,16 +60,21 @@ class StackJob:
     photo: Path
     key: str
     camera_original: Path
+    run: StackRun
     process: Optional[subprocess.Popen] = None
 
 
 @dataclass
 class StackRun:
-    """The queue since it was last empty, for "2 of 14"."""
+    """The queue since it was last empty or stopped, for "2 of 14".
+
+    Each run has its own cancel: one started while a stopped run is still
+    ending must not be stopped with it."""
 
     total: int = 0
     done: int = 0
     failed: list[str] = field(default_factory=list)
+    cancel: threading.Event = field(default_factory=threading.Event)
 
 
 def _free_scene_backup_path(scene: Path) -> Path:
@@ -102,7 +107,6 @@ class StackVersionsMixin:
         self._stack_version_sets: dict[str, dict] = {}
         self._stack_jobs: dict[str, StackJob] = {}
         self._stack_run = StackRun()
-        self._stack_versions_cancel = threading.Event()
         self._stack_pick_in_flight: Optional[str] = None
         queued = Qt.ConnectionType.QueuedConnection
         self._stackVersionsLoaded.connect(self._on_stack_versions_loaded, queued)
@@ -129,10 +133,10 @@ class StackVersionsMixin:
 
     def _shutdown_stack_versions(self) -> None:
         """Stop the running OpenFocus; its half-made versions are dropped."""
-        cancel = getattr(self, "_stack_versions_cancel", None)
-        if cancel is None:
+        run = getattr(self, "_stack_run", None)
+        if run is None:
             return
-        cancel.set()
+        run.cancel.set()
         self._stop_stack_processes()
         self._safe_shutdown_executor(
             self._stack_versions_executor, "stack versions", wait=False
@@ -191,11 +195,15 @@ class StackVersionsMixin:
             self.update_status_message(error, timeout=8000)
             return
 
+        def being_stacked(path: Path) -> bool:
+            job = self._stack_jobs.get(self._key(path))
+            return job is not None and not job.run.cancel.is_set()
+
         waiting = [
             path
             for path in stacks
             if self._key(path) not in self._stack_version_sets
-            and self._key(path) not in self._stack_jobs
+            and not being_stacked(path)
         ]
         if not waiting:
             if any(self._key(path) in self._stack_version_sets for path in stacks):
@@ -205,21 +213,20 @@ class StackVersionsMixin:
             else:
                 self.update_status_message("Already being stacked.")
             return
-        if not self._stack_jobs:
+        if not self._stack_jobs or self._stack_run.cancel.is_set():
             self._stack_run = StackRun()
-            self._stack_versions_cancel = threading.Event()
-        cancel = self._stack_versions_cancel
+        run = self._stack_run
         methods = stack_versions.methods_from_setting(
             config.get("stack_versions", "methods", fallback="")
         )
         for path in waiting:
-            job = StackJob(path, self._key(path), self._camera_stack_original(path))
+            job = StackJob(
+                path, self._key(path), self._camera_stack_original(path), run
+            )
             with self._stack_versions_lock:
                 self._stack_jobs[job.key] = job
-            self._stack_run.total += 1
-            self._stack_versions_executor.submit(
-                self._run_stack_job, job, methods, cancel
-            )
+            run.total += 1
+            self._stack_versions_executor.submit(self._run_stack_job, job, methods)
         count = len(waiting)
         self._set_stack_versions_status(
             f"Improving {count} stack{'s' if count != 1 else ''}..."
@@ -229,14 +236,15 @@ class StackVersionsMixin:
     def cancel_improve_stacks(self) -> None:
         if not self._stack_jobs:
             return
-        self._stack_versions_cancel.set()
+        self._stack_run.cancel.set()
         self._stop_stack_processes()
         self._set_stack_versions_status("Stopping...")
 
     # -- Worker ----------------------------------------------------------------
 
-    def _run_stack_job(self, job: StackJob, methods, cancel: threading.Event) -> None:
-        payload: dict[str, Any] = {"key": job.key, "photo": job.photo}
+    def _run_stack_job(self, job: StackJob, methods) -> None:
+        cancel = job.run.cancel
+        payload: dict[str, Any] = {"job": job}
         try:
             if cancel.is_set():
                 raise stack_versions.StackingCancelled()
@@ -257,9 +265,9 @@ class StackVersionsMixin:
                 raw_frames=raw_frames,
                 methods=methods,
                 root=root,
-                run_openfocus=lambda args: self._run_openfocus(job, args, cancel),
+                run_openfocus=lambda args: self._run_openfocus(job, args),
                 progress=lambda label: self._emit_stack_signal(
-                    self._stackVersionsProgress, (job.photo, label)
+                    self._stackVersionsProgress, (job, label)
                 ),
                 cancelled=cancel.is_set,
             )
@@ -270,9 +278,8 @@ class StackVersionsMixin:
             payload["error"] = str(exc) or type(exc).__name__
         self._emit_stack_signal(self._stackVersionsFinished, payload)
 
-    def _run_openfocus(
-        self, job: StackJob, args: list[str], cancel: threading.Event
-    ) -> None:
+    def _run_openfocus(self, job: StackJob, args: list[str]) -> None:
+        cancel = job.run.cancel
         command, cwd, error = openfocus_cli_command()
         if command is None:
             raise RuntimeError(error)
@@ -331,26 +338,33 @@ class StackVersionsMixin:
             self.ui_state.stackVersionsChanged.emit()
 
     def _on_stack_versions_progress(self, payload) -> None:
-        if self._shutting_down or self._stack_versions_cancel.is_set():
+        job, label = payload
+        run = job.run
+        if self._shutting_down or run.cancel.is_set():
             return
-        photo, label = payload
-        run = self._stack_run
         count = f" {run.done + 1} of {run.total}" if run.total > 1 else ""
         self._set_stack_versions_status(
-            f"Improving stack{count}: {photo.stem}, {label}..."
+            f"Improving stack{count}: {job.photo.stem}, {label}..."
         )
 
     def _on_stack_versions_finished(self, payload: dict) -> None:
-        key = payload["key"]
+        job: StackJob = payload["job"]
+        key, photo, run = job.key, job.photo, job.run
         with self._stack_versions_lock:
-            self._stack_jobs.pop(key, None)
+            # The photo may be queued again, in a run after a stopped one.
+            queued_again = self._stack_jobs.get(key) is not job
+            if not queued_again:
+                del self._stack_jobs[key]
         if self._shutting_down:
             return
-        run = self._stack_run
         run.done += 1
-        photo: Path = payload["photo"]
         manifest = payload.get("manifest")
-        if manifest is not None:
+        if manifest is not None and queued_again:
+            # Done just before the stop; the later run makes its own.
+            self._stack_pick_executor.submit(
+                shutil.rmtree, Path(manifest["folder"]), True
+            )
+        elif manifest is not None:
             self._stack_version_sets[key] = manifest
             if manifest["failed"]:
                 log.warning(
@@ -359,10 +373,10 @@ class StackVersionsMixin:
         elif payload.get("error"):
             run.failed.append(f"{photo.stem}: {payload['error']}")
         self.ui_state.stackVersionsChanged.emit()
-        if self._stack_jobs:
+        if self._stack_jobs or run is not self._stack_run:
             return
         self._set_stack_versions_status("")
-        if self._stack_versions_cancel.is_set():
+        if run.cancel.is_set():
             self.update_status_message("Improve Stack stopped.")
         elif run.failed:
             message = f"Improve Stack: {run.total - len(run.failed)} ready, "
