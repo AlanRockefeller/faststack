@@ -591,7 +591,10 @@ class StackVersionsMixin:
                 log.exception("Could not copy a stack version next to %s", photo)
                 payload["error"] = str(exc)
                 for path in staged:
-                    path.unlink(missing_ok=True)
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        log.warning("Could not remove %s", path)
             self._emit_stack_signal(self._stackPickStaged, payload)
 
         try:
@@ -634,7 +637,7 @@ class StackVersionsMixin:
         if self._raw_awb_target_busy(photo, key):
             return f"{photo.name} is being saved."
         on_current = self._current_image_path_key() == key
-        if on_current and self._is_current_live_edit_session_dirty():
+        if on_current and self._is_current_live_edit_session_dirty(of_photo=True):
             return "the photo has unsaved edits."
         try:
             original_stat = photo.stat()
@@ -645,43 +648,36 @@ class StackVersionsMixin:
             return f"could not back up {photo.name}."
         scene_target = raw_scene.scene_path_for(photo)
         self._suppress_watcher_paths(photo, backup, scene_target)
-        # An earlier pick's 16-bit file is set aside, as the JPG is: undo
-        # brings back both. RAW mode must never show another version than the
-        # JPG does, so it goes first and nothing is changed if it cannot.
+        # RAW mode must never show another version than the JPG does: the
+        # 16-bit file and the JPG change together or not at all. An earlier
+        # pick's 16-bit file is set aside, as the JPG is, for undo.
         scene_backup: Optional[Path] = None
-        if payload["scene_is_ours"] and scene_target.exists():
-            scene_backup = _free_scene_backup_path(scene_target)
-            try:
-                scene_target.rename(scene_backup)
-            except OSError as exc:
-                backup.unlink(missing_ok=True)
-                log.exception("Could not set %s aside", scene_target)
-                return f"could not set {scene_target.name} aside: {exc}"
+        scene_installed = False
         try:
+            if payload["scene_is_ours"] and scene_target.exists():
+                aside = _free_scene_backup_path(scene_target)
+                scene_target.rename(aside)
+                scene_backup = aside
+            if payload.get("scene") is not None:
+                _safe_replace(payload["scene"], scene_target)
+                scene_installed = True
             _safe_replace(payload["jpg"], photo)
         except OSError as exc:
-            backup.unlink(missing_ok=True)
-            if scene_backup is not None:
-                try:
+            log.exception("Could not put a stack version in place of %s", photo)
+            try:
+                if scene_installed:
+                    scene_target.unlink(missing_ok=True)
+                if scene_backup is not None:
                     scene_backup.rename(scene_target)
-                except OSError:
-                    log.exception("Could not put %s back", scene_target)
-            log.exception("Could not replace %s", photo)
+            except OSError:
+                log.exception("Could not put %s back", scene_target)
+            backup.unlink(missing_ok=True)
             return f"could not replace {photo.name}: {exc}"
         try:
             # As FastStack's saves do: a folder sorted by date keeps its order.
             os.utime(photo, (original_stat.st_atime, original_stat.st_mtime))
         except OSError:
             log.warning("Could not restore timestamps on %s", photo)
-
-        scene_installed = False
-        if payload.get("scene") is not None:
-            try:
-                _safe_replace(payload["scene"], scene_target)
-                scene_installed = True
-            except OSError as exc:
-                log.exception("Could not update %s", scene_target)
-                self.update_status_message(f"16-bit file not updated: {exc}")
 
         try:
             self._retire_pending_saves_for_photoshop(photo, photo)
@@ -787,7 +783,9 @@ class StackVersionsMixin:
         meta.restacked, meta.restacked_date = info["restacked"]
         self._persist_sidecar(sidecar)
         folder = Path(info["manifest"]["folder"])
-        if stack_versions.read_manifest(folder) is not None:
+        # A set made since the pick stays; it is waiting for a choice.
+        newer = info["key"] in self._stack_version_sets
+        if not newer and stack_versions.read_manifest(folder) is not None:
             manifest = {k: v for k, v in info["manifest"].items() if k != "picked"}
             try:
                 stack_versions.write_manifest(folder, manifest)

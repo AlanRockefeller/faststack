@@ -143,11 +143,15 @@ def choose(root: Path, count: int, log=print, used=frozenset()):
             log(f"  {folder.name}: looked at {len(found)}, {len(scored)} usable")
             per_day.append(sorted(scored, reverse=True, key=lambda s: s[0]))
     pool.shutdown()
-    picks = []
+    picks, stems = [], set()
     while len(picks) < count and any(per_day):
         for day in per_day:
             if day and len(picks) < count:
-                picks.append(day.pop(0))
+                pick = day.pop(0)
+                # The renders are named after the photo.
+                if pick[1].stem.casefold() not in stems:
+                    stems.add(pick[1].stem.casefold())
+                    picks.append(pick)
     return picks
 
 
@@ -316,8 +320,12 @@ CONDITIONS = {
 
 
 def load(path: Path) -> np.ndarray:
+    from faststack.imaging.raw_scene import _reference_in_srgb
+
     with Image.open(path) as img:
-        return np.asarray(ImageOps.exif_transpose(img).convert("RGB"))
+        icc = img.info.get("icc_profile")
+        upright = ImageOps.exif_transpose(img).convert("RGB")
+        return np.asarray(_reference_in_srgb(upright, icc))
 
 
 def offset(a: np.ndarray, b: np.ndarray):
@@ -436,6 +444,10 @@ def build_page(picks, renders: Path, out: Path, screen, scale: float) -> None:
                         m=measured,
                     )
                 )
+    if not trials:
+        for line in rejected:
+            print("  left out:", line)
+        raise SystemExit("none of the photos' versions line up: no page written")
     data = dict(
         build=time.strftime("%Y-%m-%d %H:%M:%S"),
         screen=list(screen),

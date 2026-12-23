@@ -509,6 +509,19 @@ class ThumbnailModel(QAbstractListModel):
             [self.IsInBatchRole],
         )
 
+    def mark_uploaded_to_inat(self, paths: List[Path]) -> None:
+        """Show the iNat badge on these photos without a full refresh()."""
+        for path in paths:
+            row = self._path_to_row.get(normalize_path_key(path))
+            if row is None:
+                continue
+            entry = self._entries[row]
+            entry.is_uploaded = entry.is_uploaded_inat = True
+            index = self.index(row, 0)
+            self.dataChanged.emit(
+                index, index, [self.IsUploadedRole, self.IsUploadedInatRole]
+            )
+
     def notify_current_paths_changed(
         self,
         old_path: Optional[Path],

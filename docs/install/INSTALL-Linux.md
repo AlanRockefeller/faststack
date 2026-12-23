@@ -31,7 +31,7 @@ cat > ~/.local/share/applications/faststack.desktop <<EOF
 Type=Application
 Name=FastStack
 Comment=Fast photo viewer and editor
-Exec=$HOME/.local/opt/FastStack/FastStack %f
+Exec="$HOME/.local/opt/FastStack/FastStack" %f
 Icon=camera-photo
 Categories=Graphics;Photography;
 MimeType=inode/directory;

@@ -124,9 +124,16 @@ def _drop_bundle_paths(env: dict[str, str], bundle_root: str) -> None:
         else:
             env.pop("LD_LIBRARY_PATH", None)
     for name, value in list(env.items()):
-        # _PYI_*: PyInstaller's own, which a respawned FastStack reads.
-        if value.startswith(bundle_root) and not name.startswith("_PYI"):
+        # _PYI_*: PyInstaller's own.
+        if bundle_root not in value or name.startswith("_PYI"):
+            continue
+        # PATH and the like hold the user's folders as well.
+        parts = value.split(os.pathsep)
+        kept = [part for part in parts if not part.startswith(bundle_root)]
+        if not kept:
             del env[name]
+        elif len(kept) < len(parts):
+            env[name] = os.pathsep.join(kept)
 
 
 def child_popen_kwargs() -> dict:
@@ -137,6 +144,11 @@ def child_popen_kwargs() -> dict:
     """
     kwargs = inherited_output_kwargs()
     kwargs["env"] = child_environment()
+    if getattr(sys, "frozen", False):
+        # Another packaged FastStack: PyInstaller must set it up from scratch
+        # instead of taking it for a worker of this one, which would leave it
+        # without the library path removed above.
+        kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     return kwargs
 
 

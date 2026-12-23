@@ -22,6 +22,7 @@ import logging
 import os
 import shutil
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -91,9 +92,12 @@ def methods_from_setting(text: Optional[str]) -> list[StackMethod]:
 # ---------------------------------------------------------------------------
 
 
-def versions_dir_for(root: Path, photo: Path) -> Path:
+def new_versions_dir(root: Path, photo: Path) -> Path:
+    """A new folder for a run on this photo. Each run gets its own: undo may
+    still need the versions of the one before."""
     key = normalize_path_key(photo) or str(photo)
-    return root / hashlib.sha1(key.encode("utf-8", "surrogatepass")).hexdigest()[:20]
+    name = hashlib.sha1(key.encode("utf-8", "surrogatepass")).hexdigest()[:20]
+    return root / f"{name}-{uuid.uuid4().hex[:8]}"
 
 
 def read_manifest(folder: Path) -> Optional[dict]:
@@ -155,7 +159,10 @@ def load_all(root: Path) -> dict[str, dict]:
             if manifest is None or manifest.get("picked"):
                 continue
             key = normalize_path_key(Path(manifest["photo"]))
-            if key:
+            if key and (
+                key not in found
+                or manifest.get("created", 0) > found[key].get("created", 0)
+            ):
                 manifest["folder"] = str(folder)
                 found[key] = manifest
         except OSError as exc:
@@ -350,8 +357,7 @@ def make_versions(
         if cancelled():
             raise StackingCancelled()
 
-    folder = versions_dir_for(root, photo)
-    shutil.rmtree(folder, ignore_errors=True)
+    folder = new_versions_dir(root, photo)
     folder.mkdir(parents=True)
     temp_dir = folder / "work"
     temp_dir.mkdir()

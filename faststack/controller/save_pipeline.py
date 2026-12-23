@@ -727,10 +727,18 @@ class SavePipelineMixin:
             return False
         return self._current_live_session_has_geometry_edits()
 
-    def _is_current_live_edit_session_dirty(self) -> bool:
-        """Return True when the current session has unsaved edits beyond the latest submitted save."""
+    def _is_current_live_edit_session_dirty(self, *, of_photo: bool = False) -> bool:
+        """Return True when the current session has unsaved edits beyond the latest submitted save.
+
+        of_photo asks about the photo's own session even while a stack version
+        is shown in its place.
+        """
         state = self._live_edit_session_state
-        info = self._get_current_preview_session_provenance()
+        info = (
+            self._get_current_preview_session_provenance(of_photo=True)
+            if of_photo
+            else self._get_current_preview_session_provenance()
+        )
         if state is None or info is None:
             return False
 

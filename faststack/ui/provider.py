@@ -1207,6 +1207,11 @@ class UIState(QObject):
             return ""
         return self.app_controller.get_current_metadata().get("todo_date", "")
 
+    @Property(bool, notify=metadataChanged)
+    def hasBatch(self) -> bool:
+        """True when any photo is in the batch, not only the current one."""
+        return bool(self.app_controller.batches)
+
     @Property(str, notify=metadataChanged)
     def batchInfoText(self):
         if not self.app_controller.image_files:

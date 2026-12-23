@@ -1342,7 +1342,7 @@ ApplicationWindow {
             MenuActionItem {
                 width: 220
                 text: "Improve Stack"
-                enabled: root.uiStateRef ? (root.uiStateRef.isStackedJpg || root.uiStateRef.batchInfoText !== "") : false
+                enabled: root.uiStateRef ? (root.uiStateRef.isStackedJpg || root.uiStateRef.hasBatch) : false
                 hoverFillColor: root.menuHoverColor
                 defaultTextColor: root.currentTextColor
                 disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"

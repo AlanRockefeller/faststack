@@ -4772,13 +4772,18 @@ class AppController(
         self._auto_adjust_save_pending_action = None
 
     def _get_current_preview_session_provenance(
-        self,
+        self, *, of_photo: bool = False
     ) -> Optional[PreviewSessionProvenance]:
-        """Return normalized source/session/revision identity for active previews."""
+        """Return normalized source/session/revision identity for active previews.
+
+        of_photo looks past a file shown in the photo's place."""
         editor = self.image_editor
         if editor is None:
             return None
-        active_path = self._get_current_auto_adjust_path()
+        if of_photo and 0 <= self.current_index < len(self.image_files):
+            active_path = self.get_active_edit_path(self.current_index)
+        else:
+            active_path = self._get_current_auto_adjust_path()
         if active_path is None:
             return None
 
@@ -13214,6 +13219,8 @@ class AppController(
             if not filter_reapplied and getattr(self, "_thumbnail_model", None):
                 self._thumbnail_model.notify_batch_state_changed()
             self.sync_ui_state(image_count_changed=filter_reapplied)
+        if getattr(self, "_thumbnail_model", None):
+            self._thumbnail_model.mark_uploaded_to_inat(catalogue_paths)
         self.update_status_message(
             f"Uploaded {len(catalogue_paths)} photo(s) to iNaturalist", 5000
         )
@@ -16694,9 +16701,8 @@ class AppController(
             return
         if self.ui_state.isBrushMode and self.ui_state.brushTool == "stack":
             self._schedule_stack_hover()
-        if (
-            self._viewing_stack_version()
-            and self._is_current_live_edit_session_dirty()
+        if self._viewing_stack_version() and self._is_current_live_edit_session_dirty(
+            of_photo=True
         ):
             # A slider moved in the open editor: it edits the photo, so show it.
             self.show_stack_version("")

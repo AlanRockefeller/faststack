@@ -493,6 +493,8 @@ def fit_look(
         log.info("RAW look: error %.2f, with a gentler top %.2f", now, then)
         if then <= 1.05 * now:
             look, scale = _white_at_one(gentle, scale)
+    if error is not None:
+        error = float(_misses(sat_test, look).mean() * 255)
     return LookFit(
         look, tuple(float(g) for g in gains), float(scale), n_blocks, error, matrix
     )
