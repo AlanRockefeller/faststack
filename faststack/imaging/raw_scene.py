@@ -19,6 +19,8 @@ import json
 import logging
 import os
 import tempfile
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Optional
 
@@ -167,16 +169,43 @@ def _scene_metadata(tif: Any) -> Optional[dict]:
     return meta
 
 
+# read_scene_metadata's results by path, each with the file state it was read
+# from: RAW mode asks several times per preview frame.
+_metadata_cache: OrderedDict[str, tuple[tuple, Optional[dict]]] = OrderedDict()
+_METADATA_CACHE_SIZE = 256
+_metadata_lock = threading.Lock()
+
+
 def read_scene_metadata(path: Path) -> Optional[dict]:
     """The stored file's metadata, or None when path is not a scene develop
-    (or not readable). Reads only the file's header."""
+    (or not readable). Reads only the file's header, once per version of the
+    file. The dict is shared: do not change it."""
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return None
+    if stat.st_size == 0:
+        return None
+    key = str(path)
+    state = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    with _metadata_lock:
+        cached = _metadata_cache.get(key)
+        if cached is not None and cached[0] == state:
+            _metadata_cache.move_to_end(key)
+            return cached[1]
     try:
         import tifffile
 
         with tifffile.TiffFile(str(path)) as tif:
-            return _scene_metadata(tif)
+            meta = _scene_metadata(tif)
     except Exception:
         return None
+    with _metadata_lock:
+        _metadata_cache[key] = (state, meta)
+        _metadata_cache.move_to_end(key)
+        while len(_metadata_cache) > _METADATA_CACHE_SIZE:
+            _metadata_cache.popitem(last=False)
+    return meta
 
 
 def is_scene_tiff(path: Path) -> bool:

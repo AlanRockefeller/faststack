@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 from faststack.io.utils import scandir_unique
+from faststack.io.variants import parse_variant_stem
 from faststack.logging_setup import get_app_data_dir
 
 log = logging.getLogger(__name__)
@@ -347,6 +348,21 @@ def _entry_file_present(key, names: set, stems: set) -> bool:
     return lowered in names or lowered in stems
 
 
+def _is_variant_of_present_jpg(key, names: set) -> bool:
+    """Whether an entry is for a developed JPG or backup of a JPG that is in
+    the folder too. RAW mode keeps its recipe in the developed JPG's entry; the
+    photo is one image, counted by its own entry."""
+    if not isinstance(key, str) or "/" in key:
+        return False
+    stem, suffix = os.path.splitext(key)
+    if suffix.lower() not in JPG_EXTENSIONS:
+        return False
+    photo_stem, is_developed, backup_number = parse_variant_stem(stem)
+    if not is_developed and backup_number is None:
+        return False
+    return any(f"{photo_stem}{ext}".lower() in names for ext in JPG_EXTENSIONS)
+
+
 def _parse_faststack_json(json_path: Path) -> Optional[FolderStats]:
     """Parse a faststack.json file and extract statistics.
 
@@ -376,6 +392,12 @@ def _parse_faststack_json(json_path: Path) -> Optional[FolderStats]:
     # Single-pass scan: count file types AND collect JPG filenames for sparkline
     folder_path = json_path.parent
     jpg_count, raw_count, jpg_files, names, stems = _scan_folder_names(folder_path)
+
+    entries = {
+        key: meta
+        for key, meta in entries.items()
+        if not _is_variant_of_present_jpg(key, names)
+    }
 
     # Count statistics from the entries whose image is still in the folder
     total_images = 0

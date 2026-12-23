@@ -1807,6 +1807,7 @@ class SavePipelineMixin:
                     # This runs on the GUI thread, usually a moment after the
                     # user has moved on to the next image.
                     background=True,
+                    mark_edited=not save_result.get("save_image_path"),
                 )
                 save_image_path = save_result.get("save_image_path")
                 if save_image_path:

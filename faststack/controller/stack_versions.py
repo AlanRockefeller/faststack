@@ -41,6 +41,7 @@ from faststack.imaging.editor import _safe_replace, create_backup_file
 from faststack.io.child_process import child_environment, log_tool_output
 from faststack.io.helicon import openfocus_cli_command
 from faststack.io.indexer import JPG_EXTENSIONS, RAW_EXTENSIONS
+from faststack.io.utils import fsync_file
 from faststack.io.utils import normalize_path_key as norm_path
 
 log = logging.getLogger(__name__)
@@ -588,6 +589,8 @@ class StackVersionsMixin:
                 jpg = photo.with_name(f".{photo.stem}_{token}{photo.suffix}")
                 staged.append(jpg)
                 shutil.copyfile(folder / entry["file"], jpg)
+                # Written out here: the swap on the GUI thread waits for it.
+                fsync_file(jpg, strict=True)
                 payload["jpg"] = jpg
                 existing = raw_scene.read_scene_metadata(scene_target)
                 # A develop of the photo's own RAW is not ours to replace.
@@ -600,6 +603,7 @@ class StackVersionsMixin:
                     scene = photo.with_name(f".{photo.stem}_{token}.tif")
                     staged.append(scene)
                     shutil.copyfile(folder / entry["scene"], scene)
+                    fsync_file(scene, strict=True)
                     payload["scene"] = scene
             except OSError as exc:
                 log.exception("Could not copy a stack version next to %s", photo)
@@ -754,7 +758,9 @@ class StackVersionsMixin:
         but no RAW. Only looks on disk for photos marked restacked."""
         if not self._is_stacked_jpg_path(image_file.path):
             return False
-        meta = self.sidecar.get_metadata(image_file.path, create=False)
+        meta = self.sidecar.get_metadata(
+            image_file.path, create=False, migrate=False
+        )
         return bool(getattr(meta, "restacked", False)) and image_file.has_raw_scene
 
     def _undo_stack_version_pick(self, data: Any) -> str:

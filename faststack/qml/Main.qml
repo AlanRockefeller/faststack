@@ -1040,7 +1040,7 @@ ApplicationWindow {
                         } else {
                             root.uiStateRef.isEditorExpanded = false
                             root.uiStateRef.isEditorOpen = true
-                            if (root.controllerRef) root.controllerRef.load_image_for_editing()
+                            if (root.controllerRef) root.controllerRef.open_image_for_editing()
                         }
                     }
                     actionsMenu.close()
@@ -1633,7 +1633,7 @@ ApplicationWindow {
                 root.uiStateRef.isEditorExpanded = false
                 root.uiStateRef.isEditorOpen = true
                 if (root.controllerRef) {
-                    root.controllerRef.load_image_for_editing()
+                    root.controllerRef.open_image_for_editing()
                 }
             }
         }
@@ -2574,7 +2574,7 @@ ApplicationWindow {
                           "&nbsp;&nbsp;=: Deepen current auto-adjust shadows/background (live)<br>" +
                           "&nbsp;&nbsp;Shift+D: Dodge &amp; burn brush (in the compact editor)<br>" +
                           "&nbsp;&nbsp;&nbsp;&nbsp;Sliders set the brush recipe; left-drag paints, right/Alt-drag erases<br>" +
-                          "&nbsp;&nbsp;&nbsp;&nbsp;Each stroke adds one coat; overlapping strokes build up<br>" +
+                          "&nbsp;&nbsp;&nbsp;&nbsp;Strokes fill to one coat; with Build up on, each stroke adds another<br>" +
                           "&nbsp;&nbsp;&nbsp;&nbsp;[ / ]: Brush size&nbsp;&nbsp;Space+drag: Pan&nbsp;&nbsp;Ctrl+Z: Undo stroke<br>" +
                           "&nbsp;&nbsp;&nbsp;&nbsp;M: Toggle mask overlay&nbsp;&nbsp;Hold Ctrl: Show overlay&nbsp;&nbsp;Esc: Leave brush<br>" +
                           "&nbsp;&nbsp;Pick (compact editor, COLOR): Click a white or grey spot to set white balance<br>" +

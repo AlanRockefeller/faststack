@@ -1,0 +1,236 @@
+"""Copies of JPGs handed to the image editor (P), until it saves over them.
+
+The editor saves over the JPG whenever it likes, or never. So the JPG is copied
+to FastStack's own data folder first, and only becomes a ``-backup`` beside the
+photo once the editor has replaced it: opening a photo to look at it leaves
+nothing in the photo's folder.
+
+Every copy has a small record on disk. An editor may save after FastStack has
+quit or gone to another folder; the original is then put beside the photo the
+next time its folder is opened (see settle).
+"""
+
+from __future__ import annotations
+
+import filecmp
+import json
+import logging
+import os
+import re
+import shutil
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Collection, Optional
+
+from faststack.io.utils import atomic_write_text, fsync_directory
+
+log = logging.getLogger(__name__)
+
+FOLDER_NAME = "editor_originals"
+# A copy whose JPG the editor has not touched by then is dropped.
+MAX_AGE_SECONDS = 30 * 24 * 60 * 60
+
+# The start-up pass runs on a worker, everything else on the GUI thread.
+_lock = threading.RLock()
+
+
+@dataclass(frozen=True)
+class HeldOriginal:
+    """A copy of a JPG as it was when it was handed to the image editor."""
+
+    copy: Path
+    record: Path
+    jpg: Path
+    size: int
+    mtime_ns: int
+    held_at: float
+
+
+def _root() -> Path:
+    from faststack.logging_setup import get_app_data_dir
+
+    return get_app_data_dir() / FOLDER_NAME
+
+
+def _path_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def hold(jpg: Path) -> Optional[HeldOriginal]:
+    """Copy *jpg* to the data folder. None (logged) when that fails."""
+    root = _root()
+    name = uuid.uuid4().hex
+    copy = root / f"{name}{jpg.suffix}"
+    record = root / f"{name}.json"
+    with _lock:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            stat = jpg.stat()
+            with open(jpg, "rb") as src, open(copy, "xb") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+                dst.flush()
+                os.fsync(dst.fileno())
+            shutil.copystat(jpg, copy)
+            held = HeldOriginal(
+                copy, record, jpg, stat.st_size, stat.st_mtime_ns, time.time()
+            )
+            atomic_write_text(
+                record,
+                json.dumps(
+                    {
+                        "jpg": os.path.abspath(jpg),
+                        "copy": copy.name,
+                        "size": held.size,
+                        "mtime_ns": held.mtime_ns,
+                        "held_at": held.held_at,
+                    }
+                ),
+            )
+            fsync_directory(root)
+            return held
+        except OSError:
+            log.exception("Could not copy %s before the image editor", jpg)
+            for path in (copy, record):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return None
+
+
+def drop(held: HeldOriginal) -> None:
+    """Delete a copy that is not needed."""
+    with _lock:
+        # The copy first: a record without a copy is tidied up by _load_all.
+        for path in (held.copy, held.record):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                log.warning("Could not remove %s", path)
+
+
+def _load_all() -> list[HeldOriginal]:
+    found: list[HeldOriginal] = []
+    try:
+        records = sorted(_root().glob("*.json"))
+    except OSError:
+        return found
+    for record in records:
+        try:
+            data = json.loads(record.read_text(encoding="utf-8"))
+            held = HeldOriginal(
+                record.with_name(Path(data["copy"]).name),
+                record,
+                Path(data["jpg"]),
+                int(data["size"]),
+                int(data["mtime_ns"]),
+                float(data["held_at"]),
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            log.warning("Unreadable record of an editor original: %s", record)
+            continue
+        if held.copy.is_file():
+            found.append(held)
+        else:
+            drop(held)
+    return found
+
+
+def _is_unchanged(held: HeldOriginal) -> bool:
+    """Whether the JPG is still what was copied. Raises OSError if it is gone."""
+    stat = held.jpg.stat()
+    if stat.st_size != held.size:
+        return False
+    if stat.st_mtime_ns == held.mtime_ns:
+        return True
+    return filecmp.cmp(held.copy, held.jpg, shallow=False)
+
+
+def find(jpg: Path) -> Optional[HeldOriginal]:
+    """The copy of *jpg* as it is now, if one is held: pressing P again uses it."""
+    key = _path_key(jpg)
+    with _lock:
+        for held in _load_all():
+            try:
+                if _path_key(held.jpg) == key and _is_unchanged(held):
+                    return held
+            except OSError:
+                continue
+    return None
+
+
+def _identical_backup(held: HeldOriginal) -> Optional[Path]:
+    """A backup beside the photo with the same content (a FastStack save after
+    P makes its own)."""
+    stem = re.sub(r"-backup(-?\d+)?$", "", held.jpg.stem, flags=re.IGNORECASE)
+    pattern = re.compile(
+        re.escape(stem) + r"-backup(-?\d+)?" + re.escape(held.jpg.suffix),
+        re.IGNORECASE,
+    )
+    with os.scandir(held.jpg.parent) as entries:
+        for entry in entries:
+            if (
+                pattern.fullmatch(entry.name)
+                and entry.stat().st_size == held.size
+                and filecmp.cmp(entry.path, held.copy, shallow=False)
+            ):
+                return Path(entry.path)
+    return None
+
+
+def put_beside(held: HeldOriginal) -> Optional[Path]:
+    """The editor replaced the JPG: make the copy its ``-backup``. None (and
+    the copy is kept) when the photo's folder cannot be written."""
+    from faststack.imaging.editor import create_backup_file
+
+    with _lock:
+        try:
+            backup = _identical_backup(held)
+        except OSError:
+            backup = None
+        if backup is None:
+            backup = create_backup_file(held.jpg, source=held.copy)
+        if backup is None:
+            return None
+        drop(held)
+        log.info("The original of %s is now %s", held.jpg, backup)
+        return backup
+
+
+def settle(folder: Optional[Path] = None, *, skip: Collection[Path] = ()) -> int:
+    """Finish the copies nothing is waiting for any more.
+
+    A JPG that was replaced gets its original back as a backup; a copy that was
+    not needed for MAX_AGE_SECONDS is dropped. With *folder*, only that
+    folder's photos (*skip*: copies still in use). Without, every old copy.
+    Returns how many backups were made.
+    """
+    folder_key = _path_key(folder) if folder is not None else None
+    made = 0
+    with _lock:
+        for held in _load_all():
+            old = time.time() - held.held_at > MAX_AGE_SECONDS
+            if held.copy in skip:
+                continue
+            if folder_key is None:
+                if not old:
+                    continue
+            elif _path_key(held.jpg.parent) != folder_key:
+                continue
+            try:
+                if not held.jpg.exists():
+                    # Deleted or renamed. A folder that is not there may be on
+                    # a drive that is not connected.
+                    if old and held.jpg.parent.is_dir():
+                        drop(held)
+                elif _is_unchanged(held):
+                    if old:
+                        drop(held)
+                elif put_beside(held) is not None:
+                    made += 1
+            except OSError as exc:
+                log.warning("Could not check %s: %s", held.jpg, exc)
+    return made

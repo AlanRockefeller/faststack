@@ -80,6 +80,7 @@ from faststack.models import (
     DecodedImage,
     EntryMetadata,
 )
+from faststack.io import editor_originals
 from faststack.io.child_process import (
     child_environment,
     launch_with_relayed_output,
@@ -972,6 +973,8 @@ class AppController(
         # Image key whose editor switches to RAW mode when its scene develop
         # finishes (Develop RAW / Re-develop RAW); cleared on navigation.
         self._pending_raw_switch_key: Optional[str] = None
+        # Photo whose develop could not be started; see _say_raw_needs_develop.
+        self._raw_develop_refused_key: Optional[str] = None
         # The edit source the user chose per photo this session ("raw" or
         # "jpeg", by photo key), and the photo the current mode was chosen
         # for. See _preferred_edit_source_mode.
@@ -1520,14 +1523,21 @@ class AppController(
         except OSError:
             return False
 
-    def is_valid_raw_scene(self, path: Path) -> bool:
-        """True when path is a readable scene develop (RAW mode's source)."""
-        try:
-            if not (path.exists() and path.stat().st_size > 0):
-                return False
-        except OSError:
+    def is_valid_raw_scene(self, image_file: ImageFile) -> bool:
+        """True when the photo has a readable scene develop (RAW mode's
+        source) that was made from its RAW, not from an earlier photo of the
+        same name (deleting a photo leaves its develop)."""
+        meta = raw_scene.read_scene_metadata(image_file.raw_scene_path)
+        if meta is None:
             return False
-        return raw_scene.read_scene_metadata(path) is not None
+        made_from = meta.get("raw_size")
+        if made_from is None or "stack" in meta or image_file.raw_path is None:
+            return True
+        # Only the size: copying a folder can change every file's time.
+        try:
+            return image_file.raw_path.stat().st_size == made_from
+        except OSError:
+            return True  # RAW not readable now: no reason to drop the develop
 
     def get_active_edit_path(self, index: int) -> Path:
         """
@@ -1564,7 +1574,7 @@ class AppController(
             return img.path
 
         # Mode is RAW
-        if self.is_valid_raw_scene(img.raw_scene_path):
+        if self.is_valid_raw_scene(img):
             return img.raw_scene_path
 
         if img.raw_pair:
@@ -3262,6 +3272,14 @@ class AppController(
         # index 0 while the real saved index was still being restored.
         # Because watching is already active, this is also the authoritative
         # post-watch snapshot that closes the startup/switch observation gap.
+        # Originals of photos the image editor saved over while this folder was
+        # not open become backups before the scan lists them.
+        editor_originals.settle(self.image_dir)
+        if first_load:
+            try:
+                self._exif_restore_executor.submit(editor_originals.settle)
+            except RuntimeError:
+                pass  # shutting down
         self.refresh_image_list(notify=False)  # Initial scan from disk
         provisional_current_path = self._current_image_path()
         if not self.image_files:
@@ -12048,7 +12066,14 @@ class AppController(
                         clear_saved_edit_state=not bool(
                             ctx.get("save_has_meaningful_edits", True)
                         ),
+                        mark_edited=not ctx.get("save_image_path"),
                     )
+                    if ctx.get("save_image_path"):
+                        # As in _on_save_finished: a RAW mode save, whose
+                        # photo shows as edited.
+                        self._mark_image_edited_in_sidecar(
+                            meta_sidecar, Path(ctx["save_image_path"])
+                        )
                     self._forget_pending_edit_save_request(
                         ctx.get("save_image_key"), ctx.get("save_request_id")
                     )
@@ -12575,8 +12600,12 @@ class AppController(
         saved_edit_state: Optional[dict[str, Any]] = None,
         clear_saved_edit_state: bool = False,
         background: bool = False,
+        mark_edited: bool = True,
     ) -> Optional[dict]:
         """Mark an image as edited and return the pre-save metadata snapshot.
+
+        ``mark_edited=False`` only stores the edit state: a RAW mode recipe
+        lives in the developed JPG's entry, and the photo is what was edited.
 
         ``background`` writes the sidecar on the session-write worker instead
         of on the calling (GUI) thread. A write that fails there is retried
@@ -12587,8 +12616,9 @@ class AppController(
         """
         old_meta = self._capture_metadata_snapshot(sidecar, image_path)
         new_meta = dict(old_meta or {})
-        new_meta["edited"] = True
-        new_meta["edited_date"] = datetime.now().strftime("%Y-%m-%d")
+        if mark_edited:
+            new_meta["edited"] = True
+            new_meta["edited_date"] = datetime.now().strftime("%Y-%m-%d")
         if saved_edit_state is not None:
             current_edit_state = new_meta.get("edit_state")
             if (
@@ -13294,9 +13324,7 @@ class AppController(
 
         image_file = self.image_files[self.current_index]
         # An improved stack has a scene develop but no RAW of its own.
-        if not image_file.has_raw and not self.is_valid_raw_scene(
-            image_file.raw_scene_path
-        ):
+        if not image_file.has_raw and not self.is_valid_raw_scene(image_file):
             self.update_status_message("No RAW file available.")
             return
 
@@ -13307,7 +13335,7 @@ class AppController(
             self.update_status_message("RAW development already in progress.")
             return
 
-        scene_ready = self.is_valid_raw_scene(image_file.raw_scene_path)
+        scene_ready = self.is_valid_raw_scene(image_file)
         if scene_ready and self.current_edit_source_mode == "raw":
             self.load_image_for_editing()
             return
@@ -14086,9 +14114,7 @@ class AppController(
         if (
             self.image_files
             and 0 <= self.current_index < len(self.image_files)
-            and self.is_valid_raw_scene(
-                self.image_files[self.current_index].raw_scene_path
-            )
+            and self.is_valid_raw_scene(self.image_files[self.current_index])
         ):
             self.redevelop_raw_for_current_image()
         else:
@@ -14215,7 +14241,7 @@ class AppController(
             ):
                 return
             if needs_develop_check and not self.is_valid_raw_scene(
-                self.image_files[index].raw_scene_path
+                self.image_files[index]
             ):
                 return
             self.load_image_for_editing_preview()
@@ -14255,7 +14281,7 @@ class AppController(
                 and not self._saved_recipe_time(image_file.path, raw=False)
             ):
                 chosen = "raw"  # an improved stack picked in 16-bit, unedited
-        if chosen == "raw" and not self.is_valid_raw_scene(image_file.raw_scene_path):
+        if chosen == "raw" and not self.is_valid_raw_scene(image_file):
             return "jpeg"
         return chosen
 
@@ -14263,7 +14289,9 @@ class AppController(
         """When the recipe in metadata_path's sidecar entry was saved (ISO
         text, "" for none). raw: count only a RAW recipe (its source a scene
         develop), else only a JPEG one."""
-        meta = self.sidecar.get_metadata(metadata_path, create=False)
+        # migrate=False: this runs on every arrival at a photo, and a miss would
+        # otherwise go through every entry of the folder.
+        meta = self.sidecar.get_metadata(metadata_path, create=False, migrate=False)
         state = getattr(meta, "edit_state", None) if meta is not None else None
         if not isinstance(state, dict) or state.get("status") not in (
             "pending_save",
@@ -14283,9 +14311,23 @@ class AppController(
             return False
         return raw_time >= self._saved_recipe_time(image_file.path, raw=False)
 
+    def _say_raw_needs_develop(self) -> None:
+        """An undeveloped RAW without a JPG cannot be edited yet. It is only
+        developed when the user asks for it."""
+        image_file = self.image_files[self.current_index]
+        if self._is_raw_development_in_flight(image_file, RAW_DEVELOP_SCENE):
+            return
+        refused_key, self._raw_develop_refused_key = self._raw_develop_refused_key, None
+        if refused_key == self._key(image_file.path):
+            return  # leave the reason it could not be developed on screen
+        self.update_status_message(
+            "This RAW is not developed yet: Actions > Develop RAW to edit it.",
+            timeout=5000,
+        )
+
     def _request_scene_develop_for_current_image(self) -> None:
-        """RAW mode with no scene develop yet (a RAW without a JPG): develop
-        it; its completion loads the editor."""
+        """The editor was opened on a RAW without a JPG or a scene develop:
+        develop it; its completion loads the editor."""
         if not self.image_files or not 0 <= self.current_index < len(self.image_files):
             return
         image_file = self.image_files[self.current_index]
@@ -14293,6 +14335,7 @@ class AppController(
         if self._is_raw_development_in_flight(image_file, RAW_DEVELOP_SCENE):
             return
         if not self._develop_raw_backend(kind=RAW_DEVELOP_SCENE):
+            self._raw_develop_refused_key = self._pending_raw_switch_key
             self._pending_raw_switch_key = None
 
     @staticmethod
@@ -14339,8 +14382,9 @@ class AppController(
             else self.get_active_edit_path(index)
         )
         if active_path.suffix.lower() in RAW_EXTENSIONS:
-            # RAW mode without a develop yet: develop it, then load.
-            self._request_scene_develop_for_current_image()
+            # RAW mode without a develop. This also runs for every photo the
+            # user stops on with the compact editor open: never develop here.
+            self._say_raw_needs_develop()
             return False
         load_path, _ = self._active_edit_load_path(active_path)
         original_editor = self.image_editor
@@ -14460,8 +14504,19 @@ class AppController(
         self._editor_load_token += 1
         return self._load_image_for_editing(preview_only=False)
 
+    @Slot(result=bool)
+    def open_image_for_editing(self):
+        """load_image_for_editing for the user opening the editor on a photo:
+        a RAW without a JPG is developed first when it has no develop."""
+        self._editor_load_token += 1
+        return self._load_image_for_editing(preview_only=False, develop_raw=True)
+
     def _load_image_for_editing(
-        self, *, preview_only: bool, prepared_editor: Optional[ImageEditor] = None
+        self,
+        *,
+        preview_only: bool,
+        prepared_editor: Optional[ImageEditor] = None,
+        develop_raw: bool = False,
     ):
         """Load the currently viewed image into the editor.
 
@@ -14494,8 +14549,10 @@ class AppController(
             else:
                 active_path = self.get_active_edit_path(self.current_index)
             if active_path.suffix.lower() in RAW_EXTENSIONS:
-                # As in load_image_for_editing_preview: develop it first.
-                self._request_scene_develop_for_current_image()
+                if develop_raw:
+                    self._request_scene_develop_for_current_image()
+                else:
+                    self._say_raw_needs_develop()
                 return False
             load_path, _edit_state = self._active_edit_load_path(active_path)
             filepath = str(active_path)
@@ -16155,7 +16212,7 @@ class AppController(
         else:
             self.ui_state.isEditorExpanded = False
             self.ui_state.isEditorOpen = True
-            self.load_image_for_editing()
+            self.open_image_for_editing()
 
     @Slot()
     def toggle_histogram(self):

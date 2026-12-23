@@ -715,15 +715,21 @@ def sanitize_exif_orientation(exif_bytes: bytes | None) -> bytes | None:
         return None
 
 
-def create_backup_file(original_path: Path) -> Optional[Path]:
+def create_backup_file(
+    original_path: Path, *, source: Optional[Path] = None
+) -> Optional[Path]:
     """
     Creates a backup of the original file with naming pattern:
     filename-backup.jpg, filename-backup2.jpg, etc.
 
+    source: an earlier copy of the file to back up in its place.
+
     Returns:
         Path to the backup file on success, None on failure.
     """
-    if not original_path.exists():
+    if source is None:
+        source = original_path
+    if not source.exists():
         return None
 
     # Extract base name without any existing -backup suffix
@@ -752,11 +758,11 @@ def create_backup_file(original_path: Path) -> Optional[Path]:
         break
 
     try:
-        with dst, open(original_path, "rb") as src:
+        with dst, open(source, "rb") as src:
             shutil.copyfileobj(src, dst, 1024 * 1024)
             dst.flush()
             os.fsync(dst.fileno())
-        shutil.copystat(original_path, backup_path)
+        shutil.copystat(source, backup_path)
         fsync_directory(backup_path.parent)
         return backup_path
     except OSError as e:
