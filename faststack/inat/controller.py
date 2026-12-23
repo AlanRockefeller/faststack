@@ -680,6 +680,11 @@ class INatUploadController(QObject):
         return get_app_data_dir() / "map_tiles"
 
     def shutdown(self) -> None:
+        # A running timer must not outlive this object: Qt on Windows would
+        # deliver its event to freed memory if Python then drops the object on
+        # a worker thread.
+        for timer in (self._thumb_refresh, self._rematch_timer, self._token_timer):
+            timer.stop()
         self._cancel_upload.set()
         self._cancel_identify.set()
         self._codex_cancel.cancel()
