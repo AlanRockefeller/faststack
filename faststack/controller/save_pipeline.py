@@ -1686,6 +1686,13 @@ class SavePipelineMixin:
         if not save_result.get("success"):
             if same_photo_session and save_revision is not None:
                 self._mark_current_live_edit_session_save_failed(int(save_revision))
+                if (
+                    self._viewing_stack_version()
+                    and self._is_current_live_edit_session_dirty(of_photo=True)
+                ):
+                    # The photo has unsaved edits again: show it, so that
+                    # Ctrl+S and moving on save them.
+                    self.show_stack_version("")
             error_msg = save_result.get("error", "Save failed")
             request = save_result.get("request")
             target = save_result.get("target")

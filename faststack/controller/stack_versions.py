@@ -800,6 +800,13 @@ class StackVersionsMixin:
         if not info:
             return message
         photo = Path(data["saved_path"])
+        folder = Path(info["manifest"]["folder"])
+        # A set made since the pick stays; it is waiting for a choice.
+        newer = info["key"] in self._stack_version_sets
+        # Another window's start can have cleaned up a picked set by now.
+        kept = stack_versions.read_manifest(folder) is not None
+        if not newer and not kept:
+            message = "Undid the stack version. The other versions are gone."
         if info["scene_installed"]:
             developed = photo.with_name(f"{photo.stem}-developed.jpg")
             if developed.exists():
@@ -809,8 +816,9 @@ class StackVersionsMixin:
             scene = raw_scene.scene_path_for(photo)
             try:
                 scene.unlink(missing_ok=True)
-            except OSError:
+            except OSError as exc:
                 log.warning("Could not remove %s", scene, exc_info=True)
+                message += f" Its 16-bit file {scene.name} could not be removed: {exc}"
         mode = "jpeg"
         if info["scene_backup"]:
             scene_backup = Path(info["scene_backup"])
@@ -830,10 +838,7 @@ class StackVersionsMixin:
         meta = sidecar.get_metadata(photo)
         meta.restacked, meta.restacked_date = info["restacked"]
         self._persist_sidecar(sidecar)
-        folder = Path(info["manifest"]["folder"])
-        # A set made since the pick stays; it is waiting for a choice.
-        newer = info["key"] in self._stack_version_sets
-        if not newer and stack_versions.read_manifest(folder) is not None:
+        if not newer and kept:
             manifest = {k: v for k, v in info["manifest"].items() if k != "picked"}
             try:
                 stack_versions.write_manifest(folder, manifest)

@@ -65,6 +65,10 @@ def make_private_dir(path: Path) -> None:
         try:
             path.chmod(0o700)
         except OSError as exc:
+            # Someone else's folder (made in advance in a shared place) must
+            # not get the copies. On one's own, some drives have no modes.
+            if path.stat().st_uid != os.getuid():
+                raise
             log.warning("Could not make %s private: %s", path, exc)
 
 

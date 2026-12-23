@@ -243,8 +243,10 @@ class ImageEditorHandoffMixin:
                 if backup_path is None:
                     backup_path = state.original.copy
                     self.update_status_message(
-                        f"Could not write a backup beside {state.jpg_path.name}; "
-                        "Ctrl+Z still restores it."
+                        f"Could not write a backup beside {state.jpg_path.name}. "
+                        "Ctrl+Z restores it once its folder can be written; "
+                        f"until then the original is {backup_path}.",
+                        timeout=10000,
                     )
                 else:
                     self._index_rescan_needed = True  # for its backup badge

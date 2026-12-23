@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+from faststack.io.indexer import JPG_EXTENSIONS as LISTED_JPG_EXTENSIONS
 from faststack.io.utils import scandir_unique
 from faststack.io.variants import (
     build_variant_map,
@@ -75,7 +76,7 @@ _PERSISTED_FILENAME = "folder_stats_cache.json"
 # Bump when the meaning of a stored value changes, so results computed the
 # old way are recomputed. 2: counts exclude entries whose file is gone.
 # 3: a photo's developed JPG and backups are not counted as further images.
-_PERSISTED_VERSION = 3
+_PERSISTED_VERSION = 4
 _PERSIST_DELAY_SECONDS = 2.0
 # abspath -> {"json": mtime_ns, "dir": mtime_ns, "stats": dict or None}.
 # None until first use; guarded by _cache_lock.
@@ -357,7 +358,13 @@ def _hidden_variant_names(folder_path: Path, jpg_files: list) -> set:
     """Lowercased names of the developed JPGs and backups that the image list
     leaves out. RAW mode keeps its recipe in the developed JPG's entry; the
     photo is one image, counted by its own entry."""
-    stems = {name: parse_variant_stem(os.path.splitext(name)[0]) for name in jpg_files}
+    # Only what the image list groups: not the TIFFs and PNGs counted here too.
+    stems = {
+        name: parse_variant_stem(stem)
+        for name in jpg_files
+        for stem, suffix in (os.path.splitext(name),)
+        if suffix.lower() in LISTED_JPG_EXTENSIONS
+    }
     with_variants = {
         photo_stem.casefold()
         for photo_stem, is_developed, backup_number in stems.values()

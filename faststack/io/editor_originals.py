@@ -158,6 +158,13 @@ def _is_unchanged(held: HeldOriginal) -> bool:
     return filecmp.cmp(held.copy, held.jpg, shallow=False)
 
 
+def _has_same_content(held: HeldOriginal) -> bool:
+    """Compare every byte. filecmp remembers results by size and time, which is
+    what an editor may have left the same."""
+    filecmp.clear_cache()
+    return filecmp.cmp(held.copy, held.jpg, shallow=False)
+
+
 def _drive_is_connected(held: HeldOriginal) -> bool:
     """Whether the JPG's folder is there, on the drive the JPG was on: the
     mount point of a drive that is not connected can be a folder too."""
@@ -173,7 +180,7 @@ def find(jpg: Path) -> Optional[HeldOriginal]:
     with _lock:
         for held in _load_all():
             try:
-                if _path_key(held.jpg) == key and _is_unchanged(held):
+                if _path_key(held.jpg) == key and _has_same_content(held):
                     return held
             except OSError:
                 continue
@@ -247,7 +254,7 @@ def settle(folder: Optional[Path] = None, *, skip: Collection[Path] = ()) -> int
                     # Before the copy goes for good, look at the content: an
                     # editor could keep both the size and the time.
                     not old
-                    or filecmp.cmp(held.copy, held.jpg, shallow=False)
+                    or _has_same_content(held)
                 ):
                     if old:
                         drop(held)
