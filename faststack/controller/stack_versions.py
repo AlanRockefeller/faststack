@@ -72,6 +72,17 @@ class StackRun:
     failed: list[str] = field(default_factory=list)
 
 
+def _free_scene_backup_path(scene: Path) -> Path:
+    """<stem>-linear-backup.tif, -backup2, ... : the first name not in use."""
+    number = 1
+    while True:
+        suffix = "" if number == 1 else str(number)
+        path = scene.with_name(f"{scene.stem}-backup{suffix}{scene.suffix}")
+        if not path.exists():
+            return path
+        number += 1
+
+
 class StackVersionsMixin:
     """Improve Stack and the version picker."""
 
@@ -613,6 +624,11 @@ class StackVersionsMixin:
             return "FastStack is closing."
         if payload["directory_key"] != self._key(self.image_dir):
             return "another folder was opened."
+        # "Discard all" works while the files are being copied, and has told
+        # the user that the photo stays as it is.
+        active = self._stack_version_sets.get(key)
+        if active is None or active["folder"] != payload["manifest"]["folder"]:
+            return f"the versions of {photo.name} were discarded."
         if self._file_state_fingerprint(photo) != payload["fingerprint"]:
             return f"{photo.name} changed meanwhile."
         if self._raw_awb_target_busy(photo, key):
@@ -629,10 +645,27 @@ class StackVersionsMixin:
             return f"could not back up {photo.name}."
         scene_target = raw_scene.scene_path_for(photo)
         self._suppress_watcher_paths(photo, backup, scene_target)
+        # An earlier pick's 16-bit file is set aside, as the JPG is: undo
+        # brings back both. RAW mode must never show another version than the
+        # JPG does, so it goes first and nothing is changed if it cannot.
+        scene_backup: Optional[Path] = None
+        if payload["scene_is_ours"] and scene_target.exists():
+            scene_backup = _free_scene_backup_path(scene_target)
+            try:
+                scene_target.rename(scene_backup)
+            except OSError as exc:
+                backup.unlink(missing_ok=True)
+                log.exception("Could not set %s aside", scene_target)
+                return f"could not set {scene_target.name} aside: {exc}"
         try:
             _safe_replace(payload["jpg"], photo)
         except OSError as exc:
             backup.unlink(missing_ok=True)
+            if scene_backup is not None:
+                try:
+                    scene_backup.rename(scene_target)
+                except OSError:
+                    log.exception("Could not put %s back", scene_target)
             log.exception("Could not replace %s", photo)
             return f"could not replace {photo.name}: {exc}"
         try:
@@ -641,15 +674,11 @@ class StackVersionsMixin:
         except OSError:
             log.warning("Could not restore timestamps on %s", photo)
 
-        # RAW mode must never show another version than the JPG does.
         scene_installed = False
-        if payload["scene_is_ours"]:
+        if payload.get("scene") is not None:
             try:
-                if payload.get("scene") is not None:
-                    _safe_replace(payload["scene"], scene_target)
-                    scene_installed = True
-                else:
-                    scene_target.unlink(missing_ok=True)
+                _safe_replace(payload["scene"], scene_target)
+                scene_installed = True
             except OSError as exc:
                 log.exception("Could not update %s", scene_target)
                 self.update_status_message(f"16-bit file not updated: {exc}")
@@ -678,6 +707,8 @@ class StackVersionsMixin:
             "manifest": payload["manifest"],
             "restacked": restacked_before,
             "scene_installed": scene_installed,
+            "scene_backup": str(scene_backup) if scene_backup else None,
+            "mode": self._edit_source_mode_by_key.get(key),
         }
         self.undo_history.append((STACK_VERSION_ACTION, undo, time.time()))
         self._log_stack_pick(photo, payload["manifest"], entry["id"])
@@ -736,7 +767,21 @@ class StackVersionsMixin:
                 scene.unlink(missing_ok=True)
             except OSError:
                 log.warning("Could not remove %s", scene, exc_info=True)
-        self._use_edit_mode_for_stack(photo, "jpeg")
+        mode = "jpeg"
+        if info["scene_backup"]:
+            scene_backup = Path(info["scene_backup"])
+            scene = raw_scene.scene_path_for(photo)
+            try:
+                # Not over a develop made since, nor over one that could not
+                # be removed above.
+                if scene.exists():
+                    raise FileExistsError(f"{scene.name} is in the way")
+                scene_backup.rename(scene)
+                mode = info["mode"] or "raw"
+            except OSError as exc:
+                log.warning("Could not restore %s", scene, exc_info=True)
+                message += f" Its 16-bit file is still {scene_backup.name}: {exc}"
+        self._use_edit_mode_for_stack(photo, mode)
         sidecar = data.get("sidecar") or self.sidecar
         meta = sidecar.get_metadata(photo)
         meta.restacked, meta.restacked_date = info["restacked"]
