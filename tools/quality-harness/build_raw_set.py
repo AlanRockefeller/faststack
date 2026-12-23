@@ -96,10 +96,12 @@ def exposure_and_sharpness(path: Path):
     return float(np.median(grey)), float((grey > 250).mean()), *best
 
 
-def choose(root: Path, count: int, log=print):
-    """The sharpest well-lit single shot of each day, days spread over them all."""
+def choose(root: Path, count: int, log=print, used=frozenset()):
+    """The sharpest well-lit single shot of each day, days spread over them all.
+    used holds the folders of an earlier set, which are left out."""
     per_day = []
     folders = [root, *sorted(p for p in root.iterdir() if p.is_dir())]
+    folders = [p for p in folders if p not in used]
     # Golden-ratio steps: however many days are needed, they are spread out.
     order = sorted(range(len(folders)), key=lambda i: i * 0.6180339887 % 1)
     pool = ThreadPoolExecutor(min(8, os.cpu_count() or 1))
@@ -469,6 +471,11 @@ def main() -> None:
         type=Path,
         help="keep the full-size versions here, and use them again if they exist",
     )
+    ap.add_argument(
+        "--not-from",
+        type=Path,
+        help="the --renders folder of an earlier set: take no photos of its days",
+    )
     ap.add_argument("--drive", type=Path, help=argparse.SUPPRESS)
     ap.add_argument("--raw-mode", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -489,7 +496,11 @@ def main() -> None:
     if not args.photos or not args.photos.is_dir():
         ap.error("--photos must be a folder")
     print("choosing photos ...")
-    picks = choose(args.photos, args.count)
+    used = frozenset()
+    if args.not_from:
+        earlier = json.loads((args.not_from / "picks.json").read_text("utf-8"))
+        used = frozenset(Path(jpg).parent for _d, jpg, _r, _x, _y in earlier)
+    picks = choose(args.photos, args.count, used=used)
     if not picks:
         raise SystemExit("no well-lit single shots with a RAW found")
     with tempfile.TemporaryDirectory(prefix="work-", dir=args.out) as tmp:

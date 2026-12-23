@@ -298,7 +298,7 @@ def fit_camera_look(
         cv2.resize(camera, size, interpolation=cv2.INTER_AREA).astype(np.float32) / 255
     )
     fit = fit_look(small_scene, small_camera, source="jpg")
-    linear *= np.asarray(fit.gains, dtype=np.float32) * np.float32(fit.scale)
+    fit.bake(linear)
     return linear, fit.look, {"blocks": fit.blocks, "error": fit.error}
 
 

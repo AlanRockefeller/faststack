@@ -13692,7 +13692,7 @@ class AppController(
                     rt_exe, raw_path, jpg_path, user_args, config.get
                 )
                 scene_profile = raw_scene.write_profile(
-                    raw_scene.SCENE_PROFILE, scene_path.parent
+                    raw_scene.scene_profile(raw_path), scene_path.parent
                 )
                 profiles.append(scene_profile)
                 # Output options last so user arguments cannot turn the

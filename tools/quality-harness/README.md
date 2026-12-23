@@ -51,6 +51,8 @@ flip, Enter picks the version on screen, and "Copy results" is at the end.
 `--screen` is the monitor's real pixels and `--scale` its display scaling. With
 `--renders` the full-size versions are kept (about 0.9 GB), so the same command
 with another `--screen` rebuilds the page for another monitor in about a minute.
+`--not-from` an earlier set's renders folder takes photos of other days, to test a
+change on photos it was not tuned on.
 Pairs whose two versions do not line up are left out and listed: on
 wide-angle lenses the camera corrects distortion that the RAW develop does not,
 and a picture that bends when flipped gives the RAW away.
