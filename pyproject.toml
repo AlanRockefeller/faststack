@@ -35,6 +35,8 @@ dependencies = [
     "tifffile>=2025.5.10,<2027.0",
     # OS keyring for the iNaturalist / MycoMap Vision credentials.
     "keyring>=25.0,<26.0",
+    # Windows has no time zone database of its own for zoneinfo to read.
+    "tzdata; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
@@ -47,6 +49,8 @@ dev = [
 ]
 bundle = [
     "pyinstaller>=6.15,<7.0",
+    # CA certificates for the packaged builds (packaging/rthook_certificates.py).
+    "certifi",
 ]
 
 [project.scripts]

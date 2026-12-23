@@ -9,7 +9,9 @@ import sys
 import tomllib
 from pathlib import Path
 
+import certifi
 from PyInstaller.utils.hooks import collect_data_files, copy_metadata
+from turbojpeg import TurboJPEG
 
 
 ROOT = Path(SPECPATH).parent
@@ -47,6 +49,13 @@ datas = [
     # Help > View Changelog uses the same local-first lookup and must keep
     # working in offline frozen builds.
     (required_data_file(ROOT / "ChangeLog.md"), "faststack"),
+    # CA certificates for HTTPS; rthook_certificates.py points OpenSSL at them.
+    (required_data_file(certifi.where()), "certifi"),
+    # libjpeg-turbo's licence has to accompany the library bundled below.
+    (
+        required_data_file(ROOT / "packaging" / "licenses" / "libjpeg-turbo.txt"),
+        "licenses",
+    ),
 ]
 # Ship faststack's own dist-info so importlib.metadata.version("faststack")
 # resolves inside the frozen build. Without it the updater cannot tell which
@@ -89,6 +98,9 @@ datas += collect_data_files(
     ],
 )
 
+# Without the native TurboJPEG library FastStack still runs, but decodes with
+# Pillow, which is much slower in large folders. Users should not have to
+# install it themselves, so a build without it is an error.
 binaries = []
 for candidate in (
     os.environ.get("FASTSTACK_TURBOJPEG_LIB"),
@@ -98,13 +110,22 @@ for candidate in (
     "/opt/homebrew/opt/jpeg-turbo/lib/libturbojpeg.dylib",
     "/usr/local/opt/jpeg-turbo/lib/libturbojpeg.dylib",
     "/usr/lib/x86_64-linux-gnu/libturbojpeg.so.0",
+    "/usr/lib64/libturbojpeg.so.0",
     "/usr/lib/libturbojpeg.so.0",
 ):
     if candidate:
         binary = existing_binary(candidate)
         if binary is not None:
+            # Raises if the library cannot be loaded (wrong architecture, ...).
+            TurboJPEG(binary[0])
+            print(f"[faststack] bundling TurboJPEG from {binary[0]}")
             binaries.append(binary)
             break
+else:
+    raise RuntimeError(
+        "The TurboJPEG library was not found; install libjpeg-turbo or set "
+        "FASTSTACK_TURBOJPEG_LIB to the full path of the library."
+    )
 
 # ---------------------------------------------------------------------------
 # Bundle pruning
@@ -272,7 +293,7 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=[str(ROOT / "packaging" / "rthook_certificates.py")],
     excludes=EXCLUDED_MODULES,
     noarchive=False,
     optimize=0,

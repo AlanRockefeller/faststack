@@ -155,7 +155,7 @@ python -m faststack.app [options] [image_dir]
 
 ### Windows Performance Note
 
-On Windows, `PyTurboJPEG` also needs the native `libjpeg-turbo` library (`turbojpeg.dll`).
+The Windows download includes everything it needs. When FastStack is installed from source, `PyTurboJPEG` also needs the native `libjpeg-turbo` library (`turbojpeg.dll`).
 
 - If `turbojpeg.dll` is installed, FastStack uses it automatically for faster JPEG decode and thumbnail generation.
 - If it is missing, FastStack still runs, but falls back to Pillow and may feel slower on large folders.
