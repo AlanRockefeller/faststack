@@ -18,6 +18,7 @@ log = logging.getLogger(__name__)
 
 BASE_URL = "https://vision.mycomap.org/api/v1"
 MAX_PHOTOS = 10
+MAX_LIFE_PHOTOS = 5  # /identify/life takes fewer
 
 
 @dataclass
@@ -28,6 +29,9 @@ class Candidate:
     score: Optional[float]
     confident: bool
     reference_records: Optional[int] = None
+    common_name: str = ""
+    taxon_id: Optional[int] = None  # iNaturalist's, when the service gives it
+    from_inat: bool = False  # iNaturalist's computer vision suggests it, not MycoMap
 
     @property
     def confidence_pct(self) -> int:
@@ -101,6 +105,20 @@ class VisionResult:
     per_photo: list[PerPhoto] = field(default_factory=list)
     # Keys of the photos sent, in the order Vision indexes them (set by the caller).
     photo_keys: list[str] = field(default_factory=list)
+    # From /identify/life: general names of plants, animals and so on, not
+    # MycoMap's DNA-trained model. It states no percentages.
+    life: bool = False
+    # Names iNaturalist's computer vision is confident of and the life answer
+    # doesn't give, and a line on what it said. Never filled in by themselves.
+    inat_names: list[Candidate] = field(default_factory=list)
+    inat_note: str = ""
+
+    @property
+    def not_a_fungus(self) -> bool:
+        """The fungus model says these photos are for /identify/life."""
+        return not self.life and (
+            self.gate_verdict == "not_fungus" or bool(self.raw.get("other_life"))
+        )
 
     @property
     def top_genus(self) -> Optional[str]:
@@ -152,6 +170,10 @@ class VisionResult:
         else the best genus."""
         if self.answer_name:
             return self.answer_name
+        if self.life:
+            # Unsure: the likely genus. The species listed are only the
+            # closest names, below what the photos support.
+            return self.genus[0].name if self.genus else ""
         if self.species:
             return self.species[0].name
         if self.genus:
@@ -164,6 +186,8 @@ class VisionResult:
     def suggested_rank(self) -> str:
         if self.answer_rank:
             return self.answer_rank
+        if self.life:
+            return "genus" if self.genus else ""
         if self.species:
             return "species"
         if self.genus:
@@ -173,8 +197,13 @@ class VisionResult:
         return ""
 
     def choices(self) -> list[Candidate]:
-        """Every candidate, species first, for the pick list."""
-        return list(self.species) + list(self.genus) + list(self.family)
+        """Every candidate, species first, for the pick list; iNaturalist's last."""
+        return (
+            list(self.species)
+            + list(self.genus)
+            + list(self.family)
+            + list(self.inat_names)
+        )
 
 
 @dataclass
@@ -245,6 +274,37 @@ class MycoMapVisionClient:
             timeout=300,
         )
         return parse_result(data if isinstance(data, dict) else {})
+
+    def identify_life(
+        self,
+        photos: Sequence[tuple[str, bytes]],
+        *,
+        client_ref: Optional[str] = None,
+    ) -> VisionResult:
+        """Names for anything living that is not a fungus (docs/life.md).
+
+        Takes no coordinates or date. Asks for iNaturalist's second opinion
+        too: MycoMap sends up to three of the photos to iNaturalist's computer
+        vision with the iNaturalist account linked to the key owner's MycoMap
+        account.
+        """
+        if not photos:
+            raise ValueError("identify_life() needs at least one photo")
+        fields: dict[str, Any] = {"second_opinion": "true"}
+        if client_ref:
+            fields["client_ref"] = client_ref[:64]
+        files = [
+            ("photos", (name, data, "image/jpeg"))
+            for name, data in list(photos)[:MAX_LIFE_PHOTOS]
+        ]
+        data = self._http.request(
+            "POST",
+            f"{self._base}/identify/life",
+            headers=self._headers(),
+            multipart=(fields, files),
+            timeout=300,
+        )
+        return parse_life_result(data if isinstance(data, dict) else {})
 
 
 def parse_usage(data: dict[str, Any]) -> Usage:
@@ -317,6 +377,110 @@ def parse_result(data: dict[str, Any]) -> VisionResult:
     )
 
 
+def _life_candidate(row: Any, rank: str, confident: bool) -> Optional[Candidate]:
+    if not isinstance(row, dict) or not row.get("name"):
+        return None
+    try:
+        taxon_id = int(row["inat_taxon_id"]) or None
+    except (KeyError, TypeError, ValueError):
+        taxon_id = None
+    return Candidate(
+        rank=rank,
+        name=inat_taxon_name(str(row["name"])),
+        confidence=None,
+        score=None,
+        confident=confident,
+        common_name=str(row.get("common_name") or ""),
+        taxon_id=taxon_id,
+    )
+
+
+def _second_opinion(data: dict[str, Any]) -> tuple[list[Candidate], str]:
+    """iNaturalist's (names the life answer lacks, line for the card)."""
+    said = data.get("second_opinion")
+    if not isinstance(said, dict):
+        return [], ""  # nobody was asked
+    if said.get("status") == "not_connected":
+        return [], (
+            "iNaturalist's second opinion needs your iNaturalist account "
+            "connected on mycomap.org."
+        )
+    if said.get("status") != "ok":
+        return [], "iNaturalist's second opinion was not available."
+    names: list[Candidate] = []
+    rows = said.get("names")
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        c = _life_candidate(row, str(row.get("rank") or ""), False)
+        if c is None:
+            continue
+        c.from_inat = True
+        score = _float(row.get("score"))
+        c.confidence = score / 100 if score is not None else None
+        names.append(c)
+    if names:
+        listed = ", ".join(
+            c.name + (f" ({c.confidence_pct}%)" if c.confidence is not None else "")
+            for c in names
+        )
+        return names, f"iNaturalist suggests: {listed}"
+    if said.get("agrees_on") in ("species", "genus"):
+        return [], f"iNaturalist agrees on the {said['agrees_on']}."
+    return [], "iNaturalist isn't sure either way."
+
+
+def parse_life_result(data: dict[str, Any]) -> VisionResult:
+    """An /identify/life answer in the shape the cards show."""
+    row = data.get("answer") if isinstance(data.get("answer"), dict) else {}
+    answer = _life_candidate(row, str(row.get("rank") or ""), True)
+    likely = data.get("likely_genus")
+    likely = likely if isinstance(likely, dict) else {}
+    genus = _life_candidate(likely, "genus", bool(likely.get("sure")))
+    rows = data.get("suggestions")
+    species = [
+        c
+        for c in (
+            _life_candidate(r, "species", False)
+            for r in (rows if isinstance(rows, list) else [])
+        )
+        if c is not None
+    ]
+    higher: list[Candidate] = []
+    if answer is not None:
+        if answer.rank == "species":
+            species = [answer] + [c for c in species if c.name != answer.name]
+        elif answer.rank == "genus":
+            genus = answer
+        else:
+            higher = [answer]
+    model = data.get("model") if isinstance(data.get("model"), dict) else {}
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    inat_names, inat_note = _second_opinion(data)
+    return VisionResult(
+        answer_rank=answer.rank if answer else None,
+        answer_name=answer.name if answer else None,
+        answer_confidence=None,
+        species=species,
+        genus=[genus] if genus else [],
+        family=higher,  # family, or whatever higher rank it was sure of
+        # The server's own hint is written for API callers.
+        gate_message=(
+            "This looks like a fungus. Use Identify to compare it with "
+            "DNA-verified fungi."
+            if data.get("hint")
+            else None
+        ),
+        model_version=str(model.get("name") or ""),
+        photos_scored=int(data.get("photos") or 0),
+        usage=usage,
+        raw=data,
+        life=True,
+        inat_names=inat_names,
+        inat_note=inat_note,
+    )
+
+
 def _per_photo(rows: Any) -> list[PerPhoto]:
     out: list[PerPhoto] = []
     if not isinstance(rows, list):
@@ -360,6 +524,8 @@ def _per_photo(rows: Any) -> list[PerPhoto]:
 
 def describe_error(exc: ApiError) -> str:
     """A sentence for the card."""
+    if exc.status in (404, 405):
+        return "MycoMap Vision doesn't offer this kind of identification right now."
     if exc.status == 401:
         return "MycoMap Vision rejected the API key. Check it in settings."
     if exc.status == 403 and exc.code == "key_inactive":
@@ -370,6 +536,8 @@ def describe_error(exc: ApiError) -> str:
     if exc.status == 429:
         wait = f" Try again in {exc.retry_after}s." if exc.retry_after else ""
         return "MycoMap Vision rate limit hit." + wait
+    if exc.status == 503 and exc.code == "not_served":
+        return "MycoMap Vision can't do this kind of identification right now."
     if exc.status == 503:
         wait = f" (about {exc.retry_after}s)" if exc.retry_after else ""
         return f"MycoMap Vision is busy{wait}; try again shortly."

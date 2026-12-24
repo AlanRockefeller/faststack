@@ -37,7 +37,8 @@ Window {
     readonly property color warnColor: "#ffb74d"
     readonly property color errColor: "#ef5350"
 
-    readonly property bool narrowToolbar: width < 1040 && uploader !== null && uploader.codexAvailable
+    // The toolbar's buttons get shorter labels when the window can't fit them all.
+    readonly property bool narrowToolbar: width < (uploader !== null && uploader.codexAvailable ? 1170 : 1040)
 
     property var controllerRef: typeof controller !== "undefined" ? controller : null
     property var uploader: typeof inatUpload !== "undefined" ? inatUpload : null
@@ -380,7 +381,7 @@ Window {
             Layout.fillWidth: true
             spacing: 8
             Button {
-                // Shorter with the Codex button beside it in a narrow window.
+                // Shorter in a narrow window, with the other buttons beside it.
                 text: dialog.narrowToolbar ? "Identify all with Vision" : "Identify all with MycoMap Vision"
                 enabled: dialog.uploader && !dialog.uploader.busy && dialog.uploader.cardCount > 0
                 onClicked: dialog.uploader.identifyAll()
@@ -392,6 +393,14 @@ Window {
                 onClicked: dialog.uploader.identifyAllWithCodex()
                 ToolTip.visible: hovered
                 ToolTip.text: "Send each card's photos, date, rough location and notes to your signed-in Codex CLI (two at a time). Cards Codex already identified are skipped."
+            }
+            Button {
+                objectName: "identifyAllLifeButton"
+                text: dialog.narrowToolbar ? "ID all life" : "Identify all other life"
+                enabled: dialog.uploader && !dialog.uploader.busy && dialog.uploader.cardCount > 0
+                onClicked: dialog.uploader.identifyAllLife()
+                ToolTip.visible: hovered
+                ToolTip.text: "For plants, animals and anything else that is not a fungus: name every card that has no answer yet, or that MycoMap Vision said is not a fungus. Uses your MycoMap Vision key."
             }
             Button {
                 text: dialog.uploader && dialog.uploader.selectedCount > 1
@@ -1958,6 +1967,15 @@ Window {
                                   ? "Codex: " + card.model.codexName + ". Open the chat to ask follow-up questions, refine the ID, or apply its name or reasoning."
                                   : "Identify this card with your signed-in Codex CLI. Its name is filled in when Codex answers."
                 }
+                Button {
+                    objectName: "identifyLifeButton"
+                    visible: card.status !== "uploading" && card.status !== "uploaded" && !card.attached
+                    enabled: card.status !== "identifying"
+                    text: "ID other life"
+                    onClicked: dialog.uploader.identifyCardLife(card.cardId)
+                    ToolTip.visible: hovered
+                    ToolTip.text: "Not a fungus? Name a plant, animal or other living thing from up to 5 photos, with your MycoMap Vision key. The list covers species recorded in the US and Canada; no location is sent. MycoMap also sends up to 3 of the photos to iNaturalist's computer vision for a second opinion, using the iNaturalist account linked to your MycoMap account."
+                }
                 // Take this card out of the upload and the batch (asks first).
                 ToolButton {
                     id: removeCardButton
@@ -2544,6 +2562,17 @@ Window {
                 }
             }
 
+            // iNaturalist's second opinion on a life identification
+            Text {
+                Layout.fillWidth: true
+                visible: text !== "" && card.status === "identified"
+                text: card.model.inatOpinion
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                font.pixelSize: 12
+                color: dialog.mutedText
+            }
+
             // Vision choices
             Flow {
                 Layout.fillWidth: true
@@ -2564,7 +2593,9 @@ Window {
                         Text {
                             id: chipText
                             anchors.centerIn: parent
-                            text: chip.modelData.name + "  " + chip.modelData.confidencePct + "%"
+                            text: (chip.modelData.fromInat ? "iNat: " : "") + chip.modelData.name
+                                  + (chip.modelData.confidencePct >= 0 ? "  " + chip.modelData.confidencePct + "%" : "")
+                                  + (chip.modelData.commonName ? "  · " + chip.modelData.commonName : "")
                                   + (chip.modelData.rank !== "species" ? "  (" + chip.modelData.rank + ")" : "")
                             color: "white"
                             font.pixelSize: 12
