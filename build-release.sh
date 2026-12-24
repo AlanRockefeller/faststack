@@ -149,6 +149,9 @@ target_file_contains .github/workflows/build-executables.yml 'tools/release_note
   || die "target build workflow must build release notes from ChangeLog.md"
 target_file_contains tools/release_notes.py 'def render_release_notes' \
   || die "target tools/release_notes.py is missing the release-notes builder"
+# The update notice and the release page show these.
+show_target_file WhatsNew.md | grep -Eq "^## ${version//./\\.}( |$)" \
+  || die "target WhatsNew.md has no '## $version' section; add the version's highlights"
 
 remote_url="$(git remote get-url origin)"
 repo_slug="$(printf '%s\n' "$remote_url" \

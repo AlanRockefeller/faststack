@@ -1,0 +1,50 @@
+# What's New
+
+<!--
+The short version of ChangeLog.md. FastStack shows it when an update is
+available: every version newer than the one installed.
+
+For each version: at most 9 lines, about 100 characters each, most interesting
+first, in plain words, without Markdown. Only what someone would update for;
+everything else goes in ChangeLog.md alone. Rename "Unreleased" to the version
+number at release time (build-release.sh checks for it).
+-->
+
+The highlights of each version. Every change is listed in the
+[full changelog](ChangeLog.md).
+
+## Unreleased
+
+- Improve Stack: redo an in-camera focus stack several ways and pick the best result.
+- RAW editing now starts out looking like the camera's JPG, and rescues much more highlight detail.
+- Darken or calm just the background: the new Bkgd button selects it for you.
+- White balance: Pick a grey spot in the photo, or press W to redo a badly off photo from its RAW.
+- Ctrl+Shift+C copies the photo itself, ready to paste into a chat, email or editor.
+- iNaturalist upload: identify with Codex, fill in missing locations, leave photos out.
+- Saving from Photoshop or another editor now keeps a backup of your original.
+- Windows: photos load faster, with nothing extra to install.
+- New: a Linux download, and a short tour of FastStack (Help > Take the Tour).
+
+## 1.7.0 (2026-11-18)
+
+- iNaturalist upload: turn a batch of photos into observations, with ID suggestions and a map.
+- Dodge & burn brush (Shift+D): paint exposure, contrast or color onto part of a photo.
+- Stack brush: paint a cleaner frame back into an in-camera focus stack.
+- Halo brush: paint over the halos that focus stacking leaves, and the background is rebuilt.
+- Much better Highlights slider: brings detail back instead of just dimming.
+- Smoother zooming, faster browsing and faster saving.
+- Swap Mouse Buttons setting, for panning with the other button.
+- Linux: photos on NTFS drives no longer show up twice.
+
+## 1.6.9 (2026-09-12)
+
+- Brightness and Contrast are gentler on very bright and very dark detail.
+- Photos you already edited keep their look.
+
+## 1.6.8 (2026-08-10)
+
+- Auto levels (L) no longer washes out photos with dark backgrounds.
+- Edits look sharp right away instead of blurry for half a second.
+- Smoother browsing while holding an arrow key, and a faster start.
+- Windows: menus and text no longer turn tiny after the computer sleeps.
+- Update notices are a small bar instead of a pop-up window.
