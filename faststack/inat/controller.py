@@ -80,6 +80,8 @@ from faststack.inat.matching import (
 )
 from faststack.inat.inat_client import describe_error as describe_inat_error
 from faststack.inat.mycomap_vision import (
+    MAX_LIFE_PHOTOS,
+    MAX_PHOTOS,
     MycoMapVisionClient,
     VisionResult,
     client_ref_for,
@@ -125,7 +127,7 @@ def retry_delay_seconds(exc: ApiError) -> Optional[float]:
     """How long to wait before repeating a refused Vision call; None = don't."""
     if exc.status == 429 and exc.code != "quota_exceeded":
         default = 15.0
-    elif exc.status == 503:
+    elif exc.status == 503 and exc.code != "not_served":
         default = 10.0
     else:
         return None
@@ -291,6 +293,7 @@ class CardModel(QAbstractListModel):
         "taxonLabel",
         "hints",
         "gateMessage",
+        "inatOpinion",
         "geoprivacy",
         "description",
         "obsUrl",
@@ -1587,6 +1590,12 @@ class INatUploadController(QObject):
 
     @staticmethod
     def _vision_status_text(result: VisionResult) -> str:
+        if result.life:
+            if result.answer_name:
+                return f"Life ID: {result.answer_name} ({result.answer_rank})"
+            if result.suggested_name:
+                return f"Life ID: maybe {result.suggested_name} (not certain)"
+            return "Life ID had no suggestion."
         if result.answer_name:
             pct = int((result.answer_confidence or 0) * 100)
             return f"Vision: {result.answer_name} ({pct}% at {result.answer_rank})"
@@ -1670,7 +1679,10 @@ class INatUploadController(QObject):
                 {
                     "name": c.name,
                     "rank": c.rank,
-                    "confidencePct": c.confidence_pct,
+                    # -1: the life identification states no percentages.
+                    "confidencePct": -1 if c.confidence is None else c.confidence_pct,
+                    "commonName": c.common_name,
+                    "fromInat": c.from_inat,
                     "confident": c.confident,
                     "records": c.reference_records or 0,
                 }
@@ -1686,6 +1698,8 @@ class INatUploadController(QObject):
             return list(card.vision.hints) if card.vision else []
         if name == "gateMessage":
             return (card.vision.gate_message or "") if card.vision else ""
+        if name == "inatOpinion":
+            return card.vision.inat_note if card.vision else ""
         if name == "geoprivacy":
             return card.geoprivacy
         if name == "description":
@@ -3398,6 +3412,24 @@ class INatUploadController(QObject):
                 self.identifyCard(card.id)
 
     @Slot()
+    def identifyAllLife(self) -> None:  # noqa: N802
+        """Ask for general names of life for every card with no answer yet,
+        and for those Vision said are not fungi (unless the user has since
+        given them a name of their own)."""
+        for card in list(self._model.cards):
+            if card.locked or card.identify_pending or card.attach_to is not None:
+                continue
+            if card.vision is None:
+                wanted = card.status in (STATUS_PENDING, STATUS_ERROR)
+            else:
+                wanted = card.vision.not_a_fungus and card.chosen_name in (
+                    "",
+                    card.vision.suggested_name,
+                )
+            if wanted:
+                self.identifyCardLife(card.id)
+
+    @Slot()
     def cancelIdentify(self) -> None:  # noqa: N802
         """Drop identifications that are queued, waiting or in flight.
 
@@ -3425,6 +3457,16 @@ class INatUploadController(QObject):
 
     @Slot(int)
     def identifyCard(self, card_id: int) -> None:  # noqa: N802
+        """Identify the card as a fungus, with MycoMap Vision."""
+        self._identify_card(card_id, life=False)
+
+    @Slot(int)
+    def identifyCardLife(self, card_id: int) -> None:  # noqa: N802
+        """Name the card's plant, animal or other life. The answer takes the
+        place of a fungus answer on the card, and the other way round."""
+        self._identify_card(card_id, life=True)
+
+    def _identify_card(self, card_id: int, life: bool) -> None:
         card = self._card(card_id)
         if card is None or card.locked:
             return
@@ -3435,13 +3477,17 @@ class INatUploadController(QObject):
             self._model.refresh(card, "status", "statusText")
             return
         card.status = STATUS_IDENTIFYING
-        card.status_text = "Asking MycoMap Vision..."
+        asking = (
+            "Asking for names of other life..." if life else "Asking MycoMap Vision..."
+        )
+        card.status_text = asking
         card.identify_pending = True
         self._model.refresh(card, "status", "statusText")
         self._vision_requests += 1
         self.usageTextChanged.emit()
         token = card.token
         photos = card.group.sorted_photos()
+        sent = photos[: MAX_LIFE_PHOTOS if life else MAX_PHOTOS]
         loc = card.location(float(self.spreadWarningMeters))
         observed, _ = self._observed_at(card, exif_only=True)
         cancel = self._cancel_identify
@@ -3455,21 +3501,28 @@ class INatUploadController(QObject):
                     return
                 payload = [
                     (p.path.name, images.prepare_jpeg(p.path, images.VISION_LONG_EDGE))
-                    for p in photos[:10]
+                    for p in sent
                 ]
                 client = MycoMapVisionClient(key, self._http)
+                ref = client_ref_for([p.path for p in photos])
+
+                def ask() -> VisionResult:
+                    if life:
+                        return client.identify_life(payload, client_ref=ref)
+                    return client.identify(
+                        payload,
+                        latitude=loc.lat if loc else None,
+                        longitude=loc.lon if loc else None,
+                        observed_on=(
+                            observed.strftime("%Y-%m-%d") if observed else None
+                        ),
+                        client_ref=ref,
+                    )
+
                 waited = 0.0
                 while True:
                     try:
-                        result = client.identify(
-                            payload,
-                            latitude=loc.lat if loc else None,
-                            longitude=loc.lon if loc else None,
-                            observed_on=(
-                                observed.strftime("%Y-%m-%d") if observed else None
-                            ),
-                            client_ref=client_ref_for([p.path for p in photos]),
-                        )
+                        result = ask()
                         break
                     except ApiError as exc:
                         # "Too many photos this minute" and "queue full" both
@@ -3496,9 +3549,9 @@ class INatUploadController(QObject):
                             raise
                         waited += delay
                         self._identifyProgress.emit(
-                            card.id, token, run, "Asking MycoMap Vision..."
+                            card.id, token, run, asking
                         )
-                result.photo_keys = [p.key for p in photos[:10]]
+                result.photo_keys = [p.key for p in sent]
                 self._identifyDone.emit(card.id, token, run, result, "")
             except ApiError as exc:
                 self._identifyDone.emit(
@@ -3568,10 +3621,20 @@ class INatUploadController(QObject):
             "choices",
             "hints",
             "gateMessage",
+            "inatOpinion",
             "visionWarning",
             "canSplitByVision",
         )
+        for c in result.choices():
+            if c.taxon_id:
+                # The exact iNat taxon: no lookup, and no mix-up between a
+                # plant and an animal genus of the same name.
+                self._taxon_cache[self._taxon_key(c.name, c.rank)] = Taxon(
+                    id=c.taxon_id, name=c.name, rank=c.rank, common_name=c.common_name
+                )
         if result.suggested_name:
+            if result.life:
+                card.taxon = None  # the same name may have been another kingdom's
             self.setChosenName(card.id, result.suggested_name, result.suggested_rank)
 
     # ------------------------------------------------------------------
@@ -3615,7 +3678,12 @@ class INatUploadController(QObject):
         suggestions: tuple[str, ...] = ()
         if card.vision is not None:
             suggestions = tuple(
-                f"{c.name} ({c.rank}, {c.confidence_pct}%)"
+                (
+                    f"{c.name} ({c.rank}, "
+                    f"{'iNaturalist' if c.from_inat else 'general life model'})"
+                    if card.vision.life
+                    else f"{c.name} ({c.rank}, {c.confidence_pct}%)"
+                )
                 for c in card.vision.choices()[:5]
             )
         return codex.CodexObservation(

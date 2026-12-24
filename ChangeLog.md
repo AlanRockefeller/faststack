@@ -4,6 +4,7 @@ Todo: More testing Linux / Mac. Create Windows .exe. Write better documentation 
 
 ## Unreleased
 
+- iNaturalist upload: identify things that are not fungi. Each card has an "ID other life" button next to "ID with Codex", and the toolbar an "Identify all other life" button, which name plants, animals and other living things through MycoMap Vision's general life service, with the same Vision key. The name is filled in at the finest rank the photos support, and the likely genus and closest species are listed to pick from, without percentages, because the service gives none. "Identify all other life" asks about cards that have no answer yet and those Vision said are not fungi, unless you gave them a name of your own. iNaturalist's computer vision gives a second opinion: the card says whether it agrees, and names it is confident of that the answer lacks are listed to pick from, marked "iNat". For that, MycoMap sends up to 3 of the photos to iNaturalist using the iNaturalist account linked to your MycoMap account. Up to 5 photos per card are sent, without the location. The list covers species recorded in the United States and Canada.
 - Saving an edit says "Image saved" again. It showed a yellow "Image saved; metadata is retained for retry." after nearly every save, although nothing was wrong: the photo's flags and slider settings were still being written in the background. The warning now appears only when writing them failed.
 
 ## 1.7.1 (2026-12-23)
