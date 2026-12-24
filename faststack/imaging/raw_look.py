@@ -8,10 +8,10 @@ look turns it into display light that resembles the camera's JPG, keeping
 everything above display white so Highlights can bring it back.
 
 The look is one tone curve shared by the three channels. The JPG's colour
-balance relative to the develop is a per-channel gain baked into the stored
-develop when it is made, so a neutral grey stays neutral at every brightness
-when white balance or exposure move it along the curve (separate curves per
-channel would tint it).
+balance relative to the develop is a per-channel gain and a small colour
+matrix baked into the stored develop when it is made, so a neutral grey stays
+neutral at every brightness when white balance or exposure move it along the
+curve (separate curves per channel would tint it).
 
 Data:
 - scene: linear light, sRGB primaries, scaled so the look maps 1.0 to
@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence
 
 import numpy as np
@@ -45,6 +45,8 @@ _FIT_KNOTS = 48
 _FIT_MIN_BLOCKS = 200  # fewer usable blocks: gains fade toward the develop's
 _TOP_SLOPE_MIN = 0.5  # log-log slope above the fitted range (keeps headroom)
 _TOP_SLOPE_MAX = 1.0
+_GENTLE_FROM = 0.3  # display light above which a curve may be made gentler
+_GENTLE_SLOPE = 1.2
 
 _LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
 
@@ -241,6 +243,19 @@ class RawLook:
             self.saturation,
         )
 
+    def with_gentle_top(self) -> Optional["RawLook"]:
+        """This look with its log-log slope limited to _GENTLE_SLOPE above
+        display _GENTLE_FROM; None when that changes next to nothing."""
+        lx, ly = np.asarray(self.log2_x), np.log2(np.asarray(self.y))
+        slopes = np.diff(ly) / np.diff(lx)
+        first = int(np.searchsorted(ly, math.log2(_GENTLE_FROM)))
+        slopes[first:] = np.minimum(slopes[first:], _GENTLE_SLOPE)
+        gentle = ly[0] + np.concatenate([[0.0], np.cumsum(slopes * np.diff(lx))])
+        if np.abs(gentle - ly).max() < 0.03:
+            return None
+        y = tuple(float(v) for v in 2.0**gentle)
+        return RawLook(self.log2_x, y, self.top_slope, self.source, self.saturation)
+
     def with_saturation(self, saturation: float) -> "RawLook":
         return RawLook(self.log2_x, self.y, self.top_slope, self.source, saturation)
 
@@ -285,6 +300,15 @@ class LookFit:
     scale: float  # overall factor to bake in (puts the look's white at 1.0)
     blocks: int
     error: Optional[float]  # mean block error (8-bit levels), held-out half
+    # Hues, applied after the gains.
+    matrix: np.ndarray = field(default_factory=lambda: np.eye(3))
+
+    def bake(self, scene: np.ndarray) -> None:
+        """Apply gains, scale and matrix to scene-linear RGB, in place."""
+        scale = np.asarray(self.gains, dtype=np.float64) * self.scale
+        full = (self.matrix * scale[None, :]).astype(np.float32)
+        for top in range(0, scene.shape[0], 512):
+            scene[top : top + 512] = scene[top : top + 512] @ full.T
 
 
 def _blocks(arr: np.ndarray, size: int) -> np.ndarray:
@@ -408,6 +432,14 @@ def fit_look(
         log.info("RAW look: nothing to fit (%d usable blocks), default curve", n_blocks)
         return LookFit(RawLook.default(), (1.0, 1.0, 1.0), 1.0, n_blocks, None)
 
+    # Saturation is fitted on every block the JPG did not clip, colourful ones
+    # included (the curve and gains above leave those out). Neutral blocks do
+    # not change with it, so they do not pull it either way.
+    unclipped = (ref_blocks.max(axis=2) < 0.97) & (ref_blocks.max(axis=2) > 0.03)
+    sat_train = unclipped & ((rows + cols) % 2 == 0)
+    sat_test = unclipped & ((rows + cols) % 2 == 1)
+
+    # Put the look's white point at scene 1.0.
     lx, ys = _resample_curve(*curve)
     look = RawLook(
         tuple(float(v) for v in lx),
@@ -415,38 +447,28 @@ def fit_look(
         _top_slope(lx, ys),
         source,
     )
-    # Put the look's white point at scene 1.0.
-    white = look.white_point()
-    scale = 1.0 / white if white > 0 and math.isfinite(white) else 1.0
-    look = look.scaled(scale)
+    look, scale = _white_at_one(look, 1.0)
+    matrix = np.eye(3)
 
-    # Saturation: fitted on every block the JPG did not clip, colourful ones
-    # included (the curve and gains above leave those out). Neutral blocks do
-    # not change with it, so they do not pull it either way.
-    unclipped = (ref_blocks.max(axis=2) < 0.97) & (ref_blocks.max(axis=2) > 0.03)
-    sat_train = unclipped & ((rows + cols) % 2 == 0)
-    sat_test = unclipped & ((rows + cols) % 2 == 1)
-
-    def _render(blocks: np.ndarray, candidate: RawLook) -> np.ndarray:
-        display = candidate.apply((blocks * gains * scale).astype(np.float32))
+    def _misses(where: np.ndarray, candidate: RawLook) -> np.ndarray:
+        light = (scene_blocks[where] * gains * scale) @ matrix.T
+        display = candidate.apply(light.astype(np.float32))
         compress_gamut(display)
-        return np.clip(srgb_encode_extended(np.minimum(display, 1.0)), 0.0, 1.0)
+        shown = srgb_encode_extended(np.minimum(display, 1.0))
+        return np.abs(np.clip(shown, 0.0, 1.0) - ref_blocks[where])
 
     if int(sat_train.sum()) >= 12:
-        train_blocks = scene_blocks[sat_train]
-        train_ref = ref_blocks[sat_train]
         best = (math.inf, 1.0)
         for amount in np.arange(0.8, 1.81, 0.05):
-            rendered = _render(train_blocks, look.with_saturation(float(amount)))
-            err = float(np.abs(rendered - train_ref).mean())
+            candidate = look.with_saturation(float(amount))
+            err = float(_misses(sat_train, candidate).mean())
             if err < best[0]:
                 best = (err, float(amount))
         look = look.with_saturation(1.0 + trust * (best[1] - 1.0))
 
     error = None
     if int(sat_test.sum()) > 0:
-        rendered = _render(scene_blocks[sat_test], look)
-        error = float(np.abs(rendered - ref_blocks[sat_test]).mean() * 255)
+        error = float(_misses(sat_test, look).mean() * 255)
     log.info(
         "RAW look fitted from %s: %d blocks, gains %s, saturation %.2f, "
         "error %.2f levels",
@@ -456,12 +478,131 @@ def fit_look(
         look.saturation,
         error if error is not None else float("nan"),
     )
-    return LookFit(look, tuple(float(g) for g in gains), float(scale), n_blocks, error)
+    colours = _fit_colours(scene, ref, gains * scale, look)
+    if colours is not None:
+        matrix = colours
+        look = look.with_saturation(1.0)  # the matrix holds it
+
+    # A frame with little in the highlights, or one bright colour there, can
+    # bend the top of the curve into steep steps, which show as blotches of
+    # false colour. Take a gentler top unless the JPG speaks against it.
+    gentle = look.with_gentle_top()
+    lit = ref_blocks.max(axis=2) > 0.03
+    if gentle is not None and lit.any():
+        now, then = (float(_misses(lit, c).mean() * 255) for c in (look, gentle))
+        log.info("RAW look: error %.2f, with a gentler top %.2f", now, then)
+        if then <= 1.05 * now:
+            look, scale = _white_at_one(gentle, scale)
+    if error is not None:
+        error = float(_misses(sat_test, look).mean() * 255)
+    return LookFit(
+        look, tuple(float(g) for g in gains), float(scale), n_blocks, error, matrix
+    )
+
+
+def _white_at_one(look: RawLook, scale: float) -> tuple[RawLook, float]:
+    """look and the scene's scale, changed together so that scene 1.0 is
+    display white; what they show stays the same."""
+    white = look.white_point()
+    factor = 1.0 / white if white > 0 and math.isfinite(white) else 1.0
+    return look.scaled(factor), scale * factor
+
+
+def _lab(codes: np.ndarray) -> np.ndarray:
+    import cv2
+
+    pixels = np.clip(codes, 0.0, 1.0).astype(np.float32).reshape(1, -1, 3)
+    return cv2.cvtColor(pixels, cv2.COLOR_RGB2Lab)[0].astype(np.float64)
+
+
+def _fit_colours(
+    scene: np.ndarray, ref: np.ndarray, gains: np.ndarray, look: RawLook
+) -> Optional[np.ndarray]:
+    """The matrix that gives the develop the JPG's hues, in place of look's
+    saturation.
+
+    Gains and saturation cannot turn a hue, and the camera's greens and
+    oranges are not the develop's. All nine numbers are free: with greys
+    pinned (rows that sum to 1) the camera's stronger split between reds and
+    greens cannot be matched without tinting browns. It is baked into the
+    stored develop, so what is grey there still stays grey under any edit.
+    Every colour counts, not every pixel: a small green plant on a lot of
+    gravel weighs as much as the gravel.
+    None when it does not help on blocks it was not fitted to.
+    """
+    blocks = _blocks(scene, 6)
+    grid = blocks.shape[:2]
+    x = blocks.reshape(-1, 3) * gains
+    codes = _blocks(ref, 6).reshape(-1, 3)
+    if len(x) < 400:
+        return None
+    target = _lab(codes)
+    usable = (codes.max(axis=1) < 0.95) & (codes.max(axis=1) > 0.05)
+    rows, cols = np.indices(grid)
+    # Held out in patches, so neighbours do not vouch for each other.
+    held_out = ((rows // 8 + cols // 8) % 2 == 1).ravel()
+    pick = np.random.default_rng(0)
+    parts = []
+    for part in (usable & ~held_out, usable & held_out):
+        index = np.flatnonzero(part)
+        if index.size < 200:
+            return None
+        if index.size > 6000:
+            index = pick.choice(index, 6000, replace=False)
+        cells = np.floor(target[index, 1:] / 6.0).astype(int)
+        _cells, which, count = np.unique(
+            cells, axis=0, return_inverse=True, return_counts=True
+        )
+        # A colour seen in under 1/400 of the photo does not gain further.
+        weight = 1.0 / np.maximum(count[which.ravel()], index.size / 400)
+        parts.append((x[index], target[index], weight / weight.mean()))
+
+    strength = np.array([0.5, 1.0, 1.0])  # lightness is the curve's job
+
+    def misses(matrix: np.ndarray, part, curve: RawLook) -> np.ndarray:
+        display = curve.apply((part[0] @ matrix.T).astype(np.float32))
+        compress_gamut(display)
+        shown = srgb_encode_extended(np.clip(display, 0.0, 1.0))
+        return (_lab(shown) - part[1]) * strength
+
+    def error(matrix: np.ndarray, part, curve: RawLook) -> float:
+        off = misses(matrix, part, curve)[:, 1:]
+        return float((np.hypot(off[:, 0], off[:, 1]) * part[2]).mean())
+
+    train, test = parts
+    curve = look.with_saturation(1.0)
+    start = np.eye(3)
+    p = np.zeros(9)
+    step = 2e-3
+    for _ in range(6):
+        r = misses(start + p.reshape(3, 3), train, curve)
+        w = np.sqrt(train[2])[:, None] / np.sqrt(
+            1.0 + np.square(r).sum(axis=1, keepdims=True) / 15.0**2
+        )
+        slope = np.empty((r.size, 9))
+        for k in range(9):
+            moved = p.copy()
+            moved[k] += step
+            moved = start + moved.reshape(3, 3)
+            slope[:, k] = ((misses(moved, train, curve) - r) / step * w).ravel()
+        n = len(r)
+        normal = slope.T @ slope / n + np.eye(9)
+        p = p - np.linalg.solve(normal, slope.T @ (r * w).ravel() / n + p)
+        if not np.all(np.isfinite(p)) or np.abs(p).max() > 0.6:
+            return None
+    matrix = start + p.reshape(3, 3)
+    before, after = error(start, test, look), error(matrix, test, curve)
+    log.info("RAW look: colour error %.2f, with the matrix %.2f", before, after)
+    return matrix if after < 0.98 * before else None
 
 
 def compress_gamut(display_linear: np.ndarray) -> np.ndarray:
     """Pull colours with a negative channel (outside sRGB) toward their own
     luminance until that channel reaches zero, keeping luminance and hue.
+
+    Bright colours far outside sRGB (violet lamps, UV light) have next to no
+    luminance left and would turn black that way: they lose the negative part
+    only, as in the camera's JPG.
 
     In place on a float32 array; returns it.
     """
@@ -474,5 +615,11 @@ def compress_gamut(display_linear: np.ndarray) -> np.ndarray:
     luma = np.maximum(pixels @ _LUMA, np.float32(0.0))
     low = lowest[out_of_gamut]
     t = np.clip(luma / np.maximum(luma - low, np.float32(1e-8)), 0.0, 1.0)
-    arr[out_of_gamut] = luma[:, None] + (pixels - luma[:, None]) * t[:, None]
+    inside = luma[:, None] + (pixels - luma[:, None]) * t[:, None]
+    # Dark pixels are left out: there it is noise that goes negative.
+    cut = np.clip((np.float32(0.7) - t) / np.float32(0.4), 0.0, 1.0)
+    bright = pixels.max(axis=1)
+    cut *= np.clip((bright - np.float32(0.02)) / np.float32(0.1), 0.0, 1.0)
+    inside += (np.maximum(pixels, np.float32(0.0)) - inside) * cut[:, None]
+    arr[out_of_gamut] = inside
     return arr

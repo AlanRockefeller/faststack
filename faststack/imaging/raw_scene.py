@@ -19,12 +19,16 @@ import json
 import logging
 import os
 import tempfile
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
 from PIL import Image, ImageOps
 
+from faststack.imaging.raw_detail import DEFAULT_STRENGTHS, apply_detail, fit_detail
+from faststack.imaging.raw_highlights import roll_off_saturated
 from faststack.imaging.raw_look import (
     LookFit,
     RawLook,
@@ -84,6 +88,26 @@ ApplyHueSatMap=true
 OutputProfile=RTv4_sRGB
 OutputBPC=false
 """
+
+# Olympus and OM cameras store the lens correction their JPGs get in the RAW.
+# RawTherapee's lens database corrects some lenses differently, which bends
+# wide-angle develops by up to 100 px against the JPG.
+CAMERA_LENS_PROFILE = """
+[LensProfile]
+LcMode=metadata
+UseDistortion=true
+UseVignette=true
+UseCA=false
+"""
+_CAMERA_LENS_SUFFIXES = {".orf", ".ori"}
+
+
+def scene_profile(raw_path: Path) -> str:
+    """The profile text for the scene develop of raw_path."""
+    if Path(raw_path).suffix.lower() in _CAMERA_LENS_SUFFIXES:
+        return SCENE_PROFILE + CAMERA_LENS_PROFILE
+    return SCENE_PROFILE
+
 
 # A small display-referred render for fitting the look when there is no
 # camera JPG to fit it to: laid over the same Auto-Matched Curve profile,
@@ -145,16 +169,43 @@ def _scene_metadata(tif: Any) -> Optional[dict]:
     return meta
 
 
+# read_scene_metadata's results by path, each with the file state it was read
+# from: RAW mode asks several times per preview frame.
+_metadata_cache: OrderedDict[str, tuple[tuple, Optional[dict]]] = OrderedDict()
+_METADATA_CACHE_SIZE = 256
+_metadata_lock = threading.Lock()
+
+
 def read_scene_metadata(path: Path) -> Optional[dict]:
     """The stored file's metadata, or None when path is not a scene develop
-    (or not readable). Reads only the file's header."""
+    (or not readable). Reads only the file's header, once per version of the
+    file. The dict is shared: do not change it."""
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return None
+    if stat.st_size == 0:
+        return None
+    key = str(path)
+    state = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    with _metadata_lock:
+        cached = _metadata_cache.get(key)
+        if cached is not None and cached[0] == state:
+            _metadata_cache.move_to_end(key)
+            return cached[1]
     try:
         import tifffile
 
         with tifffile.TiffFile(str(path)) as tif:
-            return _scene_metadata(tif)
+            meta = _scene_metadata(tif)
     except Exception:
         return None
+    with _metadata_lock:
+        _metadata_cache[key] = (state, meta)
+        _metadata_cache.move_to_end(key)
+        while len(_metadata_cache) > _METADATA_CACHE_SIZE:
+            _metadata_cache.popitem(last=False)
+    return meta
 
 
 def is_scene_tiff(path: Path) -> bool:
@@ -229,8 +280,8 @@ def render_preview_u8(scene: np.ndarray, look: RawLook) -> np.ndarray:
     """An 8-bit sRGB rendering of scene data through the look."""
     display = look.apply(scene)
     compress_gamut(display)
-    np.clip(display, 0.0, 1.0, out=display)
-    return np.rint(srgb_encode_extended(display) * 255.0).astype(np.uint8)
+    shown = roll_off_saturated(np.clip(display, 0.0, 1.0), display)
+    return np.rint(srgb_encode_extended(shown) * 255.0).astype(np.uint8)
 
 
 def _resize(arr: np.ndarray, size: tuple[int, int]) -> np.ndarray:
@@ -295,6 +346,79 @@ def fit_to_reference(
     return fit_look(small_scene, small_ref, source=source)
 
 
+def _resample(scene: np.ndarray, matched: tuple, box: tuple) -> np.ndarray:
+    """scene as the JPG frames it: box, then _match_scale's scale and shift."""
+    import cv2
+
+    scale, dx, dy = matched
+    left, top, right, bottom = box
+    warp = np.float64([[scale, 0, dx + left], [0, scale, dy + top]])
+    return cv2.warpAffine(
+        scene,
+        warp,
+        (right - left, bottom - top),
+        flags=cv2.INTER_LANCZOS4 | cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+
+
+def _match_scale(reference: np.ndarray, candidate: np.ndarray) -> Optional[tuple]:
+    """(scale, dx, dy): the pixel (x, y) of reference shows what candidate
+    shows at (scale * x + dx, scale * y + dy). Both greyscale uint8, sizes
+    within a few pixels. None when too few places agree.
+
+    RawTherapee and the camera correct the lens the same way but then enlarge
+    the picture by up to 3% differently.
+    """
+    import cv2
+
+    def texture(img: np.ndarray, shrink: int) -> np.ndarray:
+        size = (img.shape[1] // shrink, img.shape[0] // shrink)
+        small = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+        plane = np.log(np.maximum(small.astype(np.float32), 2.0))
+        return plane - cv2.GaussianBlur(plane, (0, 0), 8)
+
+    height, width = reference.shape
+    scale, dx, dy = 1.0, 0.0, 0.0
+    for shrink, tile in ((4, 256), (2, 256)):
+        a, b = texture(reference, shrink), texture(candidate, shrink)
+        h, w = a.shape
+        if min(h, w) < 2 * tile:
+            return None
+        warp = np.float32([[scale, 0, dx / shrink], [0, scale, dy / shrink]])
+        b = cv2.warpAffine(b, warp, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        window = cv2.createHanningWindow((tile, tile), cv2.CV_64F)
+        points = []
+        for top in np.linspace(0, h - tile, 7).astype(int):
+            for left in np.linspace(0, w - tile, 9).astype(int):
+                box = np.s_[top : top + tile, left : left + tile]
+                (sx, sy), response = cv2.phaseCorrelate(
+                    a[box].astype(np.float64), b[box].astype(np.float64), window
+                )
+                if response > 0.1:
+                    points.append((left + tile / 2, top + tile / 2, sx, sy))
+        if len(points) < 12:
+            return None
+        x, y, sx, sy = np.array(points).T * shrink
+        ones, zeros = np.ones_like(x), np.zeros_like(x)
+        rows = np.r_[np.c_[x, ones, zeros], np.c_[y, zeros, ones]]
+        shifts = np.r_[sx, sy]
+        weight = np.ones_like(shifts)
+        for _ in range(10):
+            fit = np.linalg.lstsq(
+                rows * weight[:, None], shifts * weight, rcond=None
+            )[0]
+            off = np.abs(shifts - rows @ fit)
+            weight = 1.0 / np.sqrt(1.0 + np.square(off / shrink))
+        # The shifts were found in the warped candidate: chain the two.
+        dx, dy = dx + scale * fit[1], dy + scale * fit[2]
+        scale *= 1.0 + fit[0]
+    if np.median(off) > 2.0 or not 0.94 < scale < 1.06:
+        log.info("Scene develop: frame not matched (off by %.1f px)", np.median(off))
+        return None
+    return float(scale), float(dx), float(dy)
+
+
 def align_to_jpg(scene: np.ndarray, jpg_path: Path, work_dir: Path) -> dict:
     """Turn and trim scene data to show what the camera JPG at jpg_path shows.
 
@@ -350,7 +474,12 @@ def align_to_jpg(scene: np.ndarray, jpg_path: Path, work_dir: Path) -> dict:
         box = frame_crop_box(reference, grey)
         if box is not None:
             left, top, right, bottom = box
-            scene = np.ascontiguousarray(scene[top:bottom, left:right])
+            matched = _match_scale(reference, grey[top:bottom, left:right])
+            if matched is not None and abs(matched[0] - 1.0) * max(ref_w, ref_h) > 2.0:
+                scene = _resample(scene, matched, box)
+                log.info("Scene develop: scaled to the JPG by %.4f", matched[0])
+            else:
+                scene = np.ascontiguousarray(scene[top:bottom, left:right])
     return {"scene": scene, "angle": angle, "crop": box, "whole_frame": whole_frame}
 
 
@@ -398,6 +527,8 @@ def finish_scene_develop(
 
     aligned: Optional[dict] = None
     frame_source: Optional[Path] = None
+    # The camera JPG at the develop's own size, to match its crispness to.
+    detail_reference: Optional[np.ndarray] = None
     if (
         jpg_path is not None
         and reference_path is not None
@@ -419,7 +550,9 @@ def finish_scene_develop(
                 try:
                     reference = _load_reference_rgb(reference_path)
                     ref_scene = aligned["scene"]
-                    if reference.shape[:2] != ref_scene.shape[:2]:
+                    if reference.shape[:2] == ref_scene.shape[:2]:
+                        detail_reference = reference
+                    else:
                         reference = _resize(
                             reference, (ref_scene.shape[1], ref_scene.shape[0])
                         )
@@ -451,7 +584,9 @@ def finish_scene_develop(
         if fit is None and rawtherapee_reference is None and reference_path:
             try:
                 reference = _load_reference_rgb(reference_path)
-                if reference.shape[:2] != scene.shape[:2]:
+                if reference.shape[:2] == scene.shape[:2]:
+                    detail_reference = reference
+                else:
                     reference = _resize(reference, (scene.shape[1], scene.shape[0]))
                 fit = fit_to_reference(scene, reference, "jpg")
             except Exception:
@@ -462,13 +597,21 @@ def finish_scene_develop(
         return summary
 
     if fit is None:
-        look = RawLook.default()
-        gains, scale = (1.0, 1.0, 1.0), 1.0
+        fit = LookFit(RawLook.default(), (1.0, 1.0, 1.0), 1.0, 0, None)
     else:
-        look, gains, scale = fit.look, fit.gains, fit.scale
         summary.update(blocks=fit.blocks, error=fit.error)
-    scene *= np.asarray(gains, dtype=np.float32) * np.float32(scale)
-    summary.update(source=look.source, gains=list(gains), scale=scale)
+    look, gains, scale = fit.look, fit.gains, fit.scale
+    fit.bake(scene)
+    detail: Optional[tuple] = None
+    if detail_reference is not None:
+        try:
+            detail = fit_detail(scene, look, detail_reference)
+        except Exception:
+            log.exception("Scene develop: measuring the JPG's detail failed")
+        del detail_reference
+    detail = detail or DEFAULT_STRENGTHS
+    apply_detail(scene, detail)
+    summary.update(source=look.source, gains=list(gains), scale=scale, detail=detail)
     write_scene_tiff(
         destination,
         scene,
@@ -476,6 +619,8 @@ def finish_scene_develop(
         {
             "gains": [round(float(g), 6) for g in gains],
             "scale": round(float(scale), 6),
+            "matrix": np.round(fit.matrix, 5).tolist(),
+            "detail": [round(float(v), 3) for v in detail],
             "angle": summary.get("angle", 0),
             # The file whose frame the develop shows (a FastStack recipe of
             # it fits the develop when whole_frame), see app's RAW mode.

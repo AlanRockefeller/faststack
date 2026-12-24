@@ -80,6 +80,7 @@ from faststack.models import (
     DecodedImage,
     EntryMetadata,
 )
+from faststack.io import editor_originals
 from faststack.io.child_process import (
     child_environment,
     launch_with_relayed_output,
@@ -182,6 +183,7 @@ from faststack.resources import (
 )
 from faststack.updater import (
     GITHUB_REPOSITORY,
+    changelog_url_for_tag,
     check_for_update,
     get_current_version,
     is_release_url_allowed,
@@ -525,6 +527,7 @@ from faststack.controller.loupe_display import LoupeDisplayMixin
 from faststack.controller.navigation import NavigationMixin
 from faststack.controller.raw_white_balance import RawWhiteBalanceMixin
 from faststack.controller.save_pipeline import SavePipelineMixin
+from faststack.controller.stack_versions import StackVersionsMixin
 from faststack.controller.white_balance_picker import WhiteBalancePickerMixin
 
 
@@ -538,6 +541,7 @@ class AppController(
     DepthSelectMixin,
     WhiteBalancePickerMixin,
     ClipboardImageMixin,
+    StackVersionsMixin,
     QObject,
 ):
     dataChanged = Signal()  # New signal for general data changes
@@ -591,6 +595,10 @@ class AppController(
     _stackSourceReady = Signal(object)  # Stack paint: decoded + registered input
     _haloResultReady = Signal(object)  # Halo removal: one layer's correction
     _clipboardImageReady = Signal(object)  # Ctrl+Shift+C: encoded photo
+    _stackVersionsLoaded = Signal(object)  # Improve Stack: versions from disk
+    _stackVersionsProgress = Signal(object)  # Improve Stack: (photo, method)
+    _stackVersionsFinished = Signal(object)  # Improve Stack: one photo done
+    _stackPickStaged = Signal(object)  # Improve Stack: picked files copied
     _haloInstallProgress = Signal(object)  # Halo removal: download progress
     _haloInstallDone = Signal(object)  # Halo removal: download finished/failed
     _depthResultReady = Signal(object)  # Background selection: the depth map
@@ -966,6 +974,8 @@ class AppController(
         # Image key whose editor switches to RAW mode when its scene develop
         # finishes (Develop RAW / Re-develop RAW); cleared on navigation.
         self._pending_raw_switch_key: Optional[str] = None
+        # Photo whose develop could not be started; see _say_raw_needs_develop.
+        self._raw_develop_refused_key: Optional[str] = None
         # The edit source the user chose per photo this session ("raw" or
         # "jpeg", by photo key), and the photo the current mode was chosen
         # for. See _preferred_edit_source_mode.
@@ -1167,6 +1177,8 @@ class AppController(
         self._init_depth_select()
         # Ctrl+Shift+C: copy the photo itself (faststack/controller/clipboard_image.py).
         self._init_clipboard_image()
+        # Improve Stack (faststack/controller/stack_versions.py).
+        self._init_stack_versions()
         self.is_zoomed = False  # Track zoom state for high-res loading logic
 
         # Connect model selection changes to UIState for QML property notification
@@ -1393,10 +1405,10 @@ class AppController(
         # Track if any dialog is open to disable keybindings
         self._dialog_open = False
 
-        self.auto_level_threshold = config.getfloat("core", "auto_level_threshold", 0.1)
+        self.auto_level_threshold = config.getfloat("core", "auto_level_threshold", 0.005)
         # 0 == follow auto_level_threshold. See _black_threshold_percent().
         self.auto_level_black_threshold = config.getfloat(
-            "core", "auto_level_black_threshold", 0.0
+            "core", "auto_level_black_threshold", 0.01
         )
         # 0 == follow auto_level_threshold. See _white_threshold_percent().
         self.auto_level_white_threshold = config.getfloat(
@@ -1404,7 +1416,7 @@ class AppController(
         )
         self.auto_level_strength = config.getfloat("core", "auto_level_strength", 1.0)
         self.auto_level_strength_auto = config.getboolean(
-            "core", "auto_level_strength_auto", False
+            "core", "auto_level_strength_auto", True
         )
         self.auto_vibrance_enabled = config.getboolean(
             "core", "auto_vibrance_enabled", True
@@ -1512,14 +1524,21 @@ class AppController(
         except OSError:
             return False
 
-    def is_valid_raw_scene(self, path: Path) -> bool:
-        """True when path is a readable scene develop (RAW mode's source)."""
-        try:
-            if not (path.exists() and path.stat().st_size > 0):
-                return False
-        except OSError:
+    def is_valid_raw_scene(self, image_file: ImageFile) -> bool:
+        """True when the photo has a readable scene develop (RAW mode's
+        source) that was made from its RAW, not from an earlier photo of the
+        same name (deleting a photo leaves its develop)."""
+        meta = raw_scene.read_scene_metadata(image_file.raw_scene_path)
+        if meta is None:
             return False
-        return raw_scene.read_scene_metadata(path) is not None
+        made_from = meta.get("raw_size")
+        if made_from is None or "stack" in meta or image_file.raw_path is None:
+            return True
+        # Only the size: copying a folder can change every file's time.
+        try:
+            return image_file.raw_path.stat().st_size == made_from
+        except OSError:
+            return True  # RAW not readable now: no reason to drop the develop
 
     def get_active_edit_path(self, index: int) -> Path:
         """
@@ -1556,7 +1575,7 @@ class AppController(
             return img.path
 
         # Mode is RAW
-        if self.is_valid_raw_scene(img.raw_scene_path):
+        if self.is_valid_raw_scene(img):
             return img.raw_scene_path
 
         if img.raw_pair:
@@ -3254,6 +3273,15 @@ class AppController(
         # index 0 while the real saved index was still being restored.
         # Because watching is already active, this is also the authoritative
         # post-watch snapshot that closes the startup/switch observation gap.
+        # Originals of photos the image editor saved over while this folder was
+        # not open become backups before the scan lists them.
+        in_use = self._originals_undo_needs()
+        editor_originals.settle(self.image_dir, skip=in_use)
+        if first_load:
+            try:
+                self._exif_restore_executor.submit(editor_originals.settle, skip=in_use)
+            except RuntimeError:
+                pass  # shutting down
         self.refresh_image_list(notify=False)  # Initial scan from disk
         provisional_current_path = self._current_image_path()
         if not self.image_files:
@@ -3898,7 +3926,11 @@ class AppController(
                 else None
             )
             override_norm = norm_path(Path(self.view_override_path))
-            if current_group is None or not any(
+            if self._viewing_stack_version():
+                # Not in the photo's folder: valid while the photo has it.
+                if self._current_stack_set() is None:
+                    self._clear_variant_override()
+            elif current_group is None or not any(
                 norm_path(info.path) == override_norm
                 for info in current_group.all_files
             ):
@@ -3959,7 +3991,13 @@ class AppController(
         if not (
             self._filter_enabled
             and self._filter_flags
-            and flag_attr in self._filter_flags
+            and (
+                flag_attr in self._filter_flags
+                # "Uploaded to iNat" is set and cleared along with "uploaded".
+                or (
+                    flag_attr == "uploaded" and "uploaded_inat" in self._filter_flags
+                )
+            )
         ):
             return False
 
@@ -4735,7 +4773,7 @@ class AppController(
                 "Apply or cancel the crop before auto-adjusting."
             )
             return True
-        return False
+        return self._block_edit_of_stack_version()
 
     def _schedule_auto_adjust_save(self, action_type: str) -> None:
         """Legacy no-op: quick auto-adjust saves are now session-based."""
@@ -4754,13 +4792,18 @@ class AppController(
         self._auto_adjust_save_pending_action = None
 
     def _get_current_preview_session_provenance(
-        self,
+        self, *, of_photo: bool = False
     ) -> Optional[PreviewSessionProvenance]:
-        """Return normalized source/session/revision identity for active previews."""
+        """Return normalized source/session/revision identity for active previews.
+
+        of_photo looks past a file shown in the photo's place."""
         editor = self.image_editor
         if editor is None:
             return None
-        active_path = self._get_current_auto_adjust_path()
+        if of_photo and 0 <= self.current_index < len(self.image_files):
+            active_path = self.get_active_edit_path(self.current_index)
+        else:
+            active_path = self._get_current_auto_adjust_path()
         if active_path is None:
             return None
 
@@ -5363,7 +5406,7 @@ class AppController(
                 1.0 if self.auto_level_strength_auto else self.auto_level_strength
             )
             # Ceiling on the endpoint stretch. This used to apply only when
-            # auto_level_strength_auto was on — which is off by default, so the
+            # auto_level_strength_auto was on — off by default then, so the
             # default path had no bound at all and a very flat image could be
             # stretched arbitrarily far. Measured on ~90 finished photos the
             # honest stretch never exceeds ~2.7x even for a 2x under-exposure,
@@ -6425,6 +6468,7 @@ class AppController(
                 return {
                     "stacked": False,
                     "uploaded": False,
+                    "uploaded_inat": False,
                     "edited": False,
                     "restacked": False,
                     "favorite": False,
@@ -6434,6 +6478,7 @@ class AppController(
             return {
                 "stacked": meta.stacked,
                 "uploaded": meta.uploaded,
+                "uploaded_inat": meta.uploaded_inat,
                 "edited": meta.edited,
                 "restacked": meta.restacked,
                 "favorite": meta.favorite,
@@ -6445,6 +6490,7 @@ class AppController(
             return {
                 "stacked": False,
                 "uploaded": False,
+                "uploaded_inat": False,
                 "edited": False,
                 "restacked": False,
                 "favorite": False,
@@ -6475,6 +6521,7 @@ class AppController(
                 bulk_map[str(img.path)] = {
                     "stacked": getattr(meta, "stacked", False),
                     "uploaded": getattr(meta, "uploaded", False),
+                    "uploaded_inat": getattr(meta, "uploaded_inat", False),
                     "edited": getattr(meta, "edited", False),
                     "restacked": getattr(meta, "restacked", False),
                     "favorite": getattr(meta, "favorite", False),
@@ -6588,7 +6635,14 @@ class AppController(
         return True
 
     def toggle_uploaded(self):
-        """Toggle uploaded flag for the current image."""
+        """Toggle uploaded flag for the current image.
+
+        Clearing it clears "Uploaded to iNat" as well; the date of a confirmed
+        iNaturalist upload is kept, so pressing U again brings both back.
+        """
+        if 0 <= self.current_index < len(self.image_files):
+            meta = self.sidecar.get_metadata(self.image_files[self.current_index].path)
+            meta.uploaded_inat = not meta.uploaded and bool(meta.uploaded_inat_date)
         return self._toggle_user_flag(
             flag_attr="uploaded",
             date_attr="uploaded_date",
@@ -6712,6 +6766,8 @@ class AppController(
             "stacked_date": (meta.stacked_date or "") if meta else "",
             "uploaded": meta.uploaded if meta else False,
             "uploaded_date": (meta.uploaded_date or "") if meta else "",
+            "uploaded_inat": meta.uploaded_inat if meta else False,
+            "uploaded_inat_date": (meta.uploaded_inat_date or "") if meta else "",
             "edited": meta.edited if meta else False,
             "edited_date": (meta.edited_date or "") if meta else "",
             "restacked": meta.restacked if meta else False,
@@ -8714,6 +8770,16 @@ class AppController(
             return
         if not QDesktopServices.openUrl(QUrl(url)):
             self.update_status_message("Could not open update release page", 5000)
+
+    @Slot(str)
+    def open_update_changelog(self, tag):
+        """Open the full changelog of an available update.
+
+        open_changelog() shows the installed version's own file, which cannot
+        list what is new in a later one.
+        """
+        if not QDesktopServices.openUrl(QUrl(changelog_url_for_tag(tag))):
+            self.update_status_message("Could not open the changelog", 5000)
 
     @Slot()
     def open_changelog(self):
@@ -11709,6 +11775,8 @@ class AppController(
             "raw_white_balance",
             # P; IMAGE_EDITOR_EDIT_ACTION in controller/image_editor_handoff.py
             "image_editor_edit",
+            # Improve Stack; STACK_VERSION_ACTION in controller/stack_versions.py
+            "stack_version",
         }:
             try:
                 (
@@ -11741,6 +11809,8 @@ class AppController(
                     metadata_restored = self._restore_metadata_snapshot(
                         restore_sidecar, restore_metadata_path, metadata_before
                     )
+                    if action_type == "stack_version":
+                        stack_undo_message = self._undo_stack_version_pick(action_data)
                     self._post_undo_refresh_and_select(
                         Path(saved_path),
                         update_hist=action_type != "crop",
@@ -11761,6 +11831,8 @@ class AppController(
                         self.update_status_message(
                             "Undid image editor save (backup restored)"
                         )
+                    elif action_type == "stack_version":
+                        self.update_status_message(stack_undo_message)
                     else:
                         self.update_status_message("Undid crop")
             except (FileNotFoundError, OSError, shutil.Error) as e:
@@ -11962,6 +12034,7 @@ class AppController(
         self._shutdown_halo_removal()
         self._shutdown_depth_select()
         self._shutdown_clipboard_image()
+        self._shutdown_stack_versions()
         # wait=True ensures pending saves/deletes complete to avoid data loss/corruption
         self._safe_shutdown_executor(
             self._save_executor, "save", wait=True, cancel_futures=False
@@ -12005,7 +12078,14 @@ class AppController(
                         clear_saved_edit_state=not bool(
                             ctx.get("save_has_meaningful_edits", True)
                         ),
+                        mark_edited=not ctx.get("save_image_path"),
                     )
+                    if ctx.get("save_image_path"):
+                        # As in _on_save_finished: a RAW mode save, whose
+                        # photo shows as edited.
+                        self._mark_image_edited_in_sidecar(
+                            meta_sidecar, Path(ctx["save_image_path"])
+                        )
                     self._forget_pending_edit_save_request(
                         ctx.get("save_image_key"), ctx.get("save_request_id")
                     )
@@ -12532,8 +12612,12 @@ class AppController(
         saved_edit_state: Optional[dict[str, Any]] = None,
         clear_saved_edit_state: bool = False,
         background: bool = False,
+        mark_edited: bool = True,
     ) -> Optional[dict]:
         """Mark an image as edited and return the pre-save metadata snapshot.
+
+        ``mark_edited=False`` only stores the edit state: a RAW mode recipe
+        lives in the developed JPG's entry, and the photo is what was edited.
 
         ``background`` writes the sidecar on the session-write worker instead
         of on the calling (GUI) thread. A write that fails there is retried
@@ -12544,8 +12628,9 @@ class AppController(
         """
         old_meta = self._capture_metadata_snapshot(sidecar, image_path)
         new_meta = dict(old_meta or {})
-        new_meta["edited"] = True
-        new_meta["edited_date"] = datetime.now().strftime("%Y-%m-%d")
+        if mark_edited:
+            new_meta["edited"] = True
+            new_meta["edited_date"] = datetime.now().strftime("%Y-%m-%d")
         if saved_edit_state is not None:
             current_edit_state = new_meta.get("edit_state")
             if (
@@ -13136,7 +13221,7 @@ class AppController(
         )
 
     def _on_inat_upload_finished(self, uploaded_paths, all_done: bool) -> None:
-        """Mark the photos uploaded in the sidecar, like an accepted drag.
+        """Mark the photos "Uploaded to iNat" (and uploaded) in the sidecar.
 
         Batches are cleared only once every card went up, so a partial run
         leaves the failed photos batched for another try.
@@ -13148,10 +13233,14 @@ class AppController(
             catalogue_paths.append(Path(path))
         if not catalogue_paths:
             return
+        today = datetime.now().strftime("%Y-%m-%d")
+        for path in catalogue_paths:
+            meta = self.sidecar.get_metadata(path)
+            meta.uploaded_inat = True
+            meta.uploaded_inat_date = today
         if all_done:
             self._mark_drag_uploaded(catalogue_paths, "inaturalist upload")
         else:
-            today = datetime.now().strftime("%Y-%m-%d")
             for path in catalogue_paths:
                 meta = self.sidecar.get_metadata(path)
                 meta.uploaded = True
@@ -13172,6 +13261,8 @@ class AppController(
             if not filter_reapplied and getattr(self, "_thumbnail_model", None):
                 self._thumbnail_model.notify_batch_state_changed()
             self.sync_ui_state(image_count_changed=filter_reapplied)
+        if getattr(self, "_thumbnail_model", None):
+            self._thumbnail_model.mark_uploaded_to_inat(catalogue_paths)
         self.update_status_message(
             f"Uploaded {len(catalogue_paths)} photo(s) to iNaturalist", 5000
         )
@@ -13244,7 +13335,8 @@ class AppController(
             return
 
         image_file = self.image_files[self.current_index]
-        if not image_file.has_raw:
+        # An improved stack has a scene develop but no RAW of its own.
+        if not image_file.has_raw and not self.is_valid_raw_scene(image_file):
             self.update_status_message("No RAW file available.")
             return
 
@@ -13255,7 +13347,7 @@ class AppController(
             self.update_status_message("RAW development already in progress.")
             return
 
-        scene_ready = self.is_valid_raw_scene(image_file.raw_scene_path)
+        scene_ready = self.is_valid_raw_scene(image_file)
         if scene_ready and self.current_edit_source_mode == "raw":
             self.load_image_for_editing()
             return
@@ -13647,7 +13739,7 @@ class AppController(
                     rt_exe, raw_path, jpg_path, user_args, config.get
                 )
                 scene_profile = raw_scene.write_profile(
-                    raw_scene.SCENE_PROFILE, scene_path.parent
+                    raw_scene.scene_profile(raw_path), scene_path.parent
                 )
                 profiles.append(scene_profile)
                 # Output options last so user arguments cannot turn the
@@ -14034,9 +14126,7 @@ class AppController(
         if (
             self.image_files
             and 0 <= self.current_index < len(self.image_files)
-            and self.is_valid_raw_scene(
-                self.image_files[self.current_index].raw_scene_path
-            )
+            and self.is_valid_raw_scene(self.image_files[self.current_index])
         ):
             self.redevelop_raw_for_current_image()
         else:
@@ -14163,7 +14253,7 @@ class AppController(
             ):
                 return
             if needs_develop_check and not self.is_valid_raw_scene(
-                self.image_files[index].raw_scene_path
+                self.image_files[index]
             ):
                 return
             self.load_image_for_editing_preview()
@@ -14187,7 +14277,9 @@ class AppController(
         suffix = image_file.path.suffix.lower()
         if suffix in RAW_EXTENSIONS and suffix not in JPG_EXTENSIONS:
             return "raw"
-        if suffix not in JPG_EXTENSIONS or not image_file.has_raw:
+        if suffix not in JPG_EXTENSIONS or not (
+            image_file.has_raw or self._has_stack_scene(image_file)
+        ):
             return "jpeg"
         try:
             chosen = self._edit_source_mode_by_key.get(self._key(image_file.path))
@@ -14195,7 +14287,13 @@ class AppController(
             chosen = None
         if chosen is None:
             chosen = "raw" if self._raw_recipe_is_newer(image_file) else "jpeg"
-        if chosen == "raw" and not self.is_valid_raw_scene(image_file.raw_scene_path):
+            if (
+                chosen == "jpeg"
+                and not image_file.has_raw
+                and not self._saved_recipe_time(image_file.path, raw=False)
+            ):
+                chosen = "raw"  # an improved stack picked in 16-bit, unedited
+        if chosen == "raw" and not self.is_valid_raw_scene(image_file):
             return "jpeg"
         return chosen
 
@@ -14203,7 +14301,9 @@ class AppController(
         """When the recipe in metadata_path's sidecar entry was saved (ISO
         text, "" for none). raw: count only a RAW recipe (its source a scene
         develop), else only a JPEG one."""
-        meta = self.sidecar.get_metadata(metadata_path, create=False)
+        # migrate=False: this runs on every arrival at a photo, and a miss would
+        # otherwise go through every entry of the folder.
+        meta = self.sidecar.get_metadata(metadata_path, create=False, migrate=False)
         state = getattr(meta, "edit_state", None) if meta is not None else None
         if not isinstance(state, dict) or state.get("status") not in (
             "pending_save",
@@ -14223,9 +14323,23 @@ class AppController(
             return False
         return raw_time >= self._saved_recipe_time(image_file.path, raw=False)
 
+    def _say_raw_needs_develop(self) -> None:
+        """An undeveloped RAW without a JPG cannot be edited yet. It is only
+        developed when the user asks for it."""
+        image_file = self.image_files[self.current_index]
+        if self._is_raw_development_in_flight(image_file, RAW_DEVELOP_SCENE):
+            return
+        refused_key, self._raw_develop_refused_key = self._raw_develop_refused_key, None
+        if refused_key == self._key(image_file.path):
+            return  # leave the reason it could not be developed on screen
+        self.update_status_message(
+            "This RAW is not developed yet: Actions > Develop RAW to edit it.",
+            timeout=5000,
+        )
+
     def _request_scene_develop_for_current_image(self) -> None:
-        """RAW mode with no scene develop yet (a RAW without a JPG): develop
-        it; its completion loads the editor."""
+        """The editor was opened on a RAW without a JPG or a scene develop:
+        develop it; its completion loads the editor."""
         if not self.image_files or not 0 <= self.current_index < len(self.image_files):
             return
         image_file = self.image_files[self.current_index]
@@ -14233,6 +14347,7 @@ class AppController(
         if self._is_raw_development_in_flight(image_file, RAW_DEVELOP_SCENE):
             return
         if not self._develop_raw_backend(kind=RAW_DEVELOP_SCENE):
+            self._raw_develop_refused_key = self._pending_raw_switch_key
             self._pending_raw_switch_key = None
 
     @staticmethod
@@ -14262,6 +14377,8 @@ class AppController(
     def load_image_for_editing_preview(self):
         """Prepare a detached editor on a worker; install it on the Qt thread."""
         self._editor_load_token += 1
+        if self._viewing_stack_version():
+            return False
         token = self._editor_load_token
         index = self.current_index
         if (
@@ -14277,8 +14394,9 @@ class AppController(
             else self.get_active_edit_path(index)
         )
         if active_path.suffix.lower() in RAW_EXTENSIONS:
-            # RAW mode without a develop yet: develop it, then load.
-            self._request_scene_develop_for_current_image()
+            # RAW mode without a develop. This also runs for every photo the
+            # user stops on with the compact editor open: never develop here.
+            self._say_raw_needs_develop()
             return False
         load_path, _ = self._active_edit_load_path(active_path)
         original_editor = self.image_editor
@@ -14398,8 +14516,19 @@ class AppController(
         self._editor_load_token += 1
         return self._load_image_for_editing(preview_only=False)
 
+    @Slot(result=bool)
+    def open_image_for_editing(self):
+        """load_image_for_editing for the user opening the editor on a photo:
+        a RAW without a JPG is developed first when it has no develop."""
+        self._editor_load_token += 1
+        return self._load_image_for_editing(preview_only=False, develop_raw=True)
+
     def _load_image_for_editing(
-        self, *, preview_only: bool, prepared_editor: Optional[ImageEditor] = None
+        self,
+        *,
+        preview_only: bool,
+        prepared_editor: Optional[ImageEditor] = None,
+        develop_raw: bool = False,
     ):
         """Load the currently viewed image into the editor.
 
@@ -14409,6 +14538,10 @@ class AppController(
         """
         if self.ui_state.isCropping:
             self.update_status_message("Apply or cancel the crop before editing")
+            return False
+        if self._block_edit_of_stack_version():
+            if self.image_editor.current_filepath is None:
+                self.ui_state.isEditorOpen = False
             return False
         if not 0 <= self.current_index < len(self.image_files):
             log.debug(
@@ -14428,8 +14561,10 @@ class AppController(
             else:
                 active_path = self.get_active_edit_path(self.current_index)
             if active_path.suffix.lower() in RAW_EXTENSIONS:
-                # As in load_image_for_editing_preview: develop it first.
-                self._request_scene_develop_for_current_image()
+                if develop_raw:
+                    self._request_scene_develop_for_current_image()
+                else:
+                    self._say_raw_needs_develop()
                 return False
             load_path, _edit_state = self._active_edit_load_path(active_path)
             filepath = str(active_path)
@@ -15680,8 +15815,11 @@ class AppController(
 
     _STACKED_JPG_RE = re.compile(r"([A-Z]+)(\d+)\s+stacked\.jpe?g$", re.IGNORECASE)
 
-    def _find_stack_input_jpgs(self, image_path: Path) -> list[Path]:
-        """Input JPGs of an in-camera stacked JPG, near to far focus.
+    def _find_stack_input_jpgs(
+        self, image_path: Path, extensions: Optional[set[str]] = None
+    ) -> list[Path]:
+        """Input JPGs (or files with the given extensions, such as RAWs) of an
+        in-camera stacked JPG, near to far focus.
 
         Pure filesystem work; safe to run on a worker thread.
         """
@@ -15708,7 +15846,7 @@ class AppController(
                 if not directory.is_dir():
                     continue
                 found = self._find_restack_raws_in_dir(
-                    directory, prefix, number, extensions=JPG_EXTENSIONS
+                    directory, prefix, number, extensions=extensions or JPG_EXTENSIONS
                 )
             except OSError as exc:
                 log.debug("Stack input search failed in %s: %s", directory, exc)
@@ -16086,7 +16224,7 @@ class AppController(
         else:
             self.ui_state.isEditorExpanded = False
             self.ui_state.isEditorOpen = True
-            self.load_image_for_editing()
+            self.open_image_for_editing()
 
     @Slot()
     def toggle_histogram(self):
@@ -16632,6 +16770,11 @@ class AppController(
             return
         if self.ui_state.isBrushMode and self.ui_state.brushTool == "stack":
             self._schedule_stack_hover()
+        if self._viewing_stack_version() and self._is_current_live_edit_session_dirty(
+            of_photo=True
+        ):
+            # A slider moved in the open editor: it edits the photo, so show it.
+            self.show_stack_version("")
 
         render_full_resolution = (
             self._should_render_live_preview_full_resolution()
@@ -17440,6 +17583,8 @@ class AppController(
         else:
             if self.ui_state.isEditorOpen and self.ui_state.isEditorExpanded:
                 self.update_status_message("Collapse the editor before cropping")
+                return
+            if self._block_edit_of_stack_version():
                 return
             self.exit_local_brush_mode()
 
@@ -18750,7 +18895,7 @@ class AppController(
             return None
 
         t_awb_start = time.perf_counter()
-        strength = config.getfloat("awb", "strength", 0.7)
+        strength = config.getfloat("awb", "strength", 1.0)
         warm_bias = config.getint("awb", "warm_bias", 6)
         tint_bias = config.getint("awb", "tint_bias", 0)
         tint_damp = config.getfloat("awb", "tint_damp", 0.6)

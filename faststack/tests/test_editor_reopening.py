@@ -438,6 +438,8 @@ class TestEditorReopening(unittest.TestCase):
                 "stacked_date": None,
                 "uploaded": False,
                 "uploaded_date": None,
+                "uploaded_inat": False,
+                "uploaded_inat_date": None,
                 "edited": False,
                 "edited_date": None,
                 "edit_state": None,

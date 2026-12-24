@@ -9,6 +9,7 @@ from typing import Dict, List, Optional, Tuple
 from faststack.io.variants import (
     VariantGroup,
     build_variant_map,
+    is_hidden_variant,
     norm_path,
     parse_variant_stem,
 )
@@ -182,12 +183,6 @@ def _variant_groups_by_path(
     return groups_by_path
 
 
-def _is_hidden_variant_path(path: Path, group: VariantGroup) -> bool:
-    if path == group.main_path:
-        return False
-    return path == group.developed_path or path in group.backup_paths.values()
-
-
 def _log_scan_result(
     image_files: List[ImageFile],
     *,
@@ -305,7 +300,7 @@ def find_images_with_variants(
     for p, stat in all_jpgs:
         p_norm = Path(norm_path(p))
         group = groups_by_path.get(p_norm)
-        if group and _is_hidden_variant_path(p_norm, group):
+        if group and is_hidden_variant(p_norm, group):
             if not hidden_count:
                 main_name = group.main_path.name if group.main_path else "?"
                 hidden_example = f"{p.name} (main={main_name})"

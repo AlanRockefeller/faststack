@@ -1010,7 +1010,7 @@ ApplicationWindow {
             // Re-develop RAW: only after changing RawTherapee or its settings
             MenuActionItem {
                 width: 220
-                visible: root.uiStateRef ? (root.uiStateRef.hasRaw && root.uiStateRef.hasRawDevelop) : false
+                visible: root.uiStateRef ? (root.uiStateRef.hasRawFile && root.uiStateRef.hasRawDevelop) : false
                 text: "Re-develop RAW"
                 enabled: root.uiStateRef ? !root.uiStateRef.isRawDeveloping : false
                 hoverFillColor: root.menuHoverColor
@@ -1040,7 +1040,7 @@ ApplicationWindow {
                         } else {
                             root.uiStateRef.isEditorExpanded = false
                             root.uiStateRef.isEditorOpen = true
-                            if (root.controllerRef) root.controllerRef.load_image_for_editing()
+                            if (root.controllerRef) root.controllerRef.open_image_for_editing()
                         }
                     }
                     actionsMenu.close()
@@ -1338,6 +1338,30 @@ ApplicationWindow {
                     actionsMenu.close()
                 }
             }
+            // Stack the current in-camera stack, or those in the batch, again
+            MenuActionItem {
+                width: 220
+                text: "Improve Stack"
+                enabled: root.uiStateRef ? (root.uiStateRef.isStackedJpg || root.uiStateRef.hasBatch) : false
+                hoverFillColor: root.menuHoverColor
+                defaultTextColor: root.currentTextColor
+                disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
+                onClicked: {
+                    if (root.controllerRef) root.controllerRef.improve_stacks()
+                    actionsMenu.close()
+                }
+            }
+            MenuActionItem {
+                width: 220
+                visible: root.uiStateRef ? root.uiStateRef.stackVersionsWaiting > 0 : false
+                text: root.uiStateRef ? `Next Improved Stack (${root.uiStateRef.stackVersionsWaiting})` : ""
+                hoverFillColor: root.menuHoverColor
+                defaultTextColor: root.currentTextColor
+                onClicked: {
+                    actionsMenu.close()
+                    if (root.controllerRef) root.controllerRef.next_improved_stack()
+                }
+            }
 
             // Separator before grid view toggle
             Rectangle {
@@ -1466,6 +1490,7 @@ ApplicationWindow {
             { label: "Favorites", flag: "favorite" },
             { label: "Batch",     flag: "batch" },
             { label: "Uploaded",  flag: "uploaded" },
+            { label: "Uploaded to iNat", flag: "uploaded_inat" },
             { label: "Stacked",   flag: "stacked" },
             { label: "Restacked", flag: "restacked" },
             { label: "Edited",    flag: "edited" },
@@ -1528,6 +1553,16 @@ ApplicationWindow {
                 hoverFillColor: root.menuHoverColor
                 defaultTextColor: root.currentTextColor
                 onClicked: { root.openDialogSafely(aboutDialog); helpMenu.close() }
+            }
+            MenuActionItem {
+                width: 200
+                text: "Take the Tour"
+                hoverFillColor: root.menuHoverColor
+                defaultTextColor: root.currentTextColor
+                onClicked: {
+                    if (root.uiStateRef) root.uiStateRef.startTour()
+                    helpMenu.close()
+                }
             }
             MenuActionItem {
                 width: 200
@@ -1598,7 +1633,7 @@ ApplicationWindow {
                 root.uiStateRef.isEditorExpanded = false
                 root.uiStateRef.isEditorOpen = true
                 if (root.controllerRef) {
-                    root.controllerRef.load_image_for_editing()
+                    root.controllerRef.open_image_for_editing()
                 }
             }
         }
@@ -1856,6 +1891,100 @@ ApplicationWindow {
         }
     }
 
+    // -------- NEW-USER TOUR --------
+    TourCard {
+        z: 102
+        uiStateRef: root.uiStateRef
+        isDarkTheme: root.isDarkTheme
+        visible: root.uiStateRef ? root.uiStateRef.tourVisible : false
+        anchors.right: parent.right
+        anchors.bottom: footerRect.top
+        anchors.margins: 16
+    }
+
+    // -------- STACK VERSION PICKER (Improve Stack) --------
+    Rectangle {
+        id: stackVersionBar
+        property var entries: root.toArray(root.uiStateRef ? root.uiStateRef.stackVersions : null)
+        readonly property bool versionShown: entries.length > 1 && !entries[0].active
+
+        z: 101
+        anchors.bottom: footerRect.top
+        anchors.bottomMargin: 10
+        anchors.horizontalCenter: parent.horizontalCenter
+        visible: entries.length > 1
+                 && root.uiStateRef
+                 && !root.uiStateRef.isGridViewActive
+                 && !root.uiStateRef.isCropping
+        width: stackVersionRow.implicitWidth + 20
+        height: 40
+        radius: 6
+        color: "#e0202020"
+        border.color: "#666666"
+
+        component BarButton: Rectangle {
+            id: barButton
+            property string label: ""
+            property bool active: false
+            property color fill: "#555555"
+            signal clicked()
+            width: barButtonText.implicitWidth + 16
+            height: 26
+            radius: 4
+            opacity: enabled ? 1 : 0.4
+            color: active ? "white" : (barButtonArea.containsMouse ? Qt.lighter(fill, 1.3) : fill)
+            Text {
+                id: barButtonText
+                anchors.centerIn: parent
+                text: barButton.label
+                font.pixelSize: 12
+                font.bold: true
+                color: barButton.active ? "black" : "white"
+            }
+            MouseArea {
+                id: barButtonArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: barButton.clicked()
+            }
+        }
+
+        Row {
+            id: stackVersionRow
+            anchors.centerIn: parent
+            spacing: 6
+
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Compare (V)"
+                color: "#cccccc"
+                font.pixelSize: 12
+            }
+            Repeater {
+                model: stackVersionBar.entries
+                delegate: BarButton {
+                    required property var modelData
+                    label: modelData.label
+                    active: modelData.active
+                    onClicked: if (root.controllerRef) root.controllerRef.show_stack_version(modelData.id)
+                }
+            }
+            Item { width: 8; height: 1 }
+            BarButton {
+                label: "Keep this (Ctrl+Enter)"
+                fill: "#2e7d32"
+                enabled: stackVersionBar.versionShown
+                onClicked: if (root.controllerRef) root.controllerRef.keep_stack_version()
+            }
+            BarButton {
+                label: "Discard all"
+                fill: "#7a3030"
+                onClicked: if (root.controllerRef) root.controllerRef.discard_stack_versions()
+            }
+        }
+    }
+
     // -------- STATUS BAR OVERLAY --------
     Rectangle {
         z: 100
@@ -1950,7 +2079,10 @@ ApplicationWindow {
                 visible: root.uiStateRef ? (root.uiStateRef.imageCount > 0 && root.uiStateRef.isStacked) : false
             }
             Label {
-                text: root.uiStateRef ? ` Uploaded on ${root.uiStateRef.uploadedDate}` : ""
+                // "Uploaded": dragged out or marked with U, so probably uploaded.
+                text: !root.uiStateRef ? ""
+                      : root.uiStateRef.isUploadedInat ? ` Uploaded to iNat on ${root.uiStateRef.uploadedInatDate}`
+                      : ` Uploaded on ${root.uiStateRef.uploadedDate}`
                 color: "lightgreen"
                 visible: root.uiStateRef ? (root.uiStateRef.imageCount > 0 && root.uiStateRef.isUploaded) : false
             }
@@ -2134,6 +2266,36 @@ ApplicationWindow {
                     color: root.currentTextColor
                     anchors.verticalCenter: parent.verticalCenter
                     Layout.preferredWidth: 40
+                }
+            }
+
+            // Improve Stack progress, with a button to stop it.
+            Row {
+                visible: root.uiStateRef ? root.uiStateRef.stackVersionsStatus !== "" : false
+                spacing: 6
+                Layout.rightMargin: 10
+
+                Label {
+                    text: root.uiStateRef ? root.uiStateRef.stackVersionsStatus : ""
+                    color: "#4FC3F7"
+                    font.pixelSize: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+                Text {
+                    text: "✕"
+                    color: root.currentTextColor
+                    font.pixelSize: 14
+                    anchors.verticalCenter: parent.verticalCenter
+                    MouseArea {
+                        id: stopImproveArea
+                        anchors.fill: parent
+                        anchors.margins: -5
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: if (root.controllerRef) root.controllerRef.cancel_improve_stacks()
+                    }
+                    ToolTip.visible: stopImproveArea.containsMouse
+                    ToolTip.text: "Stop improving stacks"
                 }
             }
 
@@ -2367,6 +2529,8 @@ ApplicationWindow {
                           "&nbsp;&nbsp;]: Mark stack end<br>" +
                           "&nbsp;&nbsp;C: Clear all stacks<br>" +
                           "&nbsp;&nbsp;S: Toggle current image in/out of stack<br>" +
+                          "&nbsp;&nbsp;V / Shift+V: Compare the versions made by Actions > Improve Stack<br>" +
+                          "&nbsp;&nbsp;Ctrl+Enter: Keep the version shown<br>" +
                           "&nbsp;&nbsp;X: Remove current image from batch/stack"
                     padding: 10
                     wrapMode: Text.WordWrap
@@ -2385,7 +2549,7 @@ ApplicationWindow {
                           "<b>Flag Toggles:</b><br>" +
                           "&nbsp;&nbsp;D: Toggle todo flag<br>" +
                           "&nbsp;&nbsp;F: Toggle favorite flag<br>" +
-                          "&nbsp;&nbsp;U: Toggle uploaded flag<br>" +
+                          "&nbsp;&nbsp;U: Toggle uploaded flag (uploads to iNaturalist from FastStack are marked by themselves)<br>" +
                           "&nbsp;&nbsp;Ctrl+E: Toggle edited flag<br>" +
                           "&nbsp;&nbsp;Ctrl+S: Toggle stacked flag<br><br>" +
                           "<b>File Management:</b><br>" +
@@ -2410,7 +2574,7 @@ ApplicationWindow {
                           "&nbsp;&nbsp;=: Deepen current auto-adjust shadows/background (live)<br>" +
                           "&nbsp;&nbsp;Shift+D: Dodge &amp; burn brush (in the compact editor)<br>" +
                           "&nbsp;&nbsp;&nbsp;&nbsp;Sliders set the brush recipe; left-drag paints, right/Alt-drag erases<br>" +
-                          "&nbsp;&nbsp;&nbsp;&nbsp;Each stroke adds one coat; overlapping strokes build up<br>" +
+                          "&nbsp;&nbsp;&nbsp;&nbsp;Strokes fill to one coat; with Build up on, each stroke adds another<br>" +
                           "&nbsp;&nbsp;&nbsp;&nbsp;[ / ]: Brush size&nbsp;&nbsp;Space+drag: Pan&nbsp;&nbsp;Ctrl+Z: Undo stroke<br>" +
                           "&nbsp;&nbsp;&nbsp;&nbsp;M: Toggle mask overlay&nbsp;&nbsp;Hold Ctrl: Show overlay&nbsp;&nbsp;Esc: Leave brush<br>" +
                           "&nbsp;&nbsp;Pick (compact editor, COLOR): Click a white or grey spot to set white balance<br>" +
@@ -2668,7 +2832,11 @@ ApplicationWindow {
         readonly property string latestVersion: updateInfo && updateInfo.latestVersion ? updateInfo.latestVersion : ""
         readonly property string currentVersion: updateInfo && updateInfo.currentVersion ? updateInfo.currentVersion : ""
         readonly property string releaseUrl: updateInfo && updateInfo.releaseUrl ? updateInfo.releaseUrl : ""
+        // What is new since the installed version (Markdown); the start of the
+        // release page's text when that could not be fetched.
+        readonly property string highlights: updateInfo && updateInfo.highlights ? updateInfo.highlights : ""
         readonly property string releaseSummary: updateInfo && updateInfo.summary ? updateInfo.summary : "Open the release page for details."
+        readonly property string tagName: updateInfo && updateInfo.tagName ? updateInfo.tagName : ""
 
         onAboutToShow: {
             if (root.controllerRef) root.controllerRef.dialog_opened("qml-update")
@@ -2699,7 +2867,7 @@ ApplicationWindow {
 
             Label {
                 Layout.fillWidth: true
-                text: "Installed version: " + updateDialog.currentVersion
+                text: "You have " + updateDialog.currentVersion + (updateDialog.highlights !== "" ? ". New since then:" : ".")
                 color: root.isDarkTheme ? "#bbbbbb" : "#555555"
                 font.pixelSize: 13
             }
@@ -2718,7 +2886,8 @@ ApplicationWindow {
                     clip: true
 
                     TextArea {
-                        text: updateDialog.releaseSummary
+                        textFormat: updateDialog.highlights !== "" ? TextEdit.MarkdownText : TextEdit.PlainText
+                        text: updateDialog.highlights !== "" ? updateDialog.highlights : updateDialog.releaseSummary
                         color: root.currentTextColor
                         readOnly: true
                         selectByMouse: true
@@ -2731,7 +2900,7 @@ ApplicationWindow {
 
             Label {
                 Layout.fillWidth: true
-                text: "FastStack will open the GitHub release page so you can update your source or virtualenv install."
+                text: "Open Release shows the download page. FastStack does not install updates by itself."
                 color: root.isDarkTheme ? "#bbbbbb" : "#555555"
                 font.pixelSize: 12
                 wrapMode: Text.WordWrap
@@ -2743,7 +2912,8 @@ ApplicationWindow {
 
                 Button {
                     text: "Skip This Version"
-                    Layout.preferredWidth: 140
+                    leftPadding: 12
+                    rightPadding: 12
                     onClicked: {
                         if (root.controllerRef) root.controllerRef.skip_update_version(updateDialog.latestVersion)
                         updateDialog.close()
@@ -2754,15 +2924,17 @@ ApplicationWindow {
 
                 Button {
                     text: "Remind Me Later"
-                    Layout.preferredWidth: 130
+                    leftPadding: 12
+                    rightPadding: 12
                     onClicked: updateDialog.close()
                 }
 
                 Button {
-                    text: "View Changelog"
-                    Layout.preferredWidth: 140
+                    text: "Full Changelog"
+                    leftPadding: 12
+                    rightPadding: 12
                     onClicked: {
-                        if (root.controllerRef) root.controllerRef.open_changelog()
+                        if (root.controllerRef) root.controllerRef.open_update_changelog(updateDialog.tagName)
                     }
                 }
 
@@ -2772,7 +2944,8 @@ ApplicationWindow {
                     // The release URL is dropped when it fails the GitHub
                     // release allowlist, so there may be nothing to open.
                     enabled: updateDialog.releaseUrl !== ""
-                    Layout.preferredWidth: 120
+                    leftPadding: 12
+                    rightPadding: 12
                     onClicked: {
                         if (root.controllerRef) root.controllerRef.open_update_release(updateDialog.releaseUrl)
                         updateDialog.close()
