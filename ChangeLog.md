@@ -2,6 +2,10 @@
 
 Todo: More testing Linux / Mac. Create Windows .exe. Write better documentation / help. Add splash screen / icon. Fix raw image support.
 
+## Unreleased
+
+- Saving an edit says "Image saved" again. It showed a yellow "Image saved; metadata is retained for retry." after nearly every save, although nothing was wrong: the photo's flags and slider settings were still being written in the background. The warning now appears only when writing them failed.
+
 ## 1.7.1 (2026-12-23)
 
 - New: Actions > Improve Stack stacks an in-camera focus stack ("... stacked.JPG") again from its input frames, several ways, so you can pick the best. It runs on the current photo, or on every in-camera stack in the batch, in the background, one at a time (about a minute and a half for 15 frames of 20 MP); the status bar shows the progress, with a ✕ to stop. It needs OpenFocus as the Focus Stacker Path in Settings, and the input frames where Restack looks for them. When a photo is ready, a bar appears under it: V and Shift+V (or the buttons) flip between the photo, the camera's stack, OpenFocus's methods B, C and DTCWT, and a stack of the RAW frames. The camera crops its stacks by about 13% each way and enlarges them again; the new versions show the whole frame, and the camera's version is drawn in its place in that frame so the picture does not jump. Ctrl+Enter keeps the version shown: it becomes the photo, the old JPG is kept as `-backup`, and Ctrl+Z puts it back and brings the versions back. Keeping "Camera", or "Discard all", leaves the photo as it is. Edits saved on the old JPG are not carried over, since the frame is different; they are in the backup. Actions > Next Improved Stack goes to the next photo waiting for a choice. Until you keep one, nothing in the photo's folder changes: versions are kept in FastStack's own data folder (`stack_versions`, about 160 MB per photo with the RAW version) and removed after 30 days if you never choose. FastStack notes which version you kept in `stack_picks.jsonl` in the same data folder, on your computer only. `methods` under `[stack_versions]` in faststack.ini chooses which versions are made.

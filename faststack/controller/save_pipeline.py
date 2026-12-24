@@ -1924,8 +1924,13 @@ class SavePipelineMixin:
 
             success_message = save_result.get("success_message")
             metadata_sidecar = save_result.get("save_sidecar") or self.sidecar
-            metadata_dirty = getattr(metadata_sidecar, "dirty", False) is True
-            if success_message and not metadata_dirty:
+            # Dirty alone only says that the write queued above has not landed
+            # yet; one that fails is retried and reported when it finishes.
+            metadata_failed = (
+                getattr(metadata_sidecar, "dirty", False) is True
+                and getattr(metadata_sidecar, "last_save_error", None) is not None
+            )
+            if success_message and not metadata_failed:
                 self.update_status_message(success_message)
             elif success_message:
                 self.update_status_message(
