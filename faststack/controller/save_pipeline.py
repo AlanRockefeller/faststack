@@ -775,9 +775,11 @@ class SavePipelineMixin:
                 state.submitted_has_meaningful_edits = has_meaningful_edits
 
     def _finished_save_session_provenance(self):
-        """The photo's session, also while a stack version is shown."""
+        """The session a finished save belongs to. While a stack version is
+        shown, the editor still holds the file that was being edited: the
+        photo, its developed JPG or a backup."""
         if self._viewing_stack_version():
-            return self._get_current_preview_session_provenance(of_photo=True)
+            return self._get_editor_session_provenance()
         return self._get_current_preview_session_provenance()
 
     def _mark_current_live_edit_session_persisted(
@@ -1643,14 +1645,13 @@ class SavePipelineMixin:
             and len(save_session_token) >= 3
             and current_session_token[:3] == save_session_token[:3]
         )
-        # Comparing stack versions leaves the photo's own session as it is: how
-        # its save ended still counts, or keeping a version could drop edits
-        # that were never written.
+        # Comparing stack versions leaves the editor's session as it is, whether
+        # it holds the photo or one of its variants: how its save ended still
+        # counts, or edits that were never written would pass for saved.
         same_photo_session = still_on_same_session or (
             save_session_token is not None
             and len(save_session_token) >= 3
             and self._viewing_stack_version()
-            and save_session_token[1] is None
             and (current_session_token[0], current_session_token[2])
             == (save_session_token[0], save_session_token[2])
         )
@@ -1686,13 +1687,15 @@ class SavePipelineMixin:
         if not save_result.get("success"):
             if same_photo_session and save_revision is not None:
                 self._mark_current_live_edit_session_save_failed(int(save_revision))
-                if (
-                    self._viewing_stack_version()
-                    and self._is_current_live_edit_session_dirty(of_photo=True)
-                ):
-                    # The photo has unsaved edits again: show it, so that
-                    # Ctrl+S and moving on save them.
-                    self.show_stack_version("")
+                if self._viewing_stack_version():
+                    # The edits are unsaved again: show the file they were made
+                    # on, so that Ctrl+S and moving on save them.
+                    if save_session_token[1] is not None:
+                        self.set_variant_override(
+                            str(self.image_editor.current_filepath)
+                        )
+                    elif self._is_current_live_edit_session_dirty(of_photo=True):
+                        self.show_stack_version("")
             error_msg = save_result.get("error", "Save failed")
             request = save_result.get("request")
             target = save_result.get("target")

@@ -4807,6 +4807,21 @@ class AppController(
         if active_path is None:
             return None
 
+        info = self._get_editor_session_provenance()
+        try:
+            active_key = self._key(active_path)
+        except (OSError, TypeError, ValueError):
+            return None
+
+        if info is None or active_key != info.source_path_key:
+            return None
+        return info
+
+    def _get_editor_session_provenance(self) -> Optional[PreviewSessionProvenance]:
+        """The identity of whatever the editor holds, on screen or not."""
+        editor = self.image_editor
+        if editor is None:
+            return None
         with editor._lock:
             if editor.current_filepath is None or editor.original_image is None:
                 return None
@@ -4815,16 +4830,12 @@ class AppController(
             revision = int(getattr(editor, "_edits_rev", 0))
 
         try:
-            active_key = self._key(active_path)
             editor_key = self._key(editor_path)
         except (OSError, TypeError, ValueError):
             return None
 
-        if active_key != editor_key:
-            return None
-
         return PreviewSessionProvenance(
-            active_key,
+            editor_key,
             session_id,
             revision,
         )
@@ -11349,6 +11360,12 @@ class AppController(
                 log.warning(
                     "Backup %s disappeared before it could be restored.", backup_path
                 )
+            return False
+
+        if saved_path.exists() and os.path.samefile(saved_path, backup_path):
+            # Making room for the backup would delete it.
+            self.update_status_message("Undo failed: the backup is the photo itself")
+            log.error("Backup %s is the file it would replace", backup_path)
             return False
 
         # Generate a unique temporary path to avoid collisions
