@@ -70,7 +70,7 @@ from faststack.imaging.stack_paint import (
     warp_source_to_base,
 )
 from faststack.imaging.wb_pick import read_disc
-from faststack.imaging import raw_scene
+from faststack.imaging import raw_highlights, raw_scene
 from faststack.imaging.raw_look import RawLook, compress_gamut, srgb_encode_extended
 from faststack.io.indexer import JPG_EXTENSIONS
 from faststack.io.utils import fsync_directory, fsync_file
@@ -715,15 +715,21 @@ def sanitize_exif_orientation(exif_bytes: bytes | None) -> bytes | None:
         return None
 
 
-def create_backup_file(original_path: Path) -> Optional[Path]:
+def create_backup_file(
+    original_path: Path, *, source: Optional[Path] = None
+) -> Optional[Path]:
     """
     Creates a backup of the original file with naming pattern:
     filename-backup.jpg, filename-backup2.jpg, etc.
 
+    source: an earlier copy of the file to back up in its place.
+
     Returns:
         Path to the backup file on success, None on failure.
     """
-    if not original_path.exists():
+    if source is None:
+        source = original_path
+    if not source.exists():
         return None
 
     # Extract base name without any existing -backup suffix
@@ -752,11 +758,11 @@ def create_backup_file(original_path: Path) -> Optional[Path]:
         break
 
     try:
-        with dst, open(original_path, "rb") as src:
+        with dst, open(source, "rb") as src:
             shutil.copyfileobj(src, dst, 1024 * 1024)
             dst.flush()
             os.fsync(dst.fileno())
-        shutil.copystat(original_path, backup_path)
+        shutil.copystat(source, backup_path)
         fsync_directory(backup_path.parent)
         return backup_path
     except OSError as e:
@@ -2615,14 +2621,16 @@ class ImageEditor:
             if highlights_active:
                 # The base layer is solved over the whole frame, so a painted
                 # region sees the same regions (and no seam at its edge).
-                hl_p, hl_base, hl_headroom = compute_highlight_base(
-                    arr, fine_detail=scene_look is not None
-                )
-                if abs(highlights) > 0.001:
-                    arr = apply_highlight_tone(
-                        arr, highlights, hl_base, hl_headroom, p=hl_p
-                    )
-                del hl_p
+                if scene_look is not None:
+                    hl_scene = raw_highlights.analyze(arr, scene_look)
+                    arr = raw_highlights.apply(arr, highlights, hl_scene)
+                else:
+                    hl_p, hl_base, hl_headroom = compute_highlight_base(arr)
+                    if abs(highlights) > 0.001:
+                        arr = apply_highlight_tone(
+                            arr, highlights, hl_base, hl_headroom, p=hl_p
+                        )
+                    del hl_p
 
             if local_tone_in is not None:
                 region = local_tone_in
@@ -2636,7 +2644,14 @@ class ImageEditor:
                             painted_shadows,
                         )
                     region = apply_local_shadows(region, painted_shadows)
-                if highlights_active:
+                if highlights_active and scene_look is not None:
+                    region = raw_highlights.apply(
+                        region,
+                        local.value("highlights", highlights),
+                        hl_scene,
+                        hl_scene.base[local.roi],
+                    )
+                elif highlights_active:
                     region = apply_highlight_tone(
                         region,
                         local.value("highlights", highlights),
@@ -2888,11 +2903,13 @@ class ImageEditor:
             # It does NOT interfere with normal highlight slider work below 1.0.
             # Applied here in linear space before gamma conversion.
             # Use small max_overshoot (0.05) to keep values very close to 1.0
-            arr = _cancellable_rows(
-                lambda band: _apply_headroom_shoulder(band, max_overshoot=0.05),
-                arr,
-                parallel_export=True,
-            )
+            def _shoulder(band: np.ndarray) -> np.ndarray:
+                rolled = _apply_headroom_shoulder(band, max_overshoot=0.05)
+                if scene_look is None:
+                    return rolled
+                return raw_highlights.roll_off_saturated(rolled, band)
+
+            arr = _cancellable_rows(_shoulder, arr, parallel_export=True)
 
             # 13. Conversion back to sRGB
             # The headroom shoulder above caps values at 1.05, inside the LUT

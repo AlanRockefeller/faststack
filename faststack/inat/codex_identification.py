@@ -34,6 +34,7 @@ from typing import Optional
 from PIL import Image, ImageCms, ImageOps
 
 from faststack.inat.inat_client import INatClient
+from faststack.io.child_process import child_environment
 
 log = logging.getLogger(__name__)
 
@@ -90,6 +91,7 @@ class CodexCancellation:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 encoding="utf-8",
+                env=child_environment(),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 # Own a process group so the CLI's launcher and the native
                 # Codex child it spawns can be stopped together.

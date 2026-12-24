@@ -210,6 +210,14 @@ def build_variant_map(
     return groups
 
 
+def is_hidden_variant(path: Path, group: VariantGroup) -> bool:
+    """Whether the image list leaves this file out: it is reached through the
+    group's main file instead."""
+    if path == group.main_path:
+        return False
+    return path == group.developed_path or path in group.backup_paths.values()
+
+
 def _select_main(group: VariantGroup) -> None:
     """Select the main file for a variant group.
 

@@ -81,6 +81,37 @@ def _is_openfocus_target(target: Path) -> bool:
     return target.name.casefold() == "main.py" or "openfocus" in target.stem.casefold()
 
 
+def openfocus_cli_command() -> Tuple[Optional[list[str]], Optional[Path], str]:
+    """(argv prefix, working directory, error) to run OpenFocus's command line.
+
+    The command line is the configured focus stacker itself: OpenFocus runs
+    headless when it is given -i and -o. The prefix is None, with a message
+    for the user, when the configured stacker is not OpenFocus.
+    """
+    configured = config.get("helicon", "exe")
+    if not configured or not isinstance(configured, str):
+        return None, None, "Set the Focus Stacker Path to OpenFocus in Settings first."
+    configured = os.path.expanduser(os.path.expandvars(configured.strip().strip('"')))
+    configured = resolve_app_bundle(configured)
+    target = Path(configured).absolute()
+    if not _is_openfocus_target(target):
+        return (
+            None,
+            None,
+            "Improve Stack needs OpenFocus: set it as the Focus Stacker Path "
+            "in Settings.",
+        )
+    if target.is_dir() or target.name.casefold() == "main.py":
+        args = _openfocus_source_command(target, [])
+        if not args:
+            return None, None, "OpenFocus needs main.py and a usable Python."
+        return args, target if target.is_dir() else target.parent, ""
+    is_valid, error_msg = validate_executable_path(configured, allow_custom_paths=True)
+    if not is_valid:
+        return None, None, f"OpenFocus cannot be run: {error_msg}"
+    return [str(target)], target.parent, ""
+
+
 def validate_focus_stacker_path(path: str) -> Tuple[bool, str]:
     """Validate an OpenFocus source checkout/executable or Helicon executable."""
     if not path or not isinstance(path, str):

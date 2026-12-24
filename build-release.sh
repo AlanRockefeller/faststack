@@ -176,6 +176,7 @@ GitHub Actions will build:
   - FastStack-windows-x64.zip
   - FastStack-macos-x64.zip
   - FastStack-macos-arm64.zip
+  - FastStack-linux-x64.tar.gz
 
 Actions:
   ${repo_url}/actions/workflows/build-executables.yml

@@ -75,6 +75,7 @@ class Keybinder:
             Qt.Key_A: "quick_auto_white_balance",
             Qt.Key_W: "raw_white_balance_to_jpg",
             Qt.Key_O: "toggle_crop_mode",
+            Qt.Key_V: "next_stack_version",
             Qt.Key_H: "toggle_histogram",
             Qt.Key_Delete: "delete_current_image",
             Qt.Key_Backspace: "delete_current_image",
@@ -102,6 +103,10 @@ class Keybinder:
             (Qt.Key_3, Qt.ControlModifier): "zoom_300",
             (Qt.Key_4, Qt.ControlModifier): "zoom_400",
             (Qt.Key_U, Qt.AltModifier): "jump_to_last_uploaded",
+            # Improve Stack: flip through versions, keep the one shown.
+            (Qt.Key_V, Qt.ShiftModifier): "previous_stack_version",
+            (Qt.Key_Return, Qt.ControlModifier): "keep_stack_version",
+            (Qt.Key_Enter, Qt.ControlModifier): "keep_stack_version",
         }
 
     def _call(self, method_name: str):

@@ -100,6 +100,7 @@ class ThumbnailEntry:
     is_folder: bool
     is_stacked: bool = False
     is_uploaded: bool = False
+    is_uploaded_inat: bool = False
     is_edited: bool = False
     is_restacked: bool = False
     is_favorite: bool = False
@@ -142,6 +143,7 @@ class ThumbnailModel(QAbstractListModel):
     HasBackupsRole = Qt.ItemDataRole.UserRole + 18
     HasDevelopedRole = Qt.ItemDataRole.UserRole + 19
     IsTodoRole = Qt.ItemDataRole.UserRole + 20
+    IsUploadedInatRole = Qt.ItemDataRole.UserRole + 21
 
     # Signal emitted when a thumbnail is ready
     # (id = "{size}/{path_hash}/{mtime_ns}/{source_identity}")
@@ -229,6 +231,8 @@ class ThumbnailModel(QAbstractListModel):
             return entry.is_stacked
         elif role == self.IsUploadedRole:
             return entry.is_uploaded
+        elif role == self.IsUploadedInatRole:
+            return entry.is_uploaded_inat
         elif role == self.IsEditedRole:
             return entry.is_edited
         elif role == self.ThumbnailSourceRole:
@@ -305,6 +309,7 @@ class ThumbnailModel(QAbstractListModel):
             self.IsFolderRole: b"isFolder",
             self.IsStackedRole: b"isStacked",
             self.IsUploadedRole: b"isUploaded",
+            self.IsUploadedInatRole: b"isUploadedInat",
             self.IsEditedRole: b"isEdited",
             self.ThumbnailSourceRole: b"thumbnailSource",
             self.FolderStatsRole: b"folderStats",
@@ -503,6 +508,19 @@ class ThumbnailModel(QAbstractListModel):
             self.index(len(self._entries) - 1, 0),
             [self.IsInBatchRole],
         )
+
+    def mark_uploaded_to_inat(self, paths: List[Path]) -> None:
+        """Show the iNat badge on these photos without a full refresh()."""
+        for path in paths:
+            row = self._path_to_row.get(normalize_path_key(path))
+            if row is None:
+                continue
+            entry = self._entries[row]
+            entry.is_uploaded = entry.is_uploaded_inat = True
+            index = self.index(row, 0)
+            self.dataChanged.emit(
+                index, index, [self.IsUploadedRole, self.IsUploadedInatRole]
+            )
 
     def notify_current_paths_changed(
         self,
@@ -741,6 +759,7 @@ class ThumbnailModel(QAbstractListModel):
             # Get metadata
             is_stacked = False
             is_uploaded = False
+            is_uploaded_inat = False
             is_edited = False
             is_restacked = False
             is_favorite = False
@@ -750,6 +769,7 @@ class ThumbnailModel(QAbstractListModel):
                 meta = metadata_map.get(str(img.path), {})
                 is_stacked = meta.get("stacked", False)
                 is_uploaded = meta.get("uploaded", False)
+                is_uploaded_inat = meta.get("uploaded_inat", False)
                 is_edited = meta.get("edited", False)
                 is_restacked = meta.get("restacked", False)
                 is_favorite = meta.get("favorite", False)
@@ -760,6 +780,7 @@ class ThumbnailModel(QAbstractListModel):
                     if isinstance(meta, dict):
                         is_stacked = meta.get("stacked", False)
                         is_uploaded = meta.get("uploaded", False)
+                        is_uploaded_inat = meta.get("uploaded_inat", False)
                         is_edited = meta.get("edited", False)
                         is_restacked = meta.get("restacked", False)
                         is_favorite = meta.get("favorite", False)
@@ -779,6 +800,7 @@ class ThumbnailModel(QAbstractListModel):
                     is_folder=False,
                     is_stacked=is_stacked,
                     is_uploaded=is_uploaded,
+                    is_uploaded_inat=is_uploaded_inat,
                     is_edited=is_edited,
                     is_restacked=is_restacked,
                     is_favorite=is_favorite,

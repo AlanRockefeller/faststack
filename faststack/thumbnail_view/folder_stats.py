@@ -11,7 +11,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+from faststack.io.indexer import JPG_EXTENSIONS as LISTED_JPG_EXTENSIONS
 from faststack.io.utils import scandir_unique
+from faststack.io.variants import (
+    build_variant_map,
+    is_hidden_variant,
+    parse_variant_stem,
+)
 from faststack.logging_setup import get_app_data_dir
 
 log = logging.getLogger(__name__)
@@ -69,7 +75,8 @@ _cache_lock = threading.Lock()
 _PERSISTED_FILENAME = "folder_stats_cache.json"
 # Bump when the meaning of a stored value changes, so results computed the
 # old way are recomputed. 2: counts exclude entries whose file is gone.
-_PERSISTED_VERSION = 2
+# 3: a photo's developed JPG and backups are not counted as further images.
+_PERSISTED_VERSION = 4
 _PERSIST_DELAY_SECONDS = 2.0
 # abspath -> {"json": mtime_ns, "dir": mtime_ns, "stats": dict or None}.
 # None until first use; guarded by _cache_lock.
@@ -347,6 +354,39 @@ def _entry_file_present(key, names: set, stems: set) -> bool:
     return lowered in names or lowered in stems
 
 
+def _hidden_variant_names(folder_path: Path, jpg_files: list) -> set:
+    """Lowercased names of the developed JPGs and backups that the image list
+    leaves out. RAW mode keeps its recipe in the developed JPG's entry; the
+    photo is one image, counted by its own entry."""
+    # Only what the image list groups: not the TIFFs and PNGs counted here too.
+    stems = {
+        name: parse_variant_stem(stem)
+        for name in jpg_files
+        for stem, suffix in (os.path.splitext(name),)
+        if suffix.lower() in LISTED_JPG_EXTENSIONS
+    }
+    with_variants = {
+        photo_stem.casefold()
+        for photo_stem, is_developed, backup_number in stems.values()
+        if is_developed or backup_number is not None
+    }
+    if not with_variants:
+        return set()
+    groups = build_variant_map(
+        [
+            folder_path / name
+            for name, parsed in stems.items()
+            if parsed[0].casefold() in with_variants
+        ]
+    )
+    return {
+        info.path.name.lower()
+        for group in groups.values()
+        for info in group.all_files
+        if is_hidden_variant(info.path, group)
+    }
+
+
 def _parse_faststack_json(json_path: Path) -> Optional[FolderStats]:
     """Parse a faststack.json file and extract statistics.
 
@@ -377,6 +417,12 @@ def _parse_faststack_json(json_path: Path) -> Optional[FolderStats]:
     folder_path = json_path.parent
     jpg_count, raw_count, jpg_files, names, stems = _scan_folder_names(folder_path)
 
+    hidden = _hidden_variant_names(folder_path, jpg_files)
+    if hidden:
+        entries = {
+            key: meta for key, meta in entries.items() if key.lower() not in hidden
+        }
+
     # Count statistics from the entries whose image is still in the folder
     total_images = 0
     stacked_count = 0
@@ -402,7 +448,7 @@ def _parse_faststack_json(json_path: Path) -> Optional[FolderStats]:
 
     # Compute coverage buckets for sparkline (using pre-collected JPG list)
     coverage_buckets, batch_coverage_buckets = _compute_folder_coverage(
-        jpg_files, entries
+        [name for name in jpg_files if name.lower() not in hidden], entries
     )
 
     return FolderStats(

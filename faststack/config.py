@@ -628,8 +628,11 @@ elif sys.platform == "darwin":
 else:
     DEFAULT_RT_PATH = "/usr/bin/rawtherapee-cli"
 
+# Values here reach new installs only: an existing faststack.ini keeps its own.
 DEFAULT_CONFIG = {
     "core": {
+        # A new install gets 1.5 to 6 depending on the computer's memory; see
+        # _suggested_cache_size_gb().
         "cache_size_gb": "1.5",
         "prefetch_radius": "20",
         "navigation_rate_fps": "15.0",
@@ -703,17 +706,26 @@ DEFAULT_CONFIG = {
         #     caps the midtone lift so it cannot roll the white point toward
         #     white. A dark photo with no bright pixels is still stretched
         #     all the way up.
-        "auto_level_threshold": "0.1",
-        "auto_level_black_threshold": "0",
+        "auto_level_threshold": "0.005",
+        "auto_level_black_threshold": "0.01",
         "auto_level_white_threshold": "0",
         "auto_level_strength": "1.0",
-        "auto_level_strength_auto": "False",
+        "auto_level_strength_auto": "True",
         "auto_vibrance_enabled": "True",
         "auto_add_edited_to_batch": "True",
+        # The new-user tour (Help > Take the Tour). "True" for a faststack.ini
+        # from before the tour existed; a new one starts with "False".
+        "tour_seen": "True",
     },
     "helicon": {
         "exe": "C:\\Program Files\\Helicon Software\\Helicon Focus 8\\HeliconFocus.exe",
         "args": "",
+    },
+    "stack_versions": {
+        # Improve Stack: which versions to make, in the order V shows them.
+        # openfocus_a, openfocus_b, openfocus_c and dtcwt stack the JPG
+        # frames; raw stacks the RAW frames in 16-bit.
+        "methods": "openfocus_b, openfocus_c, dtcwt, raw",
     },
     "photoshop": {
         "exe": "C:\\Program Files\\Adobe\\Adobe Photoshop 2026\\Photoshop.exe",
@@ -730,7 +742,7 @@ DEFAULT_CONFIG = {
     },
     "awb": {
         "mode": "lab",  # "lab" or "rgb"
-        "strength": "0.7",
+        "strength": "1.0",
         "warm_bias": "6",
         "tint_bias": "0",
         "luma_lower_bound": "30",
@@ -779,10 +791,10 @@ DEFAULT_CONFIG = {
     "inat": {
         # Grouping: a new observation starts after this many minutes between
         # photos, or a GPS move larger than distance_meters.
-        "time_gap_minutes": "10",
-        "distance_meters": "100",
+        "time_gap_minutes": "5",
+        "distance_meters": "22",
         # Warn when the EXIF fixes inside one card disagree by more than this.
-        "spread_warning_meters": "100",
+        "spread_warning_meters": "50",
         # OpenStreetMap tile cache for the location picker. Empty dir = the app
         # data folder; 0 MB = size the cache from free disk space.
         "tile_cache_dir": "",
@@ -791,6 +803,40 @@ DEFAULT_CONFIG = {
         "inat_login": "",
     },
 }
+
+
+def _total_memory_gb() -> float:
+    """Physical memory in GB, or 0.0 when the system does not say."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = MemoryStatus()
+            status.dwLength = ctypes.sizeof(MemoryStatus)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return 0.0
+            return status.ullTotalPhys / 1024**3
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 1024**3
+    except (AttributeError, OSError, ValueError):
+        return 0.0
+
+
+def _suggested_cache_size_gb() -> str:
+    """Image cache for a new install: an eighth of the memory, 1.5 to 6 GB."""
+    return f"{min(6.0, max(1.5, _total_memory_gb() / 8)):.1f}"
 
 
 class AppConfig:
@@ -813,6 +859,8 @@ class AppConfig:
             for section, keys in DEFAULT_CONFIG.items():
                 for key in keys:
                     self._changed_options.add((section, key))
+            self.config.set("core", "cache_size_gb", _suggested_cache_size_gb())
+            self.config.set("core", "tour_seen", "False")
             config_changed = True
             newly_created = True
         else:
