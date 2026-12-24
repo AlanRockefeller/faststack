@@ -239,7 +239,9 @@ class ImageEditorHandoffMixin:
             if state.original is not None and state.original.copy.is_file():
                 # Like a FastStack save: the original becomes a backup beside
                 # the photo, and Ctrl+Z puts it back.
-                backup_path = editor_originals.put_beside(state.original)
+                backup_path = editor_originals.put_beside(
+                    state.original, in_use=self._originals_undo_needs()
+                )
                 if backup_path is None:
                     backup_path = state.original.copy
                     self.update_status_message(
@@ -275,12 +277,13 @@ class ImageEditorHandoffMixin:
         return overwritten
 
     def _originals_undo_needs(self) -> set[Path]:
-        """The files Ctrl+Z would restore. One of them is still a held copy
-        when no backup could be written beside the photo; it must stay put."""
+        """The files Ctrl+Z would restore, whatever made them. One of them is
+        still a held copy when no backup could be written beside the photo; it
+        must stay put."""
         return {
             Path(data["backup_path"])
-            for action, data, _when in self.undo_history
-            if action == IMAGE_EDITOR_EDIT_ACTION
+            for _action, data, _when in self.undo_history
+            if isinstance(data, dict) and data.get("backup_path")
         }
 
     def _persist_photoshop_overwrite_batches(self, paths: list[Path]) -> int:

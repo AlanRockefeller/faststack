@@ -13,7 +13,7 @@ number at release time (build-release.sh checks for it).
 The highlights of each version. Every change is listed in the
 [full changelog](ChangeLog.md).
 
-## Unreleased
+## 1.7.1 (2026-12-23)
 
 - Improve Stack: redo an in-camera focus stack several ways and pick the best result.
 - RAW editing now starts out looking like the camera's JPG, and rescues much more highlight detail.

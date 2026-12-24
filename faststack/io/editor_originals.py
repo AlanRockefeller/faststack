@@ -187,9 +187,13 @@ def find(jpg: Path) -> Optional[HeldOriginal]:
     return None
 
 
-def _identical_backup(held: HeldOriginal) -> Optional[Path]:
+def _identical_backup(
+    held: HeldOriginal, in_use: Collection[Path]
+) -> Optional[Path]:
     """A backup beside the photo with the same content (a FastStack save after
-    P makes its own)."""
+    P makes its own). Never the photo itself, whose name can end in -backup
+    too, nor a file in in_use: undo moves a backup away when it restores it."""
+    taken = {_path_key(path) for path in in_use}
     stem = re.sub(r"-backup(-?\d+)?$", "", held.jpg.stem, flags=re.IGNORECASE)
     pattern = re.compile(
         re.escape(stem) + r"-backup(-?\d+)?" + re.escape(held.jpg.suffix),
@@ -199,21 +203,29 @@ def _identical_backup(held: HeldOriginal) -> Optional[Path]:
         for entry in entries:
             if (
                 pattern.fullmatch(entry.name)
+                and _path_key(entry.path) not in taken
                 and entry.stat().st_size == held.size
+                and not (
+                    held.jpg.exists() and os.path.samefile(entry.path, held.jpg)
+                )
                 and filecmp.cmp(entry.path, held.copy, shallow=False)
             ):
                 return Path(entry.path)
     return None
 
 
-def put_beside(held: HeldOriginal) -> Optional[Path]:
+def put_beside(
+    held: HeldOriginal, *, in_use: Collection[Path] = ()
+) -> Optional[Path]:
     """The editor replaced the JPG: make the copy its ``-backup``. None (and
-    the copy is kept) when the photo's folder cannot be written."""
+    the copy is kept) when the photo's folder cannot be written.
+
+    in_use: backups that Ctrl+Z will need, each for its own step."""
     from faststack.imaging.editor import create_backup_file
 
     with _lock:
         try:
-            backup = _identical_backup(held)
+            backup = _identical_backup(held, in_use)
         except OSError:
             backup = None
         if backup is None:
@@ -230,7 +242,8 @@ def settle(folder: Optional[Path] = None, *, skip: Collection[Path] = ()) -> int
 
     A JPG that was replaced gets its original back as a backup; a copy that was
     not needed for MAX_AGE_SECONDS is dropped. With *folder*, only that
-    folder's photos (*skip*: copies still in use). Without, every old copy.
+    folder's photos (*skip*: copies and backups still in use). Without, every
+    old copy.
     Returns how many backups were made.
     """
     folder_key = _path_key(folder) if folder is not None else None
@@ -258,7 +271,7 @@ def settle(folder: Optional[Path] = None, *, skip: Collection[Path] = ()) -> int
                 ):
                     if old:
                         drop(held)
-                elif put_beside(held) is not None:
+                elif put_beside(held, in_use=skip) is not None:
                     made += 1
             except OSError as exc:
                 log.warning("Could not check %s: %s", held.jpg, exc)
