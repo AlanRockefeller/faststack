@@ -19,6 +19,7 @@ faststack/imaging/stack_versions.py.
 
 from __future__ import annotations
 
+import filecmp
 import json
 import logging
 import os
@@ -689,9 +690,22 @@ class StackVersionsMixin:
         # goes in last: if FastStack is killed in between, the photo is left
         # without a 16-bit file rather than with that of another version.
         scene_backup: Optional[Path] = None
+        # The edits made on that 16-bit file go with it. They also open on the
+        # new one, whose first save would replace them.
+        developed = self._stack_developed_path(photo)
+        developed_backup: Optional[Path] = None
+        developed_metadata: Optional[dict] = None
         jpg_replaced = scene_installed = False
         try:
             if payload["scene_is_ours"] and scene_target.exists():
+                developed_metadata = self._capture_metadata_snapshot(
+                    self.sidecar, developed
+                )
+                if payload.get("scene") is not None and developed.exists():
+                    developed_backup = create_backup_file(developed)
+                    if developed_backup is None:
+                        raise OSError(f"{developed.name} could not be backed up")
+                    self._suppress_watcher_paths(developed_backup)
                 aside = _free_scene_backup_path(scene_target)
                 scene_target.rename(aside)
                 scene_backup = aside
@@ -717,6 +731,8 @@ class StackVersionsMixin:
                     scene_backup.rename(scene_target)
                 except OSError:
                     log.exception("Could not put %s back", scene_target)
+            if developed_backup is not None:
+                developed_backup.unlink(missing_ok=True)
             backup.unlink(missing_ok=True)
             return f"could not replace {photo.name}: {exc}"
         try:
@@ -750,6 +766,8 @@ class StackVersionsMixin:
             "restacked": restacked_before,
             "scene_installed": scene_installed,
             "scene_backup": str(scene_backup) if scene_backup else None,
+            "developed_backup": str(developed_backup) if developed_backup else None,
+            "developed_metadata": developed_metadata,
             "mode": self._edit_source_mode_by_key.get(key),
         }
         self.undo_history.append((STACK_VERSION_ACTION, undo, time.time()))
@@ -808,8 +826,8 @@ class StackVersionsMixin:
         if not newer and not kept:
             message = "Undid the stack version. The other versions are gone."
         if info["scene_installed"]:
-            developed = photo.with_name(f"{photo.stem}-developed.jpg")
-            if developed.exists():
+            developed = self._stack_developed_path(photo)
+            if developed.exists() and not info["scene_backup"]:
                 # Edits made on the picked RAW version; picking it again
                 # opens with them.
                 message += f" Its edits stay in {developed.name}."
@@ -830,6 +848,8 @@ class StackVersionsMixin:
                     raise FileExistsError(f"{scene.name} is in the way")
                 scene_backup.rename(scene)
                 mode = info["mode"] or "raw"
+                if info["scene_installed"]:
+                    message += self._undo_stack_developed(data)
             except OSError as exc:
                 log.warning("Could not restore %s", scene, exc_info=True)
                 message += f" Its 16-bit file is still {scene_backup.name}: {exc}"
@@ -847,6 +867,47 @@ class StackVersionsMixin:
             self._stack_version_sets[info["key"]] = manifest
             self.ui_state.stackVersionsChanged.emit()
         return message
+
+    @staticmethod
+    def _stack_developed_path(photo: Path) -> Path:
+        """Where edits of the photo's 16-bit file are saved."""
+        return photo.with_name(f"{photo.stem}-developed.jpg")
+
+    def _undo_stack_developed(self, data: dict) -> str:
+        """The version before this one was 16-bit too: give it back its own
+        edits, and keep a copy of those made on this one.
+
+        Returns what to add to the message."""
+        info = data["stack_version"]
+        developed = self._stack_developed_path(Path(data["saved_path"]))
+        before = Path(info["developed_backup"]) if info["developed_backup"] else None
+        note = ""
+        try:
+            if before is not None and not before.exists():
+                return f" The edits of the version before it are gone ({before.name})."
+            if developed.exists():
+                if before is None or not filecmp.cmp(before, developed, shallow=False):
+                    aside = create_backup_file(developed)
+                    if aside is None:
+                        raise OSError(f"{developed.name} could not be backed up")
+                    self._suppress_watcher_paths(aside)
+                    note = f" Its edits are in {aside.name}."
+                self._suppress_watcher_paths(developed)
+                if before is None:
+                    developed.unlink()
+            if before is not None:
+                _safe_replace(before, developed)
+        except OSError as exc:
+            log.warning("Could not restore %s", developed, exc_info=True)
+            where = f"; those of the version before are in {before.name}" if before else ""
+            return f" Its edits are still in {developed.name}{where}: {exc}"
+        self._invalidate_decoded_path(developed, force=True)
+        self._restore_metadata_snapshot(
+            data.get("sidecar") or self.sidecar,
+            developed,
+            info["developed_metadata"],
+        )
+        return note
 
     @Slot()
     def discard_stack_versions(self) -> None:

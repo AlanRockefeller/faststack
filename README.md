@@ -1,12 +1,26 @@
 # FastStack
 
-# Version 1.7.0 - November 18, 2026
+# Version 1.7.1 - December 23, 2026
 
 # By Alan Rockefeller
 
 Ultra-fast, caching JPG viewer designed for culling and selecting RAW or JPG files for focus stacking and website upload.
 
 This tool is optimized for speed, using `libjpeg-turbo` for decoding, aggressive prefetching, and byte-aware LRU caches to provide a fluid experience when reviewing thousands of images.
+
+## What's New in 1.7.1
+
+- **Improve Stack:** redo a focus stack your camera made, several ways, then flip between the results and keep the best one.
+- **Better RAW editing:** a RAW now starts out looking like the camera's JPG, with much more highlight and shadow detail to bring back. Its edits stay with the photo, separate from the JPG's.
+- **Background selection:** the new Bkgd button picks out the background for you, so you can darken it or calm its colors.
+- **Easier white balance:** click Pick and then something grey in the photo, or press `W` to redo a badly off photo from its RAW.
+- **Copy a photo:** `Ctrl+Shift+C` copies the photo itself, ready to paste into a chat, email or editor.
+- **iNaturalist upload:** identify with Codex, fill in missing locations for many finds at once, and leave photos out. Photos uploaded this way get their own "Uploaded to iNat" mark, which you can filter by.
+- **Safer round trips to other editors:** when Photoshop, GIMP or another editor saves over a photo, your original is kept as a backup and `Ctrl+Z` brings it back.
+- **Easier to get started:** a short tour (Help > Take the Tour), a Linux download, and a Windows download that is fast with nothing extra to install.
+- **Clearer updates:** the update notice shows what is new since the version you have.
+
+Highlights of earlier versions are in [WhatsNew.md](WhatsNew.md), and every change is in the [full changelog](ChangeLog.md).
 
 ## Features
 
@@ -18,14 +32,15 @@ This tool is optimized for speed, using `libjpeg-turbo` for decoding, aggressive
 - **Instant Navigation:** Sub-10ms next/previous image switching, high performance decoding via `PyTurboJPEG`.
 - **Drag & Drop:** Drag images to external applications. Press { and } to batch files to drag & drop multiple images.
 - **Image Editor:** Built-in editor with exposure, contrast, white balance, sharpness, and more (E key)
+- **RAW Editing:** Actions > Develop RAW opens the photo's RAW file in the same editor (needs RawTherapee). It starts out looking like the camera's JPG, but can bring back far more detail in highlights and shadows. The JPG is left alone: the result is saved next to it as `<name>-developed.jpg`.
 - **Dodge & Burn:** Paint any compact-editor slider (exposure, contrast, shadows, white balance, vibrance, color mix…) onto part of the photo (Shift+D). Strokes fill a mask up to one coat, so you can touch up a mask's edge without strengthening it; tick "Build up" to make each stroke add another coat instead; strokes are kept as layers you can re-edit, hide, or delete.
 - **Stack Paint:** For in-camera focus stacks (`... stacked.JPG`), paint any of the stack's input JPGs - or the stack output itself - back over the stacked photo, e.g. to restore a clean background or fix stacking halos. Each input is aligned to the stack automatically, the brush circle previews what a click will paint, and global edits and dodge & burn apply to the painted pixels too.
 - **Halo Removal:** The compact editor's "Halo" brush removes the halo a focus stack leaves around a subject: paint loosely over it and FastStack rebuilds the background there with the LaMa inpainting model, leaving the in-focus subject alone. The model (about 230 MB) is downloaded only after you agree, the first time you press Halo, and runs offline.
 - **Background Selection:** The compact editor's "Bkgd" button selects the background by estimated depth, as a dodge & burn layer: an Amount slider sets how much of the scene, back to front, is selected, the sliders then change only that part, and the brush adds to or removes from the selection. The depth model (Depth Anything V2 Small, about 100 MB) is downloaded only after you agree, the first time you press Bkgd, and runs offline.
 - **Quick Auto Adjust:** Press `l` for quick auto-levels, `L` for auto white balance + auto-levels together, `A` for auto white balance, `-`/`_` to keep adjusting the highlight/white side in 14-point steps, and `=`/`+` to adjust the shadow/black side in 7-point steps. These update the live in-memory edit session immediately and save once when you navigate away, start a drag, or explicitly save. Auto-levels treats its clip threshold as a budget (a few already-clipped specular pixels won't disable the stretch), brightens underexposed midtones toward a configurable target, and rolls off stretched highlights smoothly instead of hard-clipping them. Auto white balance analyzes only the cropped area, fades its correction when the scene lacks reliable neutrals, and damps magenta/green corrections so foliage isn't mistaken for a color cast. The midtone target, channel clip budget, highlight rolloff, export dithering, and tint correction strength are all adjustable in Settings.
 - **Improve Stack:** Actions > Improve Stack takes a focus stack your camera made ("... stacked.JPG") and stacks its input frames again with OpenFocus, several ways, in the background, on one photo or the whole batch. Flip between the versions with `V` and keep the best with `Ctrl+Enter`. The version made from the RAW frames can then be edited in 16-bit in RAW mode.
-- **iNaturalist Upload:** Actions > iNaturalist upload groups the batched photos into observations by time and GPS, identifies each with MycoMap Vision (or with Codex, when the Codex CLI is installed and signed in), lets you split, merge or drag photos between observation cards, place GPS-less finds on an OpenStreetMap map, and uploads them to your iNaturalist account. It corrects for a camera clock set to the wrong time zone, and photos of a find you already put on iNaturalist (from your phone, say) can be added to that observation instead of making a duplicate.
-- **Photoshop / GIMP Integration:** Edit the current image in Photoshop or GIMP (P key). Photoshop gets the RAW file when one exists; GIMP gets the JPG.
+- **iNaturalist Upload:** Actions > iNaturalist upload groups the batched photos into observations by time and GPS, identifies each with MycoMap Vision (or with Codex, when the Codex CLI is installed and signed in), lets you split, merge or drag photos between observation cards, leave photos out, place GPS-less finds on an OpenStreetMap map (many at once if you like), and uploads them to your iNaturalist account. It corrects for a camera clock set to the wrong time zone, and photos of a find you already put on iNaturalist (from your phone, say) can be added to that observation instead of making a duplicate.
+- **Photoshop / GIMP Integration:** Edit the current image in Photoshop or GIMP (P key). Photoshop gets the RAW file when one exists; GIMP gets the JPG. If the editor saves over the JPG, the original is kept as a backup.
 - **Image Filtering:** Filter images by filename
 - **Theme Support:** Toggle between light and dark themes
 - **Delete & Undo:** Move images to recycle bin (Delete/Backspace) with undo support (Ctrl+Z)
@@ -277,6 +292,18 @@ Drag a slider to adjust it. **Double-click a slider** (or click its numeric
 value) to reset that one control to 0. **Reset** clears every adjustment back
 to the original.
 
+### Editing the RAW
+
+If the photo has a RAW file and RawTherapee is installed, choose **Actions >
+Develop RAW**. Developing takes a few seconds the first time; after that the
+menu item reads **Edit RAW**. The photo looks like the camera's JPG to begin
+with, and Highlights, Shadows, Exposure and white balance have much more to
+work with.
+
+The RAW and the JPG keep separate edits, and **Edit JPG** in the same menu goes
+back. FastStack remembers which one you were editing when you return to the
+photo. A RAW is only developed when you ask for it.
+
 ### Using the keyboard in the compact editor
 
 While the compact editor has focus, the arrow keys are split so you can both
@@ -315,7 +342,9 @@ cancel. You must apply or cancel a crop before you can save.
 Saving writes the edited result back to the JPG on disk. Before overwriting,
 FastStack creates a `-backup` copy of the original file, so the unedited image
 is never lost. You can save explicitly with `S`/`Ctrl+S` or the **Save**
-button.
+button. When you are editing the RAW, the result goes to
+`<name>-developed.jpg` instead, and neither the RAW nor the camera's JPG is
+changed.
 
 Edits are also committed automatically when you **navigate to another image**
 or **drag the image out** of FastStack — so pressing `Left`/`Right` in the
@@ -329,9 +358,8 @@ editor with unsaved edits prompts you to discard or keep them.
   restored from its `-backup` copy), a deletion (restored from the recycle
   bin), or a cleared stack or batch. The status bar says so when there is
   nothing left to undo.
-- Because the editor operates on the visual JPG, edits stack on top of the
-  current file; for the most flexibility do your heavy adjustments before
-  exporting elsewhere.
+- Saving RAW edits is not an undo step: reopen the photo to change its sliders
+  and save again.
 - The histogram, clip indicators, and live preview update as you adjust, which
   makes it easy to watch for blown highlights or crushed blacks (the clip
   counters turn hot when channels clip).
@@ -361,7 +389,8 @@ rarely see all of them at once.
 These appear only when the corresponding flag or condition is set on the image:
 
 - **Stacked: \<date\>** (green): The image has been marked as stacked, with the date.
-- **Uploaded on \<date\>** (green): The image has been flagged as uploaded.
+- **Uploaded on \<date\>** (green): The image has been flagged as uploaded. It
+  reads **Uploaded to iNat** when FastStack uploaded it to iNaturalist.
 - **Todo since \<date\>** (blue): The image is flagged as a todo for later work.
 - **Edited on \<date\>** (green): The image has been flagged as edited.
 - **Restacked on \<date\>** (cyan): The image has been flagged as restacked.
@@ -405,7 +434,7 @@ change; **Cancel** (or `Esc`) discards them.
 - **Image Editor Path**: Photoshop, GIMP or another editor for `P`. Recently
   used editors are offered in the dropdown.
 - **RawTherapee Path**: `rawtherapee-cli` is used by **Develop RAW** (the
-  editor's experimental 16-bit workflow) and by `W`; `R` opens the GUI sibling.
+  RAW editing described above) and by `W`; `R` opens the GUI sibling.
   `W` uses your RawTherapee default RAW profile with white balance set to
   automatic. `awb_method` under `[rawtherapee]` in `faststack.ini` picks the
   method (`Auto`, or on RawTherapee 5.9+ `autold` for RGB grey and
@@ -440,7 +469,7 @@ change; **Cancel** (or `Esc`) discards them.
 
 ### Auto Adjustments
 
-- **Auto Levels**: Clip Threshold %, Blacks Clip %, Strength (with an Auto
+- **Auto Levels**: Clip Threshold %, Blacks Clip %, Whites Clip %, Strength (with an Auto
   option that backs off when clipping would be excessive), Auto Vibrance,
   Midtone Correction and its target, Channel Clip Budget, Highlight Soft
   Rolloff, and Export Dithering. These drive `l`, `L`, and the **Auto** button
