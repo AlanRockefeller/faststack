@@ -2715,6 +2715,11 @@ class INatUploadController(QObject):
         # iNaturalist just returned this taxon; no second lookup needed.
         self._taxon_cache[self._taxon_key(taxon.name, taxon.rank)] = taxon
         self.setChosenName(card_id, taxon.name, taxon.rank)
+        card = self._card(card_id)
+        if card is not None:
+            # The very row picked, whatever else has the same name.
+            card.taxon = taxon
+            self._model.refresh(card, "taxonLabel")
 
     @staticmethod
     def _taxon_key(name: str, rank: str) -> tuple[str, str]:
@@ -2724,6 +2729,15 @@ class INatUploadController(QObject):
         name = card.chosen_name
         rank = card.chosen_rank
         key = self._taxon_key(name, rank)
+        for c in card.vision.choices() if card.vision is not None else ():
+            if c.taxon_id and self._taxon_key(c.name, c.rank) == key:
+                # The exact iNat taxon, for this card only: a plant and an
+                # animal genus can have the same name, so it is not cached.
+                card.taxon = Taxon(
+                    id=c.taxon_id, name=c.name, rank=c.rank, common_name=c.common_name
+                )
+                self._model.refresh(card, "taxonLabel")
+                return
         if key in self._taxon_cache:
             card.taxon = self._taxon_cache[key]
             self._model.refresh(card, "taxonLabel")
@@ -2757,6 +2771,7 @@ class INatUploadController(QObject):
                 continue
             if (
                 taxon is not None
+                and card.taxon is None  # else its own answer named the taxon since
                 and taxon.name.casefold() == card.chosen_name.casefold()
             ):
                 card.taxon = taxon
@@ -3625,16 +3640,8 @@ class INatUploadController(QObject):
             "visionWarning",
             "canSplitByVision",
         )
-        for c in result.choices():
-            if c.taxon_id:
-                # The exact iNat taxon: no lookup, and no mix-up between a
-                # plant and an animal genus of the same name.
-                self._taxon_cache[self._taxon_key(c.name, c.rank)] = Taxon(
-                    id=c.taxon_id, name=c.name, rank=c.rank, common_name=c.common_name
-                )
         if result.suggested_name:
-            if result.life:
-                card.taxon = None  # the same name may have been another kingdom's
+            card.taxon = None  # the same name may have been another kingdom's
             self.setChosenName(card.id, result.suggested_name, result.suggested_rank)
 
     # ------------------------------------------------------------------
