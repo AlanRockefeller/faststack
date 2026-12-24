@@ -7,6 +7,7 @@ about updates; it never downloads or installs one.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import re
@@ -32,6 +33,9 @@ log = logging.getLogger(__name__)
 GITHUB_REPOSITORY = "AlanRockefeller/faststack"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases/latest"
 USER_AGENT = "FastStack Update Checker"
+# The hand-written highlights of each version, and the complete list.
+WHATS_NEW_FILE = "WhatsNew.md"
+CHANGELOG_FILE = "ChangeLog.md"
 FALLBACK_VERSION = "unknown"
 
 # Release tags are cut as v<version>[-buildN] (see build-release.sh). The build
@@ -75,6 +79,8 @@ class UpdateInfo:
     body: str
     asset_names: tuple[str, ...]
     is_newer: bool
+    # Markdown: what is new since current_version. "" when not available.
+    highlights: str = ""
 
     def to_qml_dict(self) -> dict[str, Any]:
         return {
@@ -88,6 +94,7 @@ class UpdateInfo:
             "body": self.body,
             "assetNames": list(self.asset_names),
             "isNewer": self.is_newer,
+            "highlights": self.highlights,
         }
 
 
@@ -265,6 +272,13 @@ def release_url_for_tag(tag: str) -> str:
     )
 
 
+def changelog_url_for_tag(tag: str) -> str:
+    """URL of the full changelog as of a release, or of main for an unsafe tag."""
+    candidate = str(tag or "").strip()
+    ref = candidate if SAFE_TAG_RE.match(candidate) else "main"
+    return f"https://github.com/{GITHUB_REPOSITORY}/blob/{ref}/{CHANGELOG_FILE}"
+
+
 def is_release_url_allowed(url: str) -> bool:
     """True only for an https GitHub release URL of this project's repository.
 
@@ -352,6 +366,53 @@ def summarize_release_body(body: str, limit: int = 900) -> str:
     return summary
 
 
+def highlights_since(whats_new_text: str, current: str, latest: str) -> str:
+    """Return the WhatsNew.md sections newer than ``current``, up to ``latest``.
+
+    Someone updating across several versions sees the highlights of each of
+    them, in the file's order (newest first), under a heading per version.
+    """
+    current_version = parse_version(current)
+    latest_version = parse_version(latest)
+    if current_version is None or latest_version is None:
+        return ""
+
+    collected: list[str] = []
+    wanted = False
+    for line in whats_new_text.splitlines():
+        heading = re.match(r"##\s+(\S+)", line)
+        if heading:
+            version = parse_version(heading.group(1))
+            wanted = (
+                version is not None and current_version < version <= latest_version
+            )
+            if wanted:
+                collected += ["", f"### New in {normalize_version(heading.group(1))}"]
+        elif wanted:
+            collected.append(line)
+    return "\n".join(collected).strip()
+
+
+def fetch_whats_new(tag: str, timeout: float = 5.0) -> str:
+    """Fetch WhatsNew.md as it was at a release tag, or "" when unavailable.
+
+    It only adds detail to an update notice, so no failure here may turn a
+    successful update check into a failed one.
+    """
+    if not SAFE_TAG_RE.match(tag):
+        return ""
+    url = (
+        f"https://raw.githubusercontent.com/{GITHUB_REPOSITORY}/{tag}/{WHATS_NEW_FILE}"
+    )
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read().decode("utf-8")
+    except (OSError, http.client.HTTPException, UnicodeDecodeError) as e:
+        log.info("Could not fetch %s for %s: %s", WHATS_NEW_FILE, tag, e)
+        return ""
+
+
 def fetch_latest_release(timeout: float = 5.0) -> dict[str, Any]:
     """Fetch the latest non-prerelease GitHub release payload."""
     request = urllib.request.Request(
@@ -425,6 +486,13 @@ def check_for_update(
         if isinstance(asset, dict) and asset.get("name")
     )
 
+    is_newer = is_newer_version(latest_version, current)
+    highlights = ""
+    if is_newer:
+        highlights = highlights_since(
+            fetch_whats_new(tag_name, timeout=timeout), current, latest_version
+        )
+
     return UpdateInfo(
         current_version=current,
         latest_version=latest_version,
@@ -435,5 +503,6 @@ def check_for_update(
         summary=summarize_release_body(body),
         body=body,
         asset_names=asset_names,
-        is_newer=is_newer_version(latest_version, current),
+        is_newer=is_newer,
+        highlights=highlights,
     )

@@ -2832,7 +2832,11 @@ ApplicationWindow {
         readonly property string latestVersion: updateInfo && updateInfo.latestVersion ? updateInfo.latestVersion : ""
         readonly property string currentVersion: updateInfo && updateInfo.currentVersion ? updateInfo.currentVersion : ""
         readonly property string releaseUrl: updateInfo && updateInfo.releaseUrl ? updateInfo.releaseUrl : ""
+        // What is new since the installed version (Markdown); the start of the
+        // release page's text when that could not be fetched.
+        readonly property string highlights: updateInfo && updateInfo.highlights ? updateInfo.highlights : ""
         readonly property string releaseSummary: updateInfo && updateInfo.summary ? updateInfo.summary : "Open the release page for details."
+        readonly property string tagName: updateInfo && updateInfo.tagName ? updateInfo.tagName : ""
 
         onAboutToShow: {
             if (root.controllerRef) root.controllerRef.dialog_opened("qml-update")
@@ -2863,7 +2867,7 @@ ApplicationWindow {
 
             Label {
                 Layout.fillWidth: true
-                text: "Installed version: " + updateDialog.currentVersion
+                text: "You have " + updateDialog.currentVersion + (updateDialog.highlights !== "" ? ". New since then:" : ".")
                 color: root.isDarkTheme ? "#bbbbbb" : "#555555"
                 font.pixelSize: 13
             }
@@ -2882,7 +2886,8 @@ ApplicationWindow {
                     clip: true
 
                     TextArea {
-                        text: updateDialog.releaseSummary
+                        textFormat: updateDialog.highlights !== "" ? TextEdit.MarkdownText : TextEdit.PlainText
+                        text: updateDialog.highlights !== "" ? updateDialog.highlights : updateDialog.releaseSummary
                         color: root.currentTextColor
                         readOnly: true
                         selectByMouse: true
@@ -2895,7 +2900,7 @@ ApplicationWindow {
 
             Label {
                 Layout.fillWidth: true
-                text: "FastStack will open the GitHub release page so you can update your source or virtualenv install."
+                text: "Open Release shows the download page. FastStack does not install updates by itself."
                 color: root.isDarkTheme ? "#bbbbbb" : "#555555"
                 font.pixelSize: 12
                 wrapMode: Text.WordWrap
@@ -2907,7 +2912,8 @@ ApplicationWindow {
 
                 Button {
                     text: "Skip This Version"
-                    Layout.preferredWidth: 140
+                    leftPadding: 12
+                    rightPadding: 12
                     onClicked: {
                         if (root.controllerRef) root.controllerRef.skip_update_version(updateDialog.latestVersion)
                         updateDialog.close()
@@ -2918,15 +2924,17 @@ ApplicationWindow {
 
                 Button {
                     text: "Remind Me Later"
-                    Layout.preferredWidth: 130
+                    leftPadding: 12
+                    rightPadding: 12
                     onClicked: updateDialog.close()
                 }
 
                 Button {
-                    text: "View Changelog"
-                    Layout.preferredWidth: 140
+                    text: "Full Changelog"
+                    leftPadding: 12
+                    rightPadding: 12
                     onClicked: {
-                        if (root.controllerRef) root.controllerRef.open_changelog()
+                        if (root.controllerRef) root.controllerRef.open_update_changelog(updateDialog.tagName)
                     }
                 }
 
@@ -2936,7 +2944,8 @@ ApplicationWindow {
                     // The release URL is dropped when it fails the GitHub
                     // release allowlist, so there may be nothing to open.
                     enabled: updateDialog.releaseUrl !== ""
-                    Layout.preferredWidth: 120
+                    leftPadding: 12
+                    rightPadding: 12
                     onClicked: {
                         if (root.controllerRef) root.controllerRef.open_update_release(updateDialog.releaseUrl)
                         updateDialog.close()

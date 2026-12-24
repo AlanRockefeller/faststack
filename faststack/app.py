@@ -183,6 +183,7 @@ from faststack.resources import (
 )
 from faststack.updater import (
     GITHUB_REPOSITORY,
+    changelog_url_for_tag,
     check_for_update,
     get_current_version,
     is_release_url_allowed,
@@ -8769,6 +8770,16 @@ class AppController(
             return
         if not QDesktopServices.openUrl(QUrl(url)):
             self.update_status_message("Could not open update release page", 5000)
+
+    @Slot(str)
+    def open_update_changelog(self, tag):
+        """Open the full changelog of an available update.
+
+        open_changelog() shows the installed version's own file, which cannot
+        list what is new in a later one.
+        """
+        if not QDesktopServices.openUrl(QUrl(changelog_url_for_tag(tag))):
+            self.update_status_message("Could not open the changelog", 5000)
 
     @Slot()
     def open_changelog(self):

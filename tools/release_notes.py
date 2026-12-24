@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Build GitHub Release title and notes for a FastStack tag.
 
-ChangeLog.md is the human-maintained source of truth for what shipped in a
-version. This script lifts the section for the tag's base version out of it so
-the published release carries real release notes instead of "Automated
-FastStack executable build for ...".
+WhatsNew.md has the highlights of each version and ChangeLog.md everything that
+changed. The release page gets the highlights for the tag's base version and a
+link to the full changelog; a version without highlights gets its whole
+ChangeLog.md section instead. FastStack 1.7.0 and older show the first ten
+lines of this text as their update notice, so the highlights come first.
 
 Tags look like ``v1.6.8-build2`` (see build-release.sh): the ``-buildN``
 counter is a rebuild of the *same* application version, so it never changes
@@ -28,9 +29,13 @@ if str(REPO_ROOT) not in sys.path:
 
 # Reuse the shipping normalization so the release notes and the in-app update
 # check can never disagree about which version a tag represents.
-from faststack.updater import GITHUB_REPOSITORY, normalize_version  # noqa: E402
+from faststack.updater import (  # noqa: E402
+    CHANGELOG_FILE,
+    WHATS_NEW_FILE,
+    changelog_url_for_tag,
+    normalize_version,
+)
 
-CHANGELOG_URL = f"https://github.com/{GITHUB_REPOSITORY}/blob/main/ChangeLog.md"
 BUILD_NUMBER_RE = re.compile(r"[-_.+]?build[-_.]?(\d+)", re.IGNORECASE)
 SECTION_RE = re.compile(r"^##\s+(?!#)")
 
@@ -82,10 +87,14 @@ def release_title(tag: str) -> str:
     return f"FastStack {version}"
 
 
-def render_release_notes(changelog_text: str, tag: str) -> str:
-    """Compose the release body for a tag from the changelog."""
+def render_release_notes(
+    changelog_text: str, tag: str, whats_new_text: str = ""
+) -> str:
+    """Compose the release body for a tag from its highlights or the changelog."""
     version = normalize_version(tag) or str(tag or "").strip()
-    section = extract_changelog_section(changelog_text, version)
+    section = extract_changelog_section(
+        whats_new_text, version
+    ) or extract_changelog_section(changelog_text, version)
     number = build_number(tag)
 
     parts: list[str] = []
@@ -106,7 +115,7 @@ def render_release_notes(changelog_text: str, tag: str) -> str:
             f"version yet; see the full changelog for details."
         )
 
-    parts.append(f"---\n\nFull changelog: {CHANGELOG_URL}")
+    parts.append(f"---\n\nFull changelog: {changelog_url_for_tag(tag)}")
     return "\n\n".join(parts).strip() + "\n"
 
 
@@ -115,8 +124,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tag", required=True, help="release tag, e.g. v1.6.8-build2")
     parser.add_argument(
         "--changelog",
-        default=str(REPO_ROOT / "ChangeLog.md"),
+        default=str(REPO_ROOT / CHANGELOG_FILE),
         help="path to ChangeLog.md",
+    )
+    parser.add_argument(
+        "--whats-new",
+        default=str(REPO_ROOT / WHATS_NEW_FILE),
+        help="path to WhatsNew.md",
     )
     parser.add_argument(
         "--notes-output",
@@ -134,15 +148,18 @@ def main(argv: list[str] | None = None) -> int:
         print(release_title(args.tag))
         return 0
 
-    try:
-        changelog_text = Path(args.changelog).read_text(encoding="utf-8")
-    except OSError as e:
-        # A missing changelog must not fail a release; fall back to a
-        # minimal but honest body.
-        print(f"warning: could not read {args.changelog}: {e}", file=sys.stderr)
-        changelog_text = ""
+    texts = []
+    for path in (args.changelog, args.whats_new):
+        try:
+            texts.append(Path(path).read_text(encoding="utf-8"))
+        except OSError as e:
+            # A missing file must not fail a release; fall back to a minimal
+            # but honest body.
+            print(f"warning: could not read {path}: {e}", file=sys.stderr)
+            texts.append("")
+    changelog_text, whats_new_text = texts
 
-    notes = render_release_notes(changelog_text, args.tag)
+    notes = render_release_notes(changelog_text, args.tag, whats_new_text)
     if args.notes_output:
         Path(args.notes_output).write_text(notes, encoding="utf-8")
     else:
