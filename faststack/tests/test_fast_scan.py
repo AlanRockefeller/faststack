@@ -233,7 +233,19 @@ def test_unreadable_photos_are_passed_over(viewer):
     v._begin_fast_scan_hold(1)
     v.hold(2)
     assert v.current_index > 200
-    assert len(v.prefetcher.submitted) == len(set(v.prefetcher.submitted))
+    assert max(v.prefetcher.submitted.count(i) for i in v.unreadable) <= 2
+
+
+def test_a_photo_whose_decode_was_discarded_is_tried_again(viewer):
+    # As when the zoom changes under a running decode.
+    v = viewer(count=237)
+    v.unreadable = {236}
+    v._begin_fast_scan_hold(1)
+    while v.prefetcher.submitted.count(236) < 2:
+        v.hold(TICK_MS / 1000)
+    v.unreadable.clear()
+    v.hold(1)
+    assert v.current_index == 236
 
 
 def test_the_next_photo_waits_until_the_last_one_was_presented(viewer):

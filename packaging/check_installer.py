@@ -77,16 +77,20 @@ def main() -> None:
     photos[0].parent.mkdir()
     for photo in photos:
         photo.write_text("kept")
-    stale = APP / "_internal" / "faststack-0.0.1.dist-info" / "METADATA"
-    stale.parent.mkdir()
-    stale.write_text("Version: 0.0.1")
+    stale = [
+        APP / "_internal" / "faststack-0.0.1.dist-info" / "METADATA",
+        APP / "_internal" / "faststack.egg-info" / "left-over.txt",
+    ]
+    for path in stale:
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("Version: 0.0.1")
 
     check(run(setup, "/TASKS=desktopicon") == 0, "installs over itself")
     check(len(installed_entries()) == 1, "still one entry in Installed apps")
     check(DESKTOP_SHORTCUT.is_file(), "desktop shortcut when asked for")
     links = [p.name for p in SHORTCUT.parent.rglob("*.lnk") if "FastStack" in p.name]
     check(links == ["FastStack.lnk"], "still one Start menu shortcut")
-    check(not stale.parent.exists(), "an older version's metadata is gone")
+    check(not any(p.exists() for p in stale), "an older version's metadata is gone")
     # faststack-<version>.dist-info, or faststack.egg-info for an editable install.
     metadata = [p.name for p in (APP / "_internal").glob("faststack*-info")]
     check(len(metadata) == 1, f"the new version's metadata is there: {metadata}")

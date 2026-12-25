@@ -52,7 +52,7 @@ class _FastScan:
         "repeat_at",
         "origin",
         "in_flight",
-        "failed",
+        "misses",
         "warming",
         "repeats",
         "first_repeat_t",
@@ -64,7 +64,7 @@ class _FastScan:
         self.repeat_at = repeat_at  # when the key repeat sets in
         self.origin = origin  # where the scan starts counting from
         self.in_flight: dict[int, float] = {}  # index -> time submitted
-        self.failed: set[int] = set()
+        self.misses: dict[int, int] = {}  # index -> decodes without a photo
         self.warming = False
         self.repeats = 0
         self.first_repeat_t = 0.0
@@ -268,7 +268,7 @@ class FastScanMixin:
             if (
                 index == self.current_index
                 or index in scan.in_flight
-                or index in scan.failed
+                or scan.misses.get(index, 0) > 1
                 or self._fast_scan_cached(index)
             ):
                 continue
@@ -299,7 +299,9 @@ class FastScanMixin:
                     elapsed_ms - self._fast_scan_decode_ms
                 )
         else:
-            scan.failed.add(index)
+            # Unreadable, or only discarded because the zoom changed or the photo
+            # was a neighbour no longer wanted: the second try tells.
+            scan.misses[index] = scan.misses.get(index, 0) + 1
         self._fast_scan_advance(now)
 
     def _fast_scan_advance(self, now: float) -> None:

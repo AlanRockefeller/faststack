@@ -101,7 +101,7 @@ remove it, delete the folder.
 
 ## Building the Installer and the Portable Version
 
-On Windows with Python 3.11 or newer, from a checkout of the source, with
+On Windows with Python 3.11 through 3.14, from a checkout of the source, with
 [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo/releases) (the
 `vc-x64` installer) and [Inno Setup 6.6](https://jrsoftware.org/isdl.php) or newer:
 
