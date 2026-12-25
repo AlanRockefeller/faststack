@@ -10,6 +10,10 @@ Rectangle {
     property bool isDarkTheme: true
     property int step: 0
     readonly property bool gridActive: !!uiStateRef && uiStateRef.isGridViewActive
+    // Settings > Swap Mouse Buttons moves cropping to the left button.
+    readonly property string cropButton: uiStateRef && uiStateRef.swapMouseButtons ? "left" : "right"
+    // The step TourCropDemo.qml illustrates on the photo.
+    readonly property bool showsCropping: visible && current.cropping === true
 
     readonly property var steps: [
         {
@@ -20,7 +24,7 @@ Rectangle {
         {
             title: "Look through your photos",
             text: "Click a thumbnail to open the photo. The mouse wheel zooms, and dragging moves around.",
-            keys: [["←  →", "previous / next photo; hold to fly"], ["T or Esc", "back to the thumbnails"], ["Ctrl+0", "fit the photo to the window"]]
+            keys: [["←  →", "previous / next photo; hold to scroll quickly"], ["T or Esc", "back to the thumbnails"], ["Ctrl+0", "fit the photo to the window"]]
         },
         {
             title: "Pick the good ones",
@@ -30,7 +34,14 @@ Rectangle {
         {
             title: "Make them look good",
             text: "One key is often enough. For more, open the editor and move the sliders. Edits are saved when you go to the next photo, and the original is kept as a backup.",
-            keys: [["Shift+L", "fix white balance and levels"], ["-  =", "darken highlights / deepen shadows"], ["E", "open or close the editor"], ["O", "crop"], ["Hold Space", "see the original"]]
+            keys: [["Shift+L", "fix white balance and levels"], ["-  =", "darken highlights / deepen shadows"], ["E", "open or close the editor"], ["Hold Space", "see the original"]]
+        },
+        {
+            title: "Crop in one move",
+            cropping: true,
+            text: (gridActive ? "Click a thumbnail to open a photo first. " : "")
+                  + "Hold the " + cropButton + " mouse button on the photo and drag: that starts the crop and draws its box. Then drag an edge or corner to resize the box, inside it to move it, or outside it to draw a new one. The Aspect Ratio panel at the top left locks the shape or rotates.",
+            keys: [["Enter", "apply the crop"], ["Esc", "cancel it"], ["O", "start or cancel a crop from the keyboard"], ["Ctrl+Z", "undo unsaved edits, the crop included"]]
         },
         {
             title: "Stack focus brackets",

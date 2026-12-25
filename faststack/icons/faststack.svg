@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2048" height="2048" viewBox="0 0 2048 2048">
+<title>Camera aperture and stacked photos</title>
+<rect width="2048" height="2048" fill="white"/>
+<g fill="none" stroke="#18283b" stroke-width="40" stroke-linecap="round" stroke-linejoin="round">
+<g id="aperture">
+<path d="M1192.7 1362.8 A465.6 465.6 0 1 1 791.5 713.5 L646 988.6 538 1176 M646 988.6 H786.5 M375 922 L538 1176 650 1368.6 M339 1368.6 H875.5 L723 1642"/>
+</g>
+<g id="photos">
+<path d="M982.8 625.2 H922 A54 54 0 0 0 868 679.2 V1224.5 A54 54 0 0 0 922 1278.5 H1475 A54 54 0 0 0 1529 1224.5 V1165.7"/>
+<path d="M1097.4 516.7 H1036.8 A54 54 0 0 0 982.8 570.7 V1111.7 A54 54 0 0 0 1036.8 1165.7 H1585.3 A54 54 0 0 0 1639.3 1111.7 V1053"/>
+<rect x="1097.4" y="404" width="647.2" height="649" rx="54"/>
+<circle cx="1559.5" cy="586.1" r="65.1"/>
+<path d="M1097.4 917 L1321.5 690.4 1536.5 919 M1471 849 L1557.5 768.2 1744.6 950.5"/>
+</g></g></svg>

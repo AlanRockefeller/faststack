@@ -36,6 +36,20 @@ from faststack.updater import (  # noqa: E402
     normalize_version,
 )
 
+DOWNLOADS = """\
+## Which file to download
+
+| Computer | File |
+| --- | --- |
+| Windows, installer (recommended) | `FastStack-windows-x64-setup.exe` |
+| Windows, portable: unzip and run, nothing is installed | `FastStack-windows-x64.zip` |
+| Mac with Apple silicon (M1 or newer) | `FastStack-macos-arm64.zip` |
+| Mac with an Intel processor | `FastStack-macos-x64.zip` |
+| Linux, glibc 2.39 or newer | `FastStack-linux-x64.tar.gz` |
+
+The Windows installer needs no administrator rights and upgrades an installed
+FastStack in place. Both Windows files use the same settings."""
+
 BUILD_NUMBER_RE = re.compile(r"[-_.+]?build[-_.]?(\d+)", re.IGNORECASE)
 SECTION_RE = re.compile(r"^##\s+(?!#)")
 
@@ -115,6 +129,7 @@ def render_release_notes(
             f"version yet; see the full changelog for details."
         )
 
+    parts.append(DOWNLOADS)
     parts.append(f"---\n\nFull changelog: {changelog_url_for_tag(tag)}")
     return "\n\n".join(parts).strip() + "\n"
 

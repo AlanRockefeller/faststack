@@ -64,7 +64,7 @@ where = ["."]
 include = ["faststack*"]
 
 [tool.setuptools.package-data]
-faststack = ["qml/**/*"]
+faststack = ["qml/**/*", "icons/*"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"

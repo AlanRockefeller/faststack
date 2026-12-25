@@ -73,6 +73,11 @@ from PIL import Image
 Image.MAX_IMAGE_PIXELS = 200_000_000  # 200 megapixels, enough for most photos
 # ⬇️ these are the ones that went missing
 from faststack.config import DEFAULT_CONFIG, config, detect_image_editor_path
+from faststack.identity import (
+    DESKTOP_FILE_NAME,
+    application_icon,
+    claim_windows_identity,
+)
 from faststack.logging_setup import setup_logging
 from faststack.wayland_drag import install_wayland_drag_monitor
 from faststack.models import (
@@ -497,6 +502,21 @@ def _keyboard_repeat_delay_ms() -> int:
     return max(100, int(fallback))
 
 
+def _keyboard_repeat_interval_ms() -> int:
+    """Return the time between two key repeats, as set in the OS.
+
+    Shift+arrow used to move once per repeat, so this is what keeps its speed.
+    """
+    rate = 0.0
+    try:
+        rate = float(QApplication.styleHints().keyboardAutoRepeatRateF())
+    except (AttributeError, TypeError, ValueError):  # Qt before 6.5, or a mock
+        pass
+    if rate <= 0:
+        rate = 30.0
+    return round(1000.0 / max(5.0, min(rate, 60.0)))
+
+
 # Global flags for debug modes - set by main()
 _debug_mode = False
 _debug_thumb_timing = False
@@ -523,6 +543,7 @@ from faststack.controller.image_editor_handoff import (
 from faststack.controller.clipboard_image import ClipboardImageMixin
 from faststack.controller.halo_removal import HaloRemovalMixin
 from faststack.controller.depth_select import DepthSelectMixin
+from faststack.controller.fast_scan import FastScanMixin
 from faststack.controller.loupe_display import LoupeDisplayMixin
 from faststack.controller.navigation import NavigationMixin
 from faststack.controller.raw_white_balance import RawWhiteBalanceMixin
@@ -534,6 +555,7 @@ from faststack.controller.white_balance_picker import WhiteBalancePickerMixin
 class AppController(
     LoupeDisplayMixin,
     NavigationMixin,
+    FastScanMixin,
     SavePipelineMixin,
     ImageEditorHandoffMixin,
     HaloRemovalMixin,
@@ -610,6 +632,7 @@ class AppController(
     _updateCheckFinished = Signal(object)  # Update check result from background thread
     _qualityDecodeFinished = Signal(object)  # Settled cover-quality decode result
     _pacedNavigationReady = Signal(object)  # Exact fast-tier target is cache-ready
+    _fastScanFrameDecoded = Signal(object)  # (scan, index) of an accelerated scan
     _loupeSourceDecodeReady = Signal(object)  # Held loupe source finished decoding
     _frameSwapObserved = Signal(float)  # render-thread timestamp -> GUI thread
     _cacheWarningRaised = Signal(str)  # cache workers -> GUI status message
@@ -751,6 +774,7 @@ class AppController(
         self._index_scan_min_interval_s = 1.0
         self._indexScanReady.connect(self._on_index_scan_ready)
         self._pacedNavigationReady.connect(self._on_paced_navigation_ready)
+        self._fastScanFrameDecoded.connect(self._on_fast_scan_frame_decoded)
         # Queued even when the decode already finished on this thread, so the
         # slot never runs inside UIState.currentImageSource's getter.
         self._loupeSourceDecodeReady.connect(
@@ -930,6 +954,12 @@ class AppController(
         self._paced_present_ready = False
         self._navigation_repeat_started = False
         self._navigation_underflow_count = 0
+        # Accelerated browsing (Shift+arrow held); see controller/fast_scan.py.
+        self._fast_scan = None
+        self._fast_scan_decode_ms = 100.0  # running average, submit to done
+        self._fast_scan_shift_released_t = 0.0
+        self._prefetch_after_present = False
+        self._forwarding_key = False
 
         # Shutdown is handled in main() via aboutToQuit connection
 
@@ -1304,6 +1334,10 @@ class AppController(
         self._navigation_hold_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._navigation_hold_timer.setInterval(self._navigation_interval_ms)
         self._navigation_hold_timer.timeout.connect(self._paced_navigation_tick)
+        self._navigation_repeat_interval_ms = _keyboard_repeat_interval_ms()
+        self._fast_scan_timer = QTimer(self)
+        self._fast_scan_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._fast_scan_timer.timeout.connect(self._fast_scan_tick)
         # A missed QML Ready/synchronize/swap acknowledgement must not leave a
         # physical arrow hold permanently stuck after its first image.
         self._navigation_gate_watchdog_timer = QTimer(self)
@@ -2807,22 +2841,28 @@ class AppController(
     @Slot(int, int, str)
     def handle_key_from_histogram(self, key: int, modifiers: int, text: str):
         """Forward key presses from the histogram window through eventFilter."""
-        from PySide6.QtGui import QKeyEvent
-
-        event = QKeyEvent(
-            QKeyEvent.Type.KeyPress, key, Qt.KeyboardModifier(modifiers), text
-        )
-        self.eventFilter(self.main_window, event)
+        self._forward_key_press(key, modifiers, text)
 
     @Slot(int, int, str)
     def handle_key_from_compact_editor(self, key: int, modifiers: int, text: str):
         """Forward navigation keys from the compact editor through eventFilter."""
+        self._forward_key_press(key, modifiers, text)
+
+    def _forward_key_press(self, key: int, modifiers: int, text: str) -> None:
+        """Run a key press of another window as if the main window had got it.
+
+        Its release never follows, so it must not start a hold.
+        """
         from PySide6.QtGui import QKeyEvent
 
         event = QKeyEvent(
             QKeyEvent.Type.KeyPress, key, Qt.KeyboardModifier(modifiers), text
         )
-        self.eventFilter(self.main_window, event)
+        self._forwarding_key = True
+        try:
+            self.eventFilter(self.main_window, event)
+        finally:
+            self._forwarding_key = False
 
     def eventFilter(self, watched, event) -> bool:
         is_main_window = watched == self.main_window
@@ -2870,6 +2910,26 @@ class AppController(
                 ended = self._end_navigation_hold(direction, source=watched)
                 if ended or is_main_window:
                     return True
+            if (
+                event.key() == Qt.Key_Shift
+                and not event.isAutoRepeat()
+                and self._fast_scan is not None
+                and self._end_navigation_hold(0, source=watched)
+            ):
+                self._fast_scan_shift_released_t = time.perf_counter()
+
+        if (
+            is_navigation_window
+            and event.type() == QEvent.Type.KeyPress
+            and event.key() in (Qt.Key_Left, Qt.Key_Right)
+            and event.isAutoRepeat()
+            and not event.modifiers() & Qt.ShiftModifier
+            and time.perf_counter() - self._fast_scan_shift_released_t
+            < self._FAST_SCAN_RELEASE_GRACE_S
+        ):
+            # Both keys are being let go, Shift first. One more step would
+            # leave the photo the user stopped on.
+            return True
 
         if (
             is_auxiliary_window
@@ -2903,6 +2963,19 @@ class AppController(
                     self._end_navigation_hold(0, source=watched)
                 # Physical auto-repeat is consumed after re-arming. The precise
                 # controller timer owns repeat cadence while state is healthy.
+                return True
+            if (
+                blocked_modifiers == Qt.ShiftModifier
+                and bool(watched.property("plainArrowNavigationEnabled"))
+                and not self._dialog_open
+                and not self._is_grid_view_active
+                and not getattr(self.ui_state, "isCropping", False)
+            ):
+                self._begin_fast_scan_hold(
+                    1 if event.key() == Qt.Key_Right else -1,
+                    source=watched,
+                    repeating=event.isAutoRepeat(),
+                )
                 return True
 
         # Don't handle key events when a dialog is open
@@ -3021,6 +3094,16 @@ class AppController(
                     # hold whose state was cleared while the key remained down
                     # is re-established on the next native repeat event.
                     self._begin_navigation_hold(direction, source=watched)
+                    return True
+                if (
+                    blocked_modifiers == Qt.ShiftModifier
+                    and not self._forwarding_key
+                ):
+                    self._begin_fast_scan_hold(
+                        1 if event.key() == Qt.Key_Right else -1,
+                        source=watched,
+                        repeating=event.isAutoRepeat(),
+                    )
                     return True
 
             handled = self.keybinder.handle_key_press(event)
@@ -19754,9 +19837,12 @@ def main(
         qml_import_paths.append(existing_qml_import_path)
     os.environ["QML2_IMPORT_PATH"] = os.pathsep.join(qml_import_paths)
 
+    claim_windows_identity()
     app = QApplication(
         sys.argv
     )  # QApplication is correct for desktop apps with widgets
+    app.setWindowIcon(application_icon())
+    app.setDesktopFileName(DESKTOP_FILE_NAME)
 
     # PyInstaller's windowed Windows build has no stdout/stderr console. Make
     # debug mode discoverable when launched by double-clicking the executable.

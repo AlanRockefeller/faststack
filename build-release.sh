@@ -7,7 +7,7 @@ Usage:
   ./build-release.sh [--tag v1.6.4-build3] [--target origin/main] [--dry-run]
 
 Build FastStack release binaries by creating and pushing a v* tag.
-GitHub Actions builds the Windows and macOS artifacts and publishes them to
+GitHub Actions builds the Windows, macOS and Linux artifacts and publishes them to
 the GitHub Release for that tag.
 
 Defaults:
@@ -149,6 +149,8 @@ target_file_contains .github/workflows/build-executables.yml 'tools/release_note
   || die "target build workflow must build release notes from ChangeLog.md"
 target_file_contains tools/release_notes.py 'def render_release_notes' \
   || die "target tools/release_notes.py is missing the release-notes builder"
+target_file_contains .github/workflows/build-executables.yml 'packaging/build_installer.py' \
+  || die "target build workflow must build the Windows installer"
 # The update notice and the release page show these.
 show_target_file WhatsNew.md | grep -Eq "^## ${version//./\\.}( |$)" \
   || die "target WhatsNew.md has no '## $version' section; add the version's highlights"
@@ -176,7 +178,8 @@ cat <<EOF
 Pushed $tag.
 
 GitHub Actions will build:
-  - FastStack-windows-x64.zip
+  - FastStack-windows-x64-setup.exe (installer)
+  - FastStack-windows-x64.zip (portable)
   - FastStack-macos-x64.zip
   - FastStack-macos-arm64.zip
   - FastStack-linux-x64.tar.gz
