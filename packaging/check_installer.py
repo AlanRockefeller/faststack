@@ -87,8 +87,9 @@ def main() -> None:
     links = [p.name for p in SHORTCUT.parent.rglob("*.lnk") if "FastStack" in p.name]
     check(links == ["FastStack.lnk"], "still one Start menu shortcut")
     check(not stale.parent.exists(), "an older version's metadata is gone")
-    metadata = [p.name for p in (APP / "_internal").glob("faststack-*.dist-info")]
-    check(len(metadata) == 1, "the new version's metadata is there")
+    # faststack-<version>.dist-info, or faststack.egg-info for an editable install.
+    metadata = [p.name for p in (APP / "_internal").glob("faststack*-info")]
+    check(len(metadata) == 1, f"the new version's metadata is there: {metadata}")
     check(all(p.is_file() for p in photos), "photos are kept")
     check(settings.is_file(), "settings are kept")
 

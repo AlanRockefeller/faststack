@@ -1,14 +1,17 @@
 """Holding Shift+arrow must keep showing photos, however slow the decoding is."""
 
+import threading
 import types
 from concurrent.futures import Future
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from faststack.controller import fast_scan
 from faststack.controller.fast_scan import FastScanMixin
 from faststack.imaging.cache import build_cache_key
+from faststack.imaging.prefetch import Prefetcher
 
 TICK_MS = 33
 
@@ -256,3 +259,39 @@ def test_the_measured_key_repeat_sets_the_speed_of_the_next_scan(viewer):
         v._begin_fast_scan_hold(1, repeating=True)
     v.release()
     assert v._navigation_repeat_interval_ms == 25
+
+
+def test_a_scan_keeps_a_neighbours_decode_that_was_already_running(tmp_path):
+    files = []
+    for i in range(12):
+        path = tmp_path / f"{i}.jpg"
+        Image.new("RGB", (64, 48), (i, 0, 0)).save(path)
+        files.append(types.SimpleNamespace(path=path))
+    running, go_on = threading.Event(), threading.Event()
+    cached = []
+
+    def cache_contains(_key):
+        running.set()
+        go_on.wait(10)
+        return False
+
+    prefetcher = Prefetcher(
+        files,
+        lambda key, *_args, **_kwargs: cached.append(key),
+        prefetch_radius=2,
+        get_display_info=lambda: (32, 24, 1),
+        cache_contains=cache_contains,
+    )
+    try:
+        prefetcher._active_window = {11}
+        started = prefetcher.submit_task(11, prefetcher.generation, window_bound=True)
+        assert running.wait(10)
+        prefetcher.update_prefetch(10, direction=1, radius_limit=0)
+        assert 11 not in prefetcher._active_window
+        assert prefetcher.submit_scan_frame(11) is started
+        go_on.set()
+        assert started.result(10) is not None
+        assert build_cache_key(files[11].path, 1, "fast") in cached
+    finally:
+        go_on.set()
+        prefetcher.shutdown()

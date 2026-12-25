@@ -52,6 +52,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; ones behind, and FastStack would report the old version. Everything else is
 ; replaced file by file: nothing the user put in the folder may be deleted.
 Type: filesandordirs; Name: "{app}\_internal\*.dist-info"
+Type: filesandordirs; Name: "{app}\_internal\*.egg-info"
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

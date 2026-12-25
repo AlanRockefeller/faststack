@@ -2458,6 +2458,9 @@ class Prefetcher:
                 queue_priority=None if reserved else _PRIORITY_PREFETCH_BASE,
             )
             if future is not None and not reserved:
+                # It may be a neighbour's decode that was already running. The
+                # scan has narrowed the window, which would discard its result.
+                future._faststack_trace_meta["scan_task"] = True
                 # Preload All may have it queued behind thousands of others.
                 self._bump_executor_priority(
                     self.executor, future, _PRIORITY_PREFETCH_BASE
@@ -2554,7 +2557,7 @@ class Prefetcher:
         def fast_work_is_relevant() -> bool:
             if quality != "fast" or not window_bound:
                 return True
-            if _meta.get("preload_task"):
+            if _meta.get("preload_task") or _meta.get("scan_task"):
                 return True
             # A queued/running look-ahead task can be adopted by an exact
             # demand request. Its mutable trace role changes at adoption, so it
