@@ -59,8 +59,12 @@ Most users should grab a prebuilt **Windows**, **macOS** or **Linux** build — 
 Python setup required. Download the latest release for your platform from the
 [GitHub Releases](https://github.com/AlanRockefeller/faststack/releases) page:
 
-- **Windows:** Download the Windows build, unzip it, and run
-  `FastStack.exe`.
+- **Windows:** Download `FastStack-windows-x64-setup.exe` and run it. It needs
+  no administrator rights, adds FastStack to the Start menu, and upgrades an
+  installed version in place. To run FastStack without installing it, download
+  the portable `FastStack-windows-x64.zip` instead, unzip it, and run
+  `FastStack.exe`. See
+  [Installing FastStack on Windows](docs/install/INSTALL-Windows.md).
 - **macOS:** Download the macOS ZIP archive, extract it, and move FastStack to
   your Applications folder. On first launch you need to right-click the app
   and choose **Open** to bypass Gatekeeper.
@@ -195,8 +199,8 @@ faststack "C:\path\to\photos"
 
 - `Right Arrow`: Next Image
 - `Left Arrow`: Previous Image
-- `Shift+Right Arrow`: Jump forward 10 images in loupe view
-- `Shift+Left Arrow`: Jump back 10 images in loupe view
+- `Shift+Right Arrow`: Jump forward 10 images in loupe view; hold to scroll quickly through the folder
+- `Shift+Left Arrow`: Jump back 10 images in loupe view; hold to scroll quickly
 - `Shift+D`: Dodge & burn brush in the compact editor. Sliders set the brush recipe; left-drag paints, right/Alt-drag erases, `[`/`]` brush size, Space+drag or middle-drag pans, Ctrl+Z undoes a stroke, `M` (or hold Ctrl) shows the mask, Esc leaves brush mode. The compact editor's "Stack" button (with its input dropdown) switches to stack paint, which uses the same brush keys; right/Alt-drag restores the stack there
 - `G`: Jump to Image Number
 - `Alt+U`: Jump to the last uploaded image
@@ -311,7 +315,8 @@ browse and adjust without reaching for the mouse:
 
 - `Left` / `Right` — go to the previous / next image. (Any unsaved edits on the
   current image are committed first — see _Saving_ below.)
-- `Shift+Left` / `Shift+Right` — jump backward / forward 10 images.
+- `Shift+Left` / `Shift+Right` — jump backward / forward 10 images; hold to
+  scroll quickly.
 - `Up` / `Down` — raise / lower the **highlighted** slider. The highlighted row
   is tinted and outlined; Exposure is highlighted by default.
 - **Click a slider's label** (or its value) to make it the highlighted slider

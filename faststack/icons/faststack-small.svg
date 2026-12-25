@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- The icon for sizes below 48 px: two photos instead of three and a
+       heavier bolt, on whole pixels at 16 and 32 px. See faststack.svg. -->
+  <defs>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffb01a"/>
+      <stop offset="1" stop-color="#f4511e"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="0" width="24" height="24" rx="5" fill="#1fb4d6"/>
+  <rect x="0" y="6" width="26" height="26" rx="6" fill="#10202e"/>
+  <rect x="0" y="8" width="24" height="24" rx="5" fill="url(#front)"/>
+  <path d="M14.5 10 L4.5 21.5 H10.5 L8.5 30 L19.5 18 H13 Z" fill="#ffffff"
+        stroke="#ffffff" stroke-width="1" stroke-linejoin="round"/>
+</svg>

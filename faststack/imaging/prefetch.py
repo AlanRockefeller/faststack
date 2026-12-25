@@ -2435,6 +2435,35 @@ class Prefetcher:
                 self._submit_after_future(future, decode_after_future, decode_args)
             return future
 
+    def scan_capacity(self) -> tuple[int, bool]:
+        """How many frames an accelerated scan may decode at once.
+
+        The flag is True when speculative decoding is paused (a save with
+        ``core.prefetch_constrained_workers = 0``) and the one frame has to go
+        to the reserved demand worker.
+        """
+        limit = min(self.speculative_decode_workers, self.executor.concurrency_limit)
+        return (limit, False) if limit > 0 else (1, True)
+
+    def submit_scan_frame(
+        self, index: int, *, reserved: bool = False
+    ) -> Optional[Future]:
+        """Decode one photo an accelerated scan is about to reach."""
+        with self._futures_lock:
+            future = self.submit_task(
+                index,
+                self.generation,
+                priority=reserved,
+                quality="fast",
+                queue_priority=None if reserved else _PRIORITY_PREFETCH_BASE,
+            )
+            if future is not None and not reserved:
+                # Preload All may have it queued behind thousands of others.
+                self._bump_executor_priority(
+                    self.executor, future, _PRIORITY_PREFETCH_BASE
+                )
+            return future
+
     def _submit_after_future(
         self,
         future: _DecodeTaskFuture,

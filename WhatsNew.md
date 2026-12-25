@@ -15,7 +15,10 @@ The highlights of each version. Every change is listed in the
 
 ## Unreleased
 
+- Holding Shift+arrow now shows the photos flying past instead of a frozen picture.
+- Windows: a proper installer, with Start menu entry, easy upgrades and clean uninstall.
 - iNaturalist upload: name plants, animals and other life too, not only fungi.
+- FastStack has an icon.
 
 ## 1.7.1 (2026-12-23)
 

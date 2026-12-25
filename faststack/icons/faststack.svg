@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- FastStack: a stack of photos with a lightning bolt. Used from 48 px up;
+       faststack-small.svg is the simplified drawing for smaller sizes.
+       After a change, run: python packaging/make_icons.py -->
+  <defs>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffb81f"/>
+      <stop offset="1" stop-color="#f4511e"/>
+    </linearGradient>
+    <linearGradient id="middle" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#35d0ea"/>
+      <stop offset="1" stop-color="#0e9bc0"/>
+    </linearGradient>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3f7be0"/>
+      <stop offset="1" stop-color="#2450a8"/>
+    </linearGradient>
+  </defs>
+  <rect x="80" y="12" width="164" height="164" rx="30" fill="url(#back)"/>
+  <rect x="40" y="40" width="176" height="176" rx="34" fill="#10202e"/>
+  <rect x="46" y="46" width="164" height="164" rx="30" fill="url(#middle)"/>
+  <rect x="6" y="74" width="176" height="176" rx="34" fill="#10202e"/>
+  <rect x="12" y="80" width="164" height="164" rx="30" fill="url(#front)"/>
+  <path d="M108 96 L48 170 H88 L76 228 L142 148 H101 Z" fill="#ffffff"
+        stroke="#ffffff" stroke-width="6" stroke-linejoin="round"/>
+</svg>
