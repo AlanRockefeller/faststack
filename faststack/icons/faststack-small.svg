@@ -1,15 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <!-- The icon for sizes below 48 px: two photos instead of three and a
-       heavier bolt, on whole pixels at 16 and 32 px. See faststack.svg. -->
-  <defs>
-    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffb01a"/>
-      <stop offset="1" stop-color="#f4511e"/>
-    </linearGradient>
-  </defs>
-  <rect x="8" y="0" width="24" height="24" rx="5" fill="#1fb4d6"/>
-  <rect x="0" y="6" width="26" height="26" rx="6" fill="#10202e"/>
-  <rect x="0" y="8" width="24" height="24" rx="5" fill="url(#front)"/>
-  <path d="M14.5 10 L4.5 21.5 H10.5 L8.5 30 L19.5 18 H13 Z" fill="#ffffff"
-        stroke="#ffffff" stroke-width="1" stroke-linejoin="round"/>
-</svg>
+<title>Camera aperture and stacked photos, simplified for small sizes</title>
+<rect width="32" height="32" fill="white"/>
+<g fill="none" stroke="#18283b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+<path d="M19 25 A8.5 8.5 0 1 1 8 13.7 L4.5 19.5 L8 25 M3.5 25 H13.5 L11.3 29.5"/>
+<path d="M9 8 V19 A2 2 0 0 0 11 21 H25"/>
+<rect x="13" y="3" width="16" height="14" rx="1.5"/>
+<path d="M14 15.5 L19 10 L24 15.5"/>
+<circle cx="25" cy="7" r="1.4" fill="#18283b" stroke="none"/>
+</g></svg>
