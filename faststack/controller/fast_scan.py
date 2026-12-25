@@ -257,7 +257,7 @@ class FastScanMixin:
         interval_ms = self._navigation_repeat_interval_ms
         # Steps the scan advances while a decode runs.
         lead = max(1, math.ceil(self._fast_scan_decode_ms / interval_ms))
-        previous = position
+        previous = None
         for step in range(lead, lead + self._FAST_SCAN_LOOKAHEAD + 1):
             if len(scan.in_flight) >= slots:
                 return
@@ -266,7 +266,8 @@ class FastScanMixin:
                 return  # The end of the list.
             previous = index
             if (
-                index in scan.in_flight
+                index == self.current_index
+                or index in scan.in_flight
                 or index in scan.failed
                 or self._fast_scan_cached(index)
             ):

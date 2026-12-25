@@ -215,6 +215,15 @@ def test_a_scan_ends_on_the_last_photo(viewer):
     assert v.current_index == 236
 
 
+def test_a_scan_ends_on_the_last_photo_when_decodes_are_slow(viewer):
+    # Every worker is still busy when the position gets to the end of the list.
+    v = viewer(count=237, workers=3, decode_ms=900)
+    v._begin_fast_scan_hold(1)
+    v.hold(4)
+    assert v.current_index == 236
+    assert v.prefetcher.submitted.count(236) == 1
+
+
 def test_unreadable_photos_are_passed_over(viewer):
     v = viewer()
     v.unreadable = set(range(100, 200, 10))

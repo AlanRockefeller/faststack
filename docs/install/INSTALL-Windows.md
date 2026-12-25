@@ -103,7 +103,7 @@ remove it, delete the folder.
 
 On Windows with Python 3.11 or newer, from a checkout of the source, with
 [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo/releases) (the
-`vc-x64` installer) and [Inno Setup 6](https://jrsoftware.org/isdl.php):
+`vc-x64` installer) and [Inno Setup 6.6](https://jrsoftware.org/isdl.php) or newer:
 
 ```powershell
 python -m pip install -e ".[bundle]"

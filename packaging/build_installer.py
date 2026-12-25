@@ -4,7 +4,7 @@
     python -m PyInstaller packaging/faststack.spec --noconfirm --clean
     python packaging/build_installer.py
 
-Writes artifacts/FastStack-windows-x64-setup.exe. Needs Inno Setup 6.3 or newer
+Writes artifacts/FastStack-windows-x64-setup.exe. Needs Inno Setup 6.6 or newer
 (winget install JRSoftware.InnoSetup); set ISCC to the full path of ISCC.exe if
 it is not in the usual place.
 """
@@ -36,7 +36,7 @@ def find_iscc() -> str:
     for candidate in candidates:
         if candidate and Path(candidate).is_file():
             return candidate
-    raise SystemExit("ISCC.exe was not found; install Inno Setup 6 or set ISCC")
+    raise SystemExit("ISCC.exe was not found; install Inno Setup 6.6 or set ISCC")
 
 
 def compiler_arguments() -> list[str]:

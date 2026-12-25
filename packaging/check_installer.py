@@ -73,9 +73,10 @@ def main() -> None:
     settings = ROAMING / "faststack" / "installer-check.ini"
     settings.parent.mkdir(parents=True, exist_ok=True)
     settings.write_text("kept")
-    photo = APP / "My photos" / "photo.jpg"
-    photo.parent.mkdir()
-    photo.write_text("kept")
+    photos = [APP / "My photos" / "photo.jpg", APP / "_internal" / "photo.jpg"]
+    photos[0].parent.mkdir()
+    for photo in photos:
+        photo.write_text("kept")
     stale = APP / "_internal" / "faststack-0.0.1.dist-info" / "METADATA"
     stale.parent.mkdir()
     stale.write_text("Version: 0.0.1")
@@ -85,8 +86,11 @@ def main() -> None:
     check(DESKTOP_SHORTCUT.is_file(), "desktop shortcut when asked for")
     links = [p.name for p in SHORTCUT.parent.rglob("*.lnk") if "FastStack" in p.name]
     check(links == ["FastStack.lnk"], "still one Start menu shortcut")
-    check(not stale.exists(), "leftovers of an older version are gone")
-    check(photo.is_file() and settings.is_file(), "photos and settings are kept")
+    check(not stale.parent.exists(), "an older version's metadata is gone")
+    metadata = [p.name for p in (APP / "_internal").glob("faststack-*.dist-info")]
+    check(len(metadata) == 1, "the new version's metadata is there")
+    check(all(p.is_file() for p in photos), "photos are kept")
+    check(settings.is_file(), "settings are kept")
 
     uninstaller = entry["UninstallString"].strip('"')
     check(run(uninstaller) == 0, "uninstalls")
@@ -96,12 +100,13 @@ def main() -> None:
         time.sleep(0.5)
     check(not installed_entries(), "is gone from Installed apps")
     check(not SHORTCUT.exists() and not DESKTOP_SHORTCUT.exists(), "shortcuts are gone")
-    left = [str(p.relative_to(APP)) for p in APP.rglob("*") if p.is_file()]
-    check(left == [str(photo.relative_to(APP))], "only the user's photo is left")
-    check(settings.is_file(), "settings are kept")
+    left = {p for p in APP.rglob("*") if p.is_file()}
+    check(left == set(photos), "only the user's photos are left")
+    check(settings.is_file(), "settings are still kept")
 
-    photo.unlink()
-    photo.parent.rmdir()
+    for photo in photos:
+        photo.unlink()
+        photo.parent.rmdir()
     APP.rmdir()
     settings.unlink()
 

@@ -1,4 +1,4 @@
-; The Windows installer, for Inno Setup 6.3 or newer.
+; The Windows installer, for Inno Setup 6.6 or newer.
 ; Build it with: python packaging/build_installer.py
 ;
 ; It installs for the current user only and never needs administrator rights.
@@ -48,10 +48,10 @@ OutputBaseFilename=FastStack-windows-x64-setup
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [InstallDelete]
-; Files that a newer version no longer has must go: a leftover
-; faststack-<old version>.dist-info would make FastStack report the old version.
-; Only the program's own library folder is cleared, and only where FastStack is.
-Type: filesandordirs; Name: "{app}\_internal"; Check: ReplacesFastStack
+; The version is part of these folder names, so an upgrade would leave the old
+; ones behind, and FastStack would report the old version. Everything else is
+; replaced file by file: nothing the user put in the folder may be deleted.
+Type: filesandordirs; Name: "{app}\_internal\*.dist-info"
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -63,10 +63,3 @@ Name: "{userdesktop}\FastStack"; Filename: "{app}\FastStack.exe"; AppUserModelID
 
 [Run]
 Filename: "{app}\FastStack.exe"; Description: "{cm:LaunchProgram,FastStack}"; Flags: nowait postinstall skipifsilent
-
-[Code]
-function ReplacesFastStack: Boolean;
-begin
-  Result := FileExists(ExpandConstant('{app}\FastStack.exe'))
-    and FileExists(ExpandConstant('{app}\_internal\base_library.zip'));
-end;
