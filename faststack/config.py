@@ -867,9 +867,10 @@ class AppConfig:
         else:
             log.info("Loading config from %s", self.config_path)
             try:
-                with self.config_path.open("r", encoding="utf-8") as config_file:
+                # utf-8-sig: Windows editors may put a byte-order mark first.
+                with self.config_path.open("r", encoding="utf-8-sig") as config_file:
                     self.config.read_file(config_file)
-            except (OSError, configparser.Error) as exc:
+            except (OSError, UnicodeDecodeError, configparser.Error) as exc:
                 log.warning(
                     "Could not read config %s; preserving it and recovering defaults: %s",
                     self.config_path,
@@ -996,9 +997,9 @@ class AppConfig:
             return configparser.ConfigParser(interpolation=None)
         latest = configparser.ConfigParser(interpolation=None)
         try:
-            with self.config_path.open("r", encoding="utf-8") as config_file:
+            with self.config_path.open("r", encoding="utf-8-sig") as config_file:
                 latest.read_file(config_file)
-        except (OSError, configparser.Error) as exc:
+        except (OSError, UnicodeDecodeError, configparser.Error) as exc:
             log.warning("Current config is unreadable and cannot be merged: %s", exc)
             return None
         return latest

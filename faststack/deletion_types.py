@@ -85,6 +85,7 @@ class DeleteJob:
     previous_path: Optional[Path] = None
     visible_order_paths: List[Path] = field(default_factory=list)
     completed_undo_actions: List[tuple] = field(default_factory=list)
+    deleting_permanently: bool = False  # In the permanent-delete fallback
     future: Any = None
 
 

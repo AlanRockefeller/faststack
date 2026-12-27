@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import threading
 import time
 from contextlib import contextmanager
@@ -22,24 +23,31 @@ KNOWN_IMAGE_EXTENSIONS = frozenset(
 )
 _MISSING = object()
 
+_ENTRY_FIELDS = frozenset(
+    f.name for f in dataclasses.fields(EntryMetadata) if f.name != "unknown_fields"
+)
+_SIDECAR_FIELDS = frozenset(
+    f.name for f in dataclasses.fields(Sidecar) if f.name != "unknown_fields"
+)
+# Written by old releases and dropped on purpose: nothing reads them any more.
+_RETIRED_ENTRY_FIELDS = frozenset({"flag", "reject"})
+
 
 def _entrymetadata_from_json(meta: dict) -> EntryMetadata:
     """
-    Helper to create EntryMetadata from JSON dict, handling legacy fields
-    and filtering unknown keys.
+    Helper to create EntryMetadata from JSON dict, dropping legacy fields
+    and setting unknown ones aside so that saving keeps them.
     """
     try:
-        # Handle legacy keys
-        # Legacy 'flag' and 'reject' do not map to current EntryMetadata fields,
-        # so they will be filtered out by valid_keys check below.
-
-        # stack_id IS in the current model, so we keep it (don't delete it).
-
-        # Filter out unknown keys
-        valid_keys = {f.name for f in dataclasses.fields(EntryMetadata)}
-        filtered_meta = {k: v for k, v in meta.items() if k in valid_keys}
-
-        return EntryMetadata(**filtered_meta)
+        known = {k: v for k, v in meta.items() if k in _ENTRY_FIELDS}
+        unknown = {
+            k: copy.deepcopy(v)
+            for k, v in meta.items()
+            if k not in _ENTRY_FIELDS and k not in _RETIRED_ENTRY_FIELDS
+        }
+        return EntryMetadata(**known, unknown_fields=unknown)
+    except RecursionError:
+        raise  # The whole file is kept aside, see load().
     except Exception as e:
         log.warning(f"Error parsing metadata entry: {e}")
         return EntryMetadata()
@@ -48,11 +56,14 @@ def _entrymetadata_from_json(meta: dict) -> EntryMetadata:
 def _entrymetadata_to_json(meta: EntryMetadata) -> dict:
     """Convert EntryMetadata to a detached JSON-ready dict.
 
-    ``edit_state`` is the only nested mutable field, so copying it explicitly
-    detaches the entry without a full deepcopy — this runs once per entry on
-    every save, which is a UI-thread cost on large folders.
+    ``edit_state`` and ``unknown_fields`` are the only nested mutable fields, so
+    copying them explicitly detaches the entry without a full deepcopy — this
+    runs once per entry on every save, which is a UI-thread cost on large folders.
     """
     data = meta.__dict__.copy()
+    unknown = data.pop("unknown_fields", None)
+    if unknown:
+        data.update(copy.deepcopy(unknown))
     edit_state = data.get("edit_state")
     if edit_state is None:
         data.pop("edit_state", None)
@@ -142,6 +153,7 @@ def _sidecar_file_text(payload: dict) -> str:
 def _sidecar_to_json(sidecar: Sidecar) -> dict:
     """Return a detached JSON payload for a sidecar."""
     return {
+        **copy.deepcopy(sidecar.unknown_fields),
         "version": sidecar.version,
         "last_index": sidecar.last_index,
         "last_path": sidecar.last_path,
@@ -189,6 +201,11 @@ def _sidecar_from_json(data: dict) -> Sidecar:
         ambiguous_legacy_keys=[
             key for key in ambiguous_legacy_keys if isinstance(key, str) and key
         ],
+        unknown_fields={
+            key: copy.deepcopy(value)
+            for key, value in data.items()
+            if key not in _SIDECAR_FIELDS
+        },
     )
 
 
@@ -582,6 +599,23 @@ def _directory_has_images(directory: Path) -> bool:
     return False
 
 
+def _file_identity(path: Path) -> object:
+    """Equal for two names of one file, or None if ``path`` is no file.
+
+    On macOS "a.jpg" also finds "a.JPG", so comparing names is not enough. Some
+    network drives report no file number; there the names have to do.
+    """
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(status.st_mode):
+        return None
+    if status.st_ino:
+        return status.st_dev, status.st_ino
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
 class SidecarManager:
     def __init__(self, directory: Path, watcher, debug: bool = False):
         self.directory = directory
@@ -648,15 +682,11 @@ class SidecarManager:
             if not candidate.is_absolute():
                 candidate = self.directory / candidate
             matches = {
-                os.path.normcase(os.path.abspath(str(path)))
-                for suffix in JPG_EXTENSIONS
-                for path in (
-                    candidate.with_suffix(suffix),
-                    candidate.with_suffix(suffix.upper()),
-                )
-                if path.is_file()
+                _file_identity(candidate.with_suffix(suffix))
+                for extension in JPG_EXTENSIONS
+                for suffix in (extension, extension.upper())
             }
-            if len(matches) > 1:
+            if len(matches - {None}) > 1:
                 recorded.add(key)
                 changed = True
                 log.warning(
@@ -712,11 +742,13 @@ class SidecarManager:
         the bad file in place to break every subsequent save too.
         """
         try:
-            with self.path.open("r") as f:
-                payload = json.load(f)
+            with self.path.open("r", encoding="utf-8-sig") as f:
+                # Merging copies the values; one nested too deep for that makes
+                # the file as unusable as a damaged one.
+                payload = copy.deepcopy(json.load(f))
         except FileNotFoundError:
             return None
-        except (OSError, json.JSONDecodeError) as e:
+        except (OSError, ValueError, RecursionError) as e:  # as in load()
             log.warning(f"Ignoring unreadable sidecar file {self.path}: {e}")
             return None
         if not isinstance(payload, dict):
@@ -746,7 +778,7 @@ class SidecarManager:
             # the older stamp and the next save falls back to a full merge,
             # which is the safe direction to be wrong in.
             self._baseline_stamp = self._disk_stamp()
-            with self.path.open("r") as f:
+            with self.path.open("r", encoding="utf-8-sig") as f:
                 data = json.load(f)
             json_load_time = time.perf_counter() - t_start
             if not isinstance(data, dict):
@@ -766,7 +798,10 @@ class SidecarManager:
             log.info(f"No sidecar file found at {self.path}. Creating new one.")
             self._baseline_stamp = None
             return Sidecar()
-        except (OSError, json.JSONDecodeError, TypeError) as e:
+        except (OSError, ValueError, TypeError, RecursionError) as e:
+            # ValueError covers text that is not JSON and bytes that are not
+            # UTF-8, RecursionError values nested too deep to handle: either
+            # way the file is kept and backed up on the next save.
             self._load_failed = True
             log.warning(
                 "Could not read sidecar %s; using safe in-memory state and "
@@ -851,13 +886,13 @@ class SidecarManager:
                     self._dirty = False
                     self._last_save_error = None
                     return True
-                recovered_payload = None
+                theirs = None
                 with _sidecar_write_lock(self._write_lock_path):
-                    if self._load_failed:
-                        recovered_payload = self._read_disk_payload()
-                        if recovered_payload is not None:
-                            self._load_failed = False
-                        elif self.path.exists():
+                    if self._load_failed or not self._disk_matches_baseline():
+                        theirs = self._read_disk_payload()
+                        if theirs is None and self.path.exists():
+                            # Damaged, or from another version: either when we
+                            # loaded it or by a write since then.
                             recovery_backup = self.path.with_name(
                                 f"{self.path.name}.unreadable-{time.time_ns()}.bak"
                             )
@@ -867,25 +902,14 @@ class SidecarManager:
                                 recovery_backup,
                             )
                             self._recovery_backup_notice = recovery_backup
-                            self._load_failed = False
-                        else:
-                            self._load_failed = False
+                        self._load_failed = False
 
-                    theirs = (
-                        recovered_payload
-                        if recovered_payload is not None
-                        else (
-                            None
-                            if self._disk_matches_baseline()
-                            else self._read_disk_payload()
-                        )
-                    )
                     if theirs is None:
                         # Either nobody has touched the file since our baseline,
-                        # or what is there is unreadable/pre-v2 and load() has
-                        # already discarded it. Both mean there is nothing to
-                        # merge, so write our state straight out. This keeps a
-                        # legacy or corrupt file from making every save a no-op.
+                        # or what is there is unreadable/pre-v2 and now backed
+                        # up. Both mean there is nothing to merge, so write our
+                        # state straight out. This keeps a legacy or corrupt
+                        # file from making every save a no-op.
                         atomic_write_text(self.path, _sidecar_file_text(ours))
                         self._baseline_payload = ours
                         self._baseline_stamp = self._disk_stamp()
@@ -919,6 +943,7 @@ class SidecarManager:
                     self.data.ambiguous_legacy_keys[:] = (
                         merged_data.ambiguous_legacy_keys
                     )
+                    self.data.unknown_fields = merged_data.unknown_fields
                     for key in list(self.data.entries):
                         if key not in merged_data.entries:
                             del self.data.entries[key]
@@ -940,7 +965,7 @@ class SidecarManager:
                 self._last_save_error = None
                 return True
 
-            except (OSError, TypeError, ValueError, json.JSONDecodeError) as e:
+            except (OSError, TypeError, ValueError, RecursionError) as e:
                 self._last_save_error = str(e)
                 log.error(f"Failed to merge or save sidecar file {self.path}: {e}")
                 return False

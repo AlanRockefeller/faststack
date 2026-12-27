@@ -122,6 +122,9 @@ class EntryMetadata:
     todo: bool = False
     todo_date: Optional[str] = None
     batch: bool = False
+    # Fields of this entry that this version does not know, as read. They are
+    # written back, so an older FastStack does not erase a newer one's data.
+    unknown_fields: Dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -142,6 +145,8 @@ class Sidecar:
     # stem when migration was first attempted, remember that ambiguity so the
     # metadata cannot silently attach to whichever file happens to survive.
     ambiguous_legacy_keys: List[str] = dataclasses.field(default_factory=list)
+    # Folder-level values this version does not know (see EntryMetadata).
+    unknown_fields: Dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass

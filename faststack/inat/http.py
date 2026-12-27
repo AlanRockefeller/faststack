@@ -57,6 +57,26 @@ class ApiError(Exception):
 Transport = Callable[[str, str, dict[str, str], Optional[bytes], float], HttpResponse]
 
 
+class _SameHostAuthorization(request.HTTPRedirectHandler):
+    """Follows redirects, but keeps the token from any other host.
+
+    urllib copies every header to the new address. The token is only for the
+    server it was given to, so another host, port or scheme does not get it.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(new.full_url) != _origin(req.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
+def _origin(url: str) -> tuple[str, Optional[str], Optional[int]]:
+    parts = parse.urlsplit(url)
+    default = {"http": 80, "https": 443}.get(parts.scheme)
+    return parts.scheme, parts.hostname, parts.port or default
+
+
 def _urllib_transport(
     method: str,
     url: str,
@@ -65,8 +85,9 @@ def _urllib_transport(
     timeout: float,
 ) -> HttpResponse:
     req = request.Request(url, data=body, headers=headers, method=method)
+    opener = request.build_opener(_SameHostAuthorization)
     try:
-        with request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return HttpResponse(
                 status=resp.status,
                 headers={k.lower(): v for k, v in resp.headers.items()},

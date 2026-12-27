@@ -1,6 +1,7 @@
 """Non-destructive image editor: crop, rotate, exposure, contrast, WB, sharpness."""
 
 import copy
+import hashlib
 import io
 import logging
 import math
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-from PIL import ExifTags, Image, ImageFilter, ImageOps
+from PIL import ExifTags, Image, ImageFilter, ImageOps, JpegImagePlugin
 
 from faststack.imaging.jpeg import TURBO_AVAILABLE, decode_jpeg_rgb
 
@@ -772,6 +773,158 @@ def sanitize_exif_orientation(exif_bytes: bytes | None) -> bytes | None:
     except Exception:
         # If we can't parse/sanitize, safest is to drop EXIF to avoid rotation bugs
         return None
+
+
+_JPEG_SUFFIXES = (".jpg", ".jpeg", ".jpe")
+# A JPEG's XMP: the main packet, and the parts of one too big for a segment.
+_XMP_HEADERS = (
+    b"http://ns.adobe.com/xap/1.0/\x00",
+    b"http://ns.adobe.com/xmp/extension/\x00",
+)
+# An extended part: header, MD5 of the whole packet, its length, this offset.
+_XMP_PART_HEAD = len(_XMP_HEADERS[1]) + 32 + 4 + 4
+_XML_MARKUP = re.compile(
+    rb"""<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|<(?:"[^"]*"|'[^']*'|[^<>"'])*>""",
+    re.DOTALL,
+)
+_XML_ELEMENT = re.compile(rb"<([^\s/>!?]+)")
+_XML_ATTRIBUTE = re.compile(rb"""\s([^\s=<]+)\s*=\s*(["'])(.*?)\2""", re.DOTALL)
+_XMP_TIFF_PREFIX = re.compile(
+    rb"""xmlns(:[^\s=:]+)?\s*=\s*["']http://ns\.adobe\.com/tiff/1\.0/["']"""
+)
+_XMP_TURNED = re.compile(rb"\s*([2-8])\s*(?:<|$)")
+
+
+def _upright_xmp(packet: bytes) -> bytes:
+    """An XMP packet with its TIFF orientation set to 1; the length stays.
+
+    Only the property itself changes, not a caption that quotes it.
+    """
+    names = {
+        prefix[1:] + b":Orientation" if prefix else b"Orientation"
+        for prefix in _XMP_TIFF_PREFIX.findall(packet)
+    }
+    if not any(name in packet for name in names):
+        return packet
+    result = bytearray(packet)
+    for tag in _XML_MARKUP.finditer(packet):
+        element = _XML_ELEMENT.match(tag[0])
+        if element is None:
+            continue
+        if element[1] in names:
+            value = _XMP_TURNED.match(packet, tag.end())
+            if value:
+                result[value.start(1)] = ord("1")
+        for attribute in _XML_ATTRIBUTE.finditer(packet, tag.start(), tag.end()):
+            # A default namespace is for elements only.
+            in_tiff = b":" in attribute[1] and attribute[1] in names
+            value = in_tiff and _XMP_TURNED.match(attribute[3])
+            if value:
+                result[attribute.start(3) + value.start(1)] = ord("1")
+    return bytes(result)
+
+
+def _upright_xmp_segments(segments: List[bytes]) -> List[bytes]:
+    """The XMP segments of a JPEG, for a copy whose pixels are upright."""
+    main_header = _XMP_HEADERS[0]
+    result = list(segments)
+    parts: Dict[bytes, List[int]] = {}
+    for i, data in enumerate(segments):
+        if data.startswith(main_header):
+            result[i] = main_header + _upright_xmp(data[len(main_header) :])
+        else:
+            parts.setdefault(data[35:67], []).append(i)
+    for digest, indices in parts.items():
+        # The parts are cut anywhere, so look at the packet as a whole.
+        indices.sort(key=lambda i: segments[i][71:_XMP_PART_HEAD])
+        packet = b"".join(segments[i][_XMP_PART_HEAD:] for i in indices)
+        upright = _upright_xmp(packet)
+        if upright == packet:
+            continue
+        # The main packet names the extended one by its MD5.
+        new_digest = hashlib.md5(upright, usedforsecurity=False).hexdigest().upper()
+        reference = (
+            rb"""(HasExtendedXMP(?:\s*=\s*["']|(?:\s[^<>]{0,500})?>\s*))"""
+            + re.escape(digest)
+        )
+        start = 0
+        for i in indices:
+            end = start + len(segments[i]) - _XMP_PART_HEAD
+            head = segments[i][:_XMP_PART_HEAD]
+            result[i] = head.replace(digest, new_digest.encode()) + upright[start:end]
+            start = end
+        for i, data in enumerate(result):
+            if data.startswith(main_header):
+                result[i] = re.sub(reference, rb"\g<1>" + new_digest.encode(), data)
+    return result
+
+
+def _read_jpeg_header(path: Path) -> Tuple[List[bytes], Optional[int], bool]:
+    """(XMP segments, chroma subsampling, stored sideways) of a JPEG.
+
+    The subsampling is Pillow's number (0: 4:4:4, 1: 4:2:2, 2: 4:2:0, -1: some
+    other layout), or None for a photo that is not three-channel.
+    """
+    with Image.open(path) as header:  # reads the header, decodes nothing
+        if not isinstance(header, JpegImagePlugin.JpegImageFile):
+            return [], None, False
+        segments = [
+            data
+            for name, data in header.applist
+            if name == "APP1" and data.startswith(_XMP_HEADERS)
+        ]
+        sampling = (
+            JpegImagePlugin.get_sampling(header) if header.layers == 3 else None
+        )
+        sideways = get_exif_orientation(path, exif=header.getexif()) >= 5
+    return segments, sampling, sideways
+
+
+def _jpeg_save_options(
+    target: Path, source: Optional[Path], *, rotation: int = 0
+) -> Dict[str, Any]:
+    """Pillow options for saving the edited version of a photo at ``target``.
+
+    source: the file the edited pixels were loaded from. After an earlier save
+    that is the backup, and ``target`` the previous result.
+
+    A JPEG keeps the color resolution of ``source`` and its XMP (ratings,
+    keywords, captions). The XMP comes from ``target`` when that has any: a tag
+    may have been added since the backup was made.
+    """
+    options: Dict[str, Any] = {"quality": 95}
+    if target.suffix.lower() not in _JPEG_SUFFIXES:
+        return options
+
+    segments: List[bytes] = []
+    for path in dict.fromkeys((target, source)):
+        if path is None or path.suffix.lower() not in _JPEG_SUFFIXES:
+            continue
+        try:
+            xmp, sampling, sideways = _read_jpeg_header(path)
+        except FileNotFoundError:
+            continue
+        except Exception as e:
+            log.warning("Saving without the XMP of %s: %s", path, e)
+            continue
+        segments = segments or xmp
+        if path == source and sampling is not None:
+            if sampling == 1 and sideways != (rotation % 180 != 0):
+                # 4:2:2 halves the color across only. Turned a quarter, it
+                # would be halved the other way too.
+                sampling = 0
+            # -1: a layout Pillow cannot write, so keep all of the color.
+            options["subsampling"] = max(0, sampling)
+
+    if segments:
+        # Whole segments rather than Pillow's ``xmp``, which only takes the
+        # main packet. The pixels are upright, as sanitize_exif_orientation
+        # says in the EXIF.
+        options["extra"] = b"".join(
+            b"\xff\xe1" + (len(data) + 2).to_bytes(2, "big") + data
+            for data in _upright_xmp_segments(segments)
+        )
+    return options
 
 
 def create_backup_file(
@@ -5398,7 +5551,12 @@ class ImageEditor:
                 arr_u8 = _float01_to_u8(dithered_float)
                 img_u8 = Image.fromarray(arr_u8, mode="RGB")
 
-                save_kwargs = {"quality": 95}
+                base_kwargs = _jpeg_save_options(
+                    original_path,
+                    snapshot.get("source_filepath"),
+                    rotation=int(edits_snapshot.get("rotation", 0) or 0),
+                )
+                save_kwargs = dict(base_kwargs)
                 if main_exif:
                     save_kwargs["exif"] = main_exif
                 if source_icc_bytes:
@@ -5419,7 +5577,7 @@ class ImageEditor:
                         original_path,
                         metadata_error,
                     )
-                    fallback_kwargs = {"quality": 95}
+                    fallback_kwargs = dict(base_kwargs)
                     if source_icc_bytes:
                         fallback_kwargs["icc_profile"] = source_icc_bytes
                     img_u8.save(tmp_path, **fallback_kwargs)
@@ -5702,7 +5860,11 @@ class ImageEditor:
             if self.original_image is not None
             else None
         )
-        save_kwargs = {"quality": 95}
+        # The fast paths never rotate, so the source's layout fits as it is.
+        base_kwargs = _jpeg_save_options(
+            original_path, self.source_filepath or self.current_filepath
+        )
+        save_kwargs = dict(base_kwargs)
         if exif_bytes:
             save_kwargs["exif"] = exif_bytes
         if icc_bytes:
@@ -5721,7 +5883,7 @@ class ImageEditor:
                     original_path,
                     metadata_error,
                 )
-                fallback_kwargs = {"quality": 95}
+                fallback_kwargs = dict(base_kwargs)
                 if icc_bytes:
                     fallback_kwargs["icc_profile"] = icc_bytes
                 img_u8.save(tmp_path, **fallback_kwargs)

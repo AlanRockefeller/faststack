@@ -11,9 +11,10 @@ PURPOSE:
 DESIGN GOALS:
   - Read the Lightroom catalog once and export all green-labeled paths to a text file.
   - Later, read that text file as many times as desired to update FastStack JSON files.
-  - Match FastStack entries by exact lowercase stem.
+  - Find each photo by name, ignoring case, and name its FastStack entry the way the
+    app does (see EntryKeys).
   - Create new FastStack entries (and the JSON itself) for green-labeled files not yet
-    tracked. Each green-labeled file gets its own entry under its own exact stem — a
+    tracked. Each green-labeled file gets its own entry — a
     Lightroom export like "IMG_1234 Description.JPG" is a distinct file from the
     original "IMG_1234.ORF" and is tracked separately.
   - Propagate uploaded state to sibling originals: if an exported file's stem starts
@@ -60,6 +61,14 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
+
+# FastStack's own modules decide how a photo is named in faststack.json. They
+# need nothing beyond the standard library.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from faststack.io.indexer import JPG_EXTENSIONS, find_images  # noqa: E402
+from faststack.io.sidecar import SidecarManager  # noqa: E402
+from faststack.models import Sidecar  # noqa: E402
 
 PROGRAM_NAME = "green2faststack"
 DEFAULT_UPLOADED_DATE = "1970-01-01"
@@ -116,7 +125,7 @@ This tool has two modes:
 
 2) JSON mode
    Read a previously exported text file of green-labeled paths and update a
-   FastStack faststack.json file by matching entries on lowercase stem. Green-
+   FastStack faststack.json file, naming entries the way the app does. Green-
    labeled files in the target directory that are not yet tracked in the JSON
    get new entries created with uploaded=True. If no faststack.json exists,
    one is created. This is intended for cases where Lightroom is no longer
@@ -129,7 +138,8 @@ This tool has two modes:
 What this tool hopes to accomplish:
 - Preserve historical "uploaded" decisions you made in Lightroom Classic.
 - Let FastStack reflect those decisions without needing to reopen Lightroom.
-- Work naturally with RAW/JPG pairs by matching same-stem entries.
+- Work naturally with RAW/JPG pairs: the app shows a pair as one photo, and either
+  file's green label marks it.
 - Handle Lightroom exports that have descriptions appended to the original
   filename (e.g. "IMG_1234 Trip Name stacked.JPG" derived from "IMG_1234.ORF").
   The export is tracked as its own FastStack entry, and the original is also
@@ -140,16 +150,16 @@ Important limitations and behavior:
   to be mounted or present on disk.
 - JSON mode reads only from the exported text file, not from the .lrcat.
 - JSON mode updates one faststack.json at a time. If none exists, one is created.
-- Matching is by exact lowercase stem. IMG_0001.ORF and IMG_0001.JPG both map to
-  the same FastStack key "img_0001". But "IMG_0001 Description.JPG" is a different
-  file with its own key "img_0001 description" — it gets its own FastStack entry.
+- Names are compared without regard to case. IMG_0001.ORF and IMG_0001.JPG are one
+  photo in FastStack and share an entry. But "IMG_0001 Description.JPG" is a
+  different file — it gets its own FastStack entry.
 - After processing green-listed files, the tool scans the target directory for
   sibling originals whose stem is a prefix of a green stem (separated by a space).
   Those originals are also marked uploaded, since the exported version was derived
   from them. This is upload-state propagation, not stem remapping.
 - JSON mode sanity-checks whether the exported file paths currently exist on disk
   and includes those counts in the summary. These existence checks are best-effort
-  and do not affect the stem-based matching.
+  and do not affect the name matching.
 - If an entry is already uploaded in faststack.json, it is left unchanged and
   counted as already present.
 - Existing uploaded_date values are preserved. If a matching entry is newly marked
@@ -181,8 +191,8 @@ Cross-platform path resolution:
     2. On WSL/Linux: if the path looks like a Windows drive letter (C:/... or C:\\...),
        try /mnt/c/... (lowercase drive letter).
     3. On Windows: if the path looks like /mnt/c/..., try C:/... instead.
-  These are best-effort for the summary counts only. The actual stem-based matching
-  into FastStack does NOT depend on file existence.
+  These are best-effort for the summary counts only. The actual matching into
+  FastStack does NOT depend on file existence.
 
 Examples:
   Export green paths from a catalog:
@@ -304,19 +314,24 @@ def normalize_catalog_path(
 
 
 def stem_key_from_path(path_str: str) -> str:
-    """Extract the exact lowercase stem (filename without extension) as a FastStack key.
+    """Lowercase stem (filename without extension), to compare names with.
 
-    Each distinct filename stem becomes its own FastStack entry. For example:
+    Not the name of a FastStack entry: EntryKeys decides that. For example:
       IMG_0001.ORF            -> 'img_0001'
-      IMG_0001.JPG            -> 'img_0001'       (same key — RAW/JPG pair)
-      IMG_0001 Description.JPG -> 'img_0001 description'  (different key — separate file)
+      IMG_0001.JPG            -> 'img_0001'       (same photo — RAW/JPG pair)
+      IMG_0001 Description.JPG -> 'img_0001 description'  (separate file)
 
     This function does NOT strip descriptions or map exports back to original
     stems. Lightroom exports with appended text are distinct files that get
     their own entries. Upload-state propagation to related originals is handled
     separately by the sibling-matching logic in update_faststack_json().
     """
-    return Path(path_str).stem.lower()
+    return Path(_file_name(path_str)).stem.lower()
+
+
+def _file_name(path_str: str) -> str:
+    """The last part of a catalog path, whichever slashes it was written with."""
+    return path_str.replace("\\", "/").rsplit("/", 1)[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -334,8 +349,8 @@ def stem_key_from_path(path_str: str) -> str:
 #
 # The functions below try multiple path forms to give a best-effort existence
 # check. This is used ONLY for the summary counts ("X files exist on disk").
-# The actual stem-based matching into FastStack does NOT depend on whether the
-# file is found on disk.
+# The actual matching into FastStack does NOT depend on whether the file is
+# found on disk.
 # ---------------------------------------------------------------------------
 
 # Matches Windows drive-letter paths like "C:/..." or "C:\..."
@@ -658,6 +673,102 @@ def _path_is_in_dir(path_str: str, dir_normalized: str) -> bool:
     return parent == dir_normalized
 
 
+class _AppKeyRules(SidecarManager):
+    """The app's naming rules for one folder, without touching its sidecar."""
+
+    def load(self) -> Sidecar:
+        return Sidecar()
+
+    def save(self, *, replace_unreadable: bool = False) -> bool:
+        return True
+
+
+class EntryKeys:
+    """Finds the faststack.json entry the app uses for a photo in one folder."""
+
+    def __init__(self, folder: Path, data: dict) -> None:
+        self._folder = folder
+        self._entries = data["entries"]
+        self.moved = False  # an entry got today's name, see _key_for
+        recorded = data.get("ambiguous_legacy_keys")
+        self._rules = _AppKeyRules(folder, None)
+        # As the app does on opening the folder: find entries that could belong
+        # to either of two JPGs. Those stay where they are.
+        self._rules.data.entries = dict.fromkeys(self._entries)
+        if isinstance(recorded, list):
+            self._rules.data.ambiguous_legacy_keys = [
+                key for key in recorded if isinstance(key, str)
+            ]
+        self._rules._record_ambiguous_legacy_keys()
+        self._ambiguous = set(self._rules.data.ambiguous_legacy_keys)
+        # FastStack for Windows names entries in lowercase. Its folders are
+        # often updated from WSL, where names keep their case; follow Windows
+        # there unless the file already shows that a Linux FastStack writes it.
+        # Capitals without .jpg prove nothing: old Windows versions wrote those.
+        self._windows_names = (
+            _RUNNING_IN_WSL
+            and _WSL_MOUNT_RE.match(f"{folder}/") is not None
+            and all(
+                key == key.lower()
+                for key in self._entries
+                if Path(key).suffix.lower() in JPG_EXTENSIONS
+            )
+        )
+        # Entries under any other name the app still understands, such as a
+        # full path; as in the app, the first one counts.
+        self._older_names: dict[str, str] = {}
+        for key, entry in self._entries.items():
+            if key not in self._ambiguous and isinstance(entry, dict):
+                today = self._rules._stable_key_from_key(key, check_fs=True)
+                self._older_names.setdefault(
+                    today.lower() if self._windows_names else today, key
+                )
+        # Every file of a photo leads to the file the app shows it by.
+        self._by_name: dict[str, list[Path]] = {}
+        self._by_stem: dict[str, list[Path]] = {}
+        for image in find_images(folder) if folder.is_dir() else []:
+            for member in {image.path, image.raw_pair or image.path}:
+                self._by_name.setdefault(member.name.lower(), []).append(image.path)
+            self._by_stem.setdefault(image.path.stem.lower(), []).append(image.path)
+
+    def for_file(self, name: str) -> str:
+        """The entry name for a file, which need not be on disk (any more)."""
+        listed = self._folder / name
+        photos = self._by_name.get(name.lower())
+        if not photos and listed.suffix.lower() not in JPG_EXTENSIONS:
+            # A RAW that was moved away: the JPG of that name is the photo. A
+            # missing JPG is a photo of its own.
+            photos = self._by_stem.get(listed.stem.lower())
+        # With two candidates nothing says which one was meant.
+        if not photos or len(photos) > 1 or listed in photos:
+            return self._key_for(listed)
+        return self._key_for(photos[0])
+
+    def _key_for(self, photo: Path) -> str:
+        """The app's name for this photo's entry.
+
+        An entry under an older name moves to today's, as it does when the app
+        opens the photo; some of its features look only there.
+        """
+        stable, older, need_probe = self._rules._lookup_keys(photo)
+        if self._windows_names:
+            stable, lower, probe = self._rules._lookup_keys(
+                photo.with_name(photo.name.lower())
+            )
+            older, need_probe = [*lower, *older], need_probe | probe
+        if stable in self._entries:
+            return stable
+        for key in [*older, self._older_names.get(stable)]:
+            if not isinstance(self._entries.get(key), dict) or key in self._ambiguous:
+                continue
+            if key in need_probe and self._rules._jpeg_stem_is_ambiguous(photo):
+                continue
+            self._entries[stable] = self._entries.pop(key)
+            self.moved = True
+            break
+        return stable
+
+
 EMPTY_FASTSTACK_JSON = {
     "version": 2,
     "last_index": 0,
@@ -676,7 +787,7 @@ def update_faststack_json(
     """Update a FastStack JSON file based on a previously exported paths file.
 
     Each green-labeled file in the target directory is matched or created as
-    its own FastStack entry under its exact lowercase stem. A Lightroom export
+    its own FastStack entry, named the way the app names it. A Lightroom export
     like "IMG_1234 Description.JPG" is a distinct file from the original
     "IMG_1234.ORF" and gets its own entry — this is not stem remapping.
 
@@ -759,45 +870,50 @@ def update_faststack_json(
     summary.json_entries_total = len(entries)
     changed = False
 
+    entry_keys = EntryKeys(target_dir, data)
+
     # Process green stems that are in this directory. Each green-labeled file
-    # gets its own entry under its exact stem — an export with an appended
-    # description is a separate file and a separate entry from the original.
+    # gets its own entry — an export with an appended description is a separate
+    # file and a separate entry from the original.
     for stem in sorted(dir_stems.keys()):
         source_paths = dir_stems[stem]
+        keys = dict.fromkeys(
+            entry_keys.for_file(_file_name(path_str)) for path_str in source_paths
+        )
+        for key in keys:
+            if key in entries:
+                # Existing entry — mark uploaded if not already.
+                summary.matching_entries_found += 1
+                entry = entries[key]
+                if not isinstance(entry, dict):
+                    logger.warn(
+                        f"Skipping malformed FastStack entry {key!r}: not an object"
+                    )
+                    continue
 
-        if stem in entries:
-            # Existing entry — mark uploaded if not already.
-            summary.matching_entries_found += 1
-            entry = entries[stem]
-            if not isinstance(entry, dict):
-                logger.warn(
-                    f"Skipping malformed FastStack entry for stem {stem!r}: not an object"
-                )
-                continue
+                ensure_faststack_entry_shape(entry)
+                logger.debug(f"Existing entry {key!r}, source paths: {source_paths}")
 
-            ensure_faststack_entry_shape(entry)
-            logger.debug(f"Existing entry {stem!r}, source paths: {source_paths}")
+                if entry.get("uploaded") is True:
+                    summary.already_uploaded += 1
+                    logger.verbose(f"Already uploaded: {key}")
+                    continue
 
-            if entry.get("uploaded") is True:
-                summary.already_uploaded += 1
-                logger.verbose(f"Already uploaded: {stem}")
-                continue
-
-            entry["uploaded"] = True
-            if not entry.get("uploaded_date"):
-                entry["uploaded_date"] = uploaded_date
-            summary.newly_marked_uploaded += 1
-            changed = True
-            logger.verbose(f"Marking uploaded: {stem}")
-        else:
-            # New entry — create it with uploaded=True.
-            new_entry = dict(DEFAULT_FASTSTACK_ENTRY_SHAPE)
-            new_entry["uploaded"] = True
-            new_entry["uploaded_date"] = uploaded_date
-            entries[stem] = new_entry
-            summary.newly_created_entries += 1
-            changed = True
-            logger.verbose(f"Creating new entry: {stem}")
+                entry["uploaded"] = True
+                if not entry.get("uploaded_date"):
+                    entry["uploaded_date"] = uploaded_date
+                summary.newly_marked_uploaded += 1
+                changed = True
+                logger.verbose(f"Marking uploaded: {key}")
+            else:
+                # New entry — create it with uploaded=True.
+                new_entry = dict(DEFAULT_FASTSTACK_ENTRY_SHAPE)
+                new_entry["uploaded"] = True
+                new_entry["uploaded_date"] = uploaded_date
+                entries[key] = new_entry
+                summary.newly_created_entries += 1
+                changed = True
+                logger.verbose(f"Creating new entry: {key}")
 
     # Propagate uploaded state to sibling originals. A green-labeled export
     # like "20250705-P7058257 Costa Rica Amal stacked.JPG" is a processed
@@ -830,11 +946,12 @@ def update_faststack_json(
         ".srw",
         ".x3f",
     }
-    dir_file_stems: set[str] = set()
+    dir_file_stems: dict[str, list[str]] = {}
     if target_dir.is_dir():
-        for child in target_dir.iterdir():
-            if child.is_file() and child.suffix.lower() in IMAGE_EXTENSIONS:
-                dir_file_stems.add(child.stem.lower())
+        for child in sorted(target_dir.iterdir()):
+            suffix = child.suffix.lower()
+            if child.is_file() and suffix in IMAGE_EXTENSIONS | JPG_EXTENSIONS:
+                dir_file_stems.setdefault(child.stem.lower(), []).append(child.name)
 
     green_stem_set = set(dir_stems.keys())
     for file_stem in sorted(dir_file_stems):
@@ -850,29 +967,35 @@ def update_faststack_json(
             # Already handled directly as a green stem.
             continue
 
-        if file_stem in entries:
-            entry = entries[file_stem]
-            if not isinstance(entry, dict):
-                continue
-            ensure_faststack_entry_shape(entry)
-            if entry.get("uploaded") is True:
-                continue
-            entry["uploaded"] = True
-            if not entry.get("uploaded_date"):
-                entry["uploaded_date"] = uploaded_date
-            summary.sibling_originals_marked += 1
-            changed = True
-            logger.verbose(f"Marking sibling original uploaded: {file_stem}")
-        else:
-            new_entry = dict(DEFAULT_FASTSTACK_ENTRY_SHAPE)
-            new_entry["uploaded"] = True
-            new_entry["uploaded_date"] = uploaded_date
-            entries[file_stem] = new_entry
-            summary.sibling_originals_marked += 1
-            changed = True
-            logger.verbose(f"Creating sibling original entry: {file_stem}")
+        names = dir_file_stems[file_stem]
+        if sum(Path(name).suffix.lower() in JPG_EXTENSIONS for name in names) > 1:
+            logger.verbose(f"Two JPGs could be the original, marking none: {names}")
+            continue
+        keys = dict.fromkeys(entry_keys.for_file(name) for name in names)
+        for key in keys:
+            if key in entries:
+                entry = entries[key]
+                if not isinstance(entry, dict):
+                    continue
+                ensure_faststack_entry_shape(entry)
+                if entry.get("uploaded") is True:
+                    continue
+                entry["uploaded"] = True
+                if not entry.get("uploaded_date"):
+                    entry["uploaded_date"] = uploaded_date
+                summary.sibling_originals_marked += 1
+                changed = True
+                logger.verbose(f"Marking sibling original uploaded: {key}")
+            else:
+                new_entry = dict(DEFAULT_FASTSTACK_ENTRY_SHAPE)
+                new_entry["uploaded"] = True
+                new_entry["uploaded_date"] = uploaded_date
+                entries[key] = new_entry
+                summary.sibling_originals_marked += 1
+                changed = True
+                logger.verbose(f"Creating sibling original entry: {key}")
 
-    should_write_json = changed or summary.json_created
+    should_write_json = changed or entry_keys.moved or summary.json_created
 
     if should_write_json and not dry_run:
         if json_path.exists():

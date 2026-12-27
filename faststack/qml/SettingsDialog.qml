@@ -257,6 +257,10 @@ Window {
             return
         }
 
+        // The number fields take their text over when they lose the focus. On
+        // macOS a click on Save leaves it where it is, so move it here.
+        saveButton.forceActiveFocus()
+
         state.set_focus_stacker_path(settingsDialog.focusStackerPath)
         state.set_image_editor_path(settingsDialog.imageEditorPath)
         state.set_rawtherapee_path(settingsDialog.rawtherapeePath)

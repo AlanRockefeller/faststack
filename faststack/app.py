@@ -869,9 +869,10 @@ class AppController(
         self._preload_operation: Optional[dict] = None
         self._last_rendered_preview_index: int = -1
         self._last_rendered_preview_gen: int = -1
-        self._batch_al_indices: list = []
+        self._batch_al_paths: list = []
         self._batch_al_pos: int = 0
         self._batch_al_processed: int = 0
+        self._batch_al_missing: int = 0
         self._batch_al_cancelled: bool = False
         self._batch_al_t_start: float = 0.0
 
@@ -1407,6 +1408,14 @@ class AppController(
         self._auto_adjust_save_timer.timeout.connect(
             self._fire_auto_adjust_save_debounce
         )
+
+        # Ends a drag of the saturation slider: each step only redraws the
+        # current photo; the settings file and the photos around it wait for
+        # the last one.
+        self._saturation_settle_timer = QTimer(self)
+        self._saturation_settle_timer.setSingleShot(True)
+        self._saturation_settle_timer.setInterval(300)
+        self._saturation_settle_timer.timeout.connect(self._finish_saturation_change)
 
         # Debounce timer for crash-recovery session persistence. Flushes the
         # current image path plus an index fallback to the folder sidecar and
@@ -8090,6 +8099,7 @@ class AppController(
         if not self._undo_entry_is_for_this_folder(data, "stacks"):
             return False
         snapshot = self._filter_identity_snapshot
+        groups = self._restore_delete_groups(data, data["groups"])
         if data["blocked"]:
             # The stacks could not be shown in this image list, so they were
             # only on disk: put the stored identities back as they were.
@@ -8104,10 +8114,10 @@ class AppController(
         else:
             if self._filter_enabled and snapshot is not None:
                 # Hidden members live only here until the filter lifts.
-                snapshot["stack_groups"] = copy.deepcopy(data["groups"])
+                snapshot["stack_groups"] = copy.deepcopy(groups)
                 snapshot["stack_start"] = data["start"]
                 snapshot["stack_end"] = data["end"]
-            self.stacks = self._rebuild_ranges_from_paths(data["groups"])
+            self.stacks = self._rebuild_ranges_from_paths(groups)
             persisted = self._persist_stack_state()
         self.stack_start_index = self._visible_index_for_path(data["start"])
         self.stack_end_index = self._visible_index_for_path(data["end"])
@@ -8120,6 +8130,53 @@ class AppController(
         self.update_status_message("Restored cleared stacks")
         return True
 
+    def _clear_delete_groups(self, kind: str) -> dict[str, Any]:
+        """Forget the batches or stacks saved for the deletes still running.
+
+        Photos these give back must not bring a cleared group back. Returns what
+        _restore_delete_groups() needs when the clear is undone.
+        """
+        jobs = self._pending_delete_jobs.values()
+        paths = [f"{kind}_start_path"] + (["stack_end_path"] if kind == "stack" else [])
+        saved = [(self, f"_delete_{kind}_path_groups", [])]
+        saved += [(self, f"_delete_{name}", None) for name in paths]
+        for job in jobs:
+            if job.ui_state is not None:
+                saved.append((job.ui_state, f"saved_{kind}_paths", []))
+                saved += [(job.ui_state, f"saved_{name}", None) for name in paths]
+        previous = [(owner, name, getattr(owner, name)) for owner, name, _ in saved]
+        for owner, name, empty in saved:
+            setattr(owner, name, empty)
+        return {
+            "saved": previous,
+            "groups": [
+                group
+                for _owner, name, value in previous
+                if name.endswith(("_groups", "_paths"))
+                for group in value
+            ],
+            "deleted": {
+                self._key(image.path) for job in jobs for _i, image in job.removed_items
+            },
+        }
+
+    def _restore_delete_groups(
+        self, data: dict[str, Any], groups: List[List[Path]]
+    ) -> List[List[Path]]:
+        """Undo _clear_delete_groups(): running deletes get their groups back.
+
+        Returns the cleared ``groups`` with the photos in them that were being
+        deleted at the time of the clear and have come back since.
+        """
+        cleared = data.get("delete_groups")
+        if not cleared:
+            return groups
+        if self._pending_delete_jobs:
+            for owner, name, value in cleared["saved"]:
+                setattr(owner, name, value)
+        back = cleared["deleted"] & self._path_to_index.keys()
+        return self._groups_with_returned(groups, cleared["groups"], back)
+
     def _undo_clear_batches(self, data: dict[str, Any]) -> bool:
         """Restore the batches removed by the last clear_all_batches()."""
         if not self._undo_entry_is_for_this_folder(data, "batches"):
@@ -8127,7 +8184,8 @@ class AppController(
         preserved_path = self._current_image_path()
         present = {self._key(image.path) for image in self._all_images}
         restored_keys: set[str] = set()
-        for path in data["paths"]:
+        returned = self._restore_delete_groups(data, [])
+        for path in [*data["paths"], *(path for group in returned for path in group)]:
             key = self._key(path)
             if key not in present:
                 continue  # Deleted or moved since; never recreate its entry.
@@ -8169,6 +8227,9 @@ class AppController(
         self.stacks = []
         self.stack_start_index = None
         self.stack_end_index = None
+        delete_groups = self._clear_delete_groups("stack")
+        if undo_data is not None:
+            undo_data["delete_groups"] = delete_groups
         # Do NOT clear batches here
 
         persisted = self._persist_stack_state(clear_all=True)
@@ -8195,6 +8256,7 @@ class AppController(
             if self._filter_enabled and snapshot is not None
             else self._capture_filter_identity()["batch_start"]
         )
+        delete_groups = self._clear_delete_groups("batch")
         batched_paths: list[Path] = []
         for image in self._all_images:
             meta = self.sidecar.get_metadata(image.path, create=False, migrate=False)
@@ -8213,6 +8275,7 @@ class AppController(
                         "directory": str(self.image_dir),
                         "paths": batched_paths,
                         "start": batch_start,
+                        "delete_groups": delete_groups,
                         "live_edit_mark": (
                             self._get_current_preview_session_provenance()
                         ),
@@ -9027,23 +9090,36 @@ class AppController(
 
     @Slot(float)
     def set_saturation_factor(self, factor: float):
-        """Sets saturation factor and refreshes images."""
+        """Sets saturation factor and redraws the current photo.
+
+        Called for every step of a slider drag. _finish_saturation_change does
+        the rest once the slider rests.
+        """
         factor = max(0.0, min(1.0, factor))  # Clamp to 0-1
-        log.info("Setting saturation factor to: %.2f", factor)
+        log.debug("Setting saturation factor to: %.2f", factor)
         config.set("color", "saturation_factor", str(factor))
-        config.save()
+        self._saturation_settle_timer.start()
 
         # Only refresh if in saturation mode
         if self.get_color_mode() == "saturation":
-            self.image_cache.clear()
             self.prefetcher.cancel_all()
             self._bump_display_generation()
-            self.prefetcher.update_prefetch(self.current_index)
+            self.prefetcher.update_prefetch(self.current_index, radius_limit=0)
             self.sync_ui_state()
             self._restart_quality_decode_timer()
 
         # Notify QML
         self.ui_state.saturationFactorChanged.emit()
+
+    def _finish_saturation_change(self) -> None:
+        """Save the slider's last value and decode the photos around with it."""
+        self._saturation_settle_timer.stop()
+        config.save()
+        if self._shutting_down or self.get_color_mode() != "saturation":
+            return
+        # Frames of the earlier steps can never be shown again.
+        self.image_cache.retain_generations(self._reachable_display_generations())
+        self.prefetcher.update_prefetch(self.current_index)
 
     @Slot()
     def show_color_information_dialog(self):
@@ -10207,14 +10283,27 @@ class AppController(
     def _perm_delete_worker(
         job_id: int,
         items: list,
+        cancel_event: Optional[threading.Event] = None,
     ) -> dict:
-        """Background worker: performs permanent deletion. No Qt access."""
+        """Background worker: performs permanent deletion. No Qt access.
+
+        ``cancel_event`` (undo) is honoured between photos: a JPG and its RAW
+        go together, and whatever has not been deleted yet is left alone.
+        """
         perm_success = []
         perm_fail = []
 
         perm_changed = []
 
-        for item in items:
+        for position, item in enumerate(items):
+            if cancel_event is not None and cancel_event.is_set():
+                log.info(
+                    "Permanent delete job %d cancelled; %d photo(s) kept",
+                    job_id,
+                    len(items) - position,
+                )
+                perm_fail.extend((kept[0], kept[1]) for kept in items[position:])
+                break
             idx, img = item[:2]
             work_item = item[2] if len(item) > 2 else None
             try:
@@ -10537,7 +10626,7 @@ class AppController(
                 self._record_permanently_deleted_identities(
                     [img.path for _index, img in result.perm_success]
                 )
-                if metadata_saved:
+                if metadata_saved and not job.undo_requested:
                     self.update_status_message(
                         f"Permanently deleted {len(result.perm_success)} images"
                     )
@@ -10552,7 +10641,9 @@ class AppController(
                         if img.raw_pair:
                             self._suppressed_paths[self._key(img.raw_pair)] = now + ttl
 
-            if result.perm_fail:
+            if job.undo_requested:
+                self._finish_undone_permanent_delete(result, job)
+            elif result.perm_fail:
                 # Rollback failures (they have original indices)
                 # Note: job context is required for rollback (restores index/batches/focus)
                 self._rollback_ui_items(result.perm_fail, job)
@@ -10562,7 +10653,9 @@ class AppController(
                     )
 
             self._rebuild_path_to_index()
-            self.sync_ui_state()
+            self.sync_ui_state(
+                image_count_changed=job.undo_requested or bool(result.perm_fail)
+            )
             self._schedule_delete_refresh()
             self._clear_delete_identity_state_if_settled()
             return
@@ -10589,14 +10682,16 @@ class AppController(
         # 2b. Handle Policy 1: Auto-Restore if Undo Requested
         # If user hit Undo while worker was running, we must restore any moved files immediately.
         if job.undo_requested:
+            not_restored = []
             if result.successes:
                 log.info(
                     "Job %d was undone mid-flight; auto-restoring %d moved files",
                     job.job_id,
                     len(result.successes),
                 )
-                self._auto_restore_moved_files(result.successes)
-            # Do NOT record history.
+                not_restored = self._auto_restore_moved_files(result.successes)
+                self._keep_undo_for_unrestored(not_restored, job)
+            # Do NOT record history for the files that are back.
             # Failures/Cancelled items are already handled by the undo_delete logic (restored to UI)
             # or simply ignored because they never moved.
 
@@ -10620,7 +10715,11 @@ class AppController(
                     self._post_undo_refresh_and_select(target_image.path)
 
             # Update status
-            self.update_status_message("Deletion cancelled (files restored)")
+            self.update_status_message(
+                self._undone_delete_status(
+                    len(job.removed_items) - len(not_restored), 0, len(not_restored)
+                )
+            )
             self._schedule_delete_refresh()
             self._clear_delete_identity_state_if_settled()
             return
@@ -10688,23 +10787,120 @@ class AppController(
         self._schedule_delete_refresh()
         self._clear_delete_identity_state_if_settled()
 
-    def _auto_restore_moved_files(self, successes: List[DeleteRecord]) -> None:
-        """Policy 1: Automatically move files back from recycle bin if undo was requested."""
-        restored = 0
+    def _auto_restore_moved_files(
+        self, successes: List[DeleteRecord]
+    ) -> List[DeleteRecord]:
+        """Policy 1: Automatically move files back from recycle bin if undo was requested.
+
+        Returns the photos that are not (completely) back.
+        """
+        not_restored = []
         for s in successes:
+            complete = True
             # Restore JPG
             if s.jpg and s.recycled_jpg:
                 ok, reason = self._restore_from_recycle_bin_safe(s.jpg, s.recycled_jpg)
-                if ok:
-                    restored += 1
-                else:
+                if not ok:
+                    complete = False
                     log.error("Failed to auto-restore JPG %s: %s", s.jpg, reason)
 
             # Restore RAW
             if s.raw and s.recycled_raw:
                 ok, reason = self._restore_from_recycle_bin_safe(s.raw, s.recycled_raw)
                 if not ok:
+                    complete = False
                     log.error("Failed to auto-restore RAW %s: %s", s.raw, reason)
+            if not complete:
+                not_restored.append(s)
+        return not_restored
+
+    def _keep_undo_for_unrestored(
+        self, records: List[DeleteRecord], job: DeleteJob
+    ) -> None:
+        """Leave a delete entry in the undo history for photos still in the bin."""
+        for s in records:
+            in_bin = [p for p in (s.recycled_jpg, s.recycled_raw) if p and p.exists()]
+            if not s.jpg or not s.recycled_jpg or not in_bin:
+                continue
+            record = ((s.jpg, s.recycled_jpg), (s.raw, s.recycled_raw))
+            self.active_recycle_bins.add(s.recycled_jpg.parent)
+            if record not in self.delete_history:
+                self.delete_history.append(record)
+            # Where the delete was: actions taken since then stay in front.
+            position = next(
+                (
+                    index
+                    for index, entry in enumerate(self.undo_history)
+                    if entry[2] > job.timestamp
+                ),
+                len(self.undo_history),
+            )
+            self.undo_history.insert(position, ("delete", record, job.timestamp))
+
+    @staticmethod
+    def _undone_delete_status(restored: int, deleted: int, in_bin: int) -> str:
+        """Say what became of the photos of a deletion that was undone."""
+        if not deleted and not in_bin:
+            return "Deletion cancelled (files restored)"
+        parts = [f"{restored} restored"]
+        if deleted:
+            parts.append(f"{deleted} already permanently deleted")
+        if in_bin:
+            parts.append(f"{in_bin} still in the recycle bin")
+        return "Deletion undone: " + ", ".join(parts)
+
+    def _finish_undone_permanent_delete(
+        self, result: DeleteResult, job: DeleteJob
+    ) -> None:
+        """Undo stopped a permanent delete: put back everything that still exists."""
+        # Photos of the same batch that did reach the recycle bin come back as
+        # well, as they do when undo stops the recycling itself.
+        records = [
+            DeleteRecord(jpg=jpg, recycled_jpg=jpg_bin, raw=raw, recycled_raw=raw_bin)
+            for _type, ((jpg, jpg_bin), (raw, raw_bin)), _when in (
+                job.completed_undo_actions
+            )
+        ]
+        for _type, record, _when in job.completed_undo_actions:
+            if record in self.delete_history:
+                self.delete_history.remove(record)
+        not_restored = self._auto_restore_moved_files(records)
+        self._keep_undo_for_unrestored(not_restored, job)
+
+        # The recycled photos were taken out of the rollback groups when their
+        # move succeeded. Start again from the groups as they were.
+        ui = job.ui_state
+        if ui is not None:
+            self._delete_batch_path_groups = [g[:] for g in ui.saved_batch_paths]
+            self._delete_stack_path_groups = [g[:] for g in ui.saved_stack_paths]
+            self._delete_batch_start_path = ui.saved_batch_start_path
+            self._delete_stack_start_path = ui.saved_stack_start_path
+            self._delete_stack_end_path = ui.saved_stack_end_path
+        kept = [item for item in job.removed_items if item[1].path.exists()]
+        kept_keys = {self._key(image.path) for _index, image in kept}
+        self._record_permanently_deleted_identities(
+            [
+                image.path
+                for _index, image in job.removed_items
+                if self._key(image.path) not in kept_keys
+            ]
+        )
+        self._rollback_ui_items(kept, job)
+        self.image_cache.release_tombstones(
+            [
+                path
+                for _index, image in kept
+                for path in (image.path, image.raw_pair)
+                if path is not None
+            ]
+        )
+        # A photo whose RAW is still in the bin is not counted as restored.
+        without_raw = sum(1 for s in not_restored if s.jpg and s.jpg.exists())
+        self.update_status_message(
+            self._undone_delete_status(
+                len(kept) - without_raw, len(result.perm_success), len(not_restored)
+            )
+        )
 
     def _handle_delete_failures(self, result: DeleteResult, job: DeleteJob) -> None:
         """Handle items that failed to delete. Rollback UI or prompt for perm delete."""
@@ -10783,6 +10979,7 @@ class AppController(
                 # ASYNC permanent delete
                 # Put job back in pending map so _on_delete_finished can find it again
                 self._pending_delete_jobs[job.job_id] = job
+                job.deleting_permanently = True
                 self._register_pending_delete_paths(job.job_id, job.work_items)
 
                 work_by_key = {
@@ -10821,6 +11018,7 @@ class AppController(
                     self._perm_delete_worker,
                     job.job_id,
                     permanent_items,
+                    job.cancel_event,
                 )
                 job.future = fut
                 fut.add_done_callback(_on_perm_done)
@@ -10941,6 +11139,29 @@ class AppController(
         if self._index_rescan_needed and not self._index_scan_inflight:
             self._maybe_start_index_scan()
 
+    def _groups_with_returned(
+        self, current: List[List[Path]], saved: List[List[Path]], returned: set[str]
+    ) -> List[List[Path]]:
+        """The current path groups, with returned photos back in their saved ones.
+
+        Whatever else changed since the delete stays as it is now.
+        """
+        groups = [{self._key(path): path for path in group} for group in current]
+        group_of = {key: group for group in groups for key in group}
+        for saved_group in saved:
+            keyed = {self._key(path): path for path in saved_group}
+            merged = {key: path for key, path in keyed.items() if key in returned}
+            if not merged:
+                continue
+            for key in keyed:
+                group = group_of.get(key)
+                if group:
+                    merged.update(group)
+                    group.clear()
+            group_of.update(dict.fromkeys(merged, merged))
+            groups.append(merged)
+        return [list(group.values()) for group in groups if group]
+
     def _rollback_ui_items(self, items: List[Tuple[int, Any]], job: DeleteJob) -> bool:
         """Restore items by stable path identity in the delete transaction order."""
         if not items:
@@ -10949,6 +11170,18 @@ class AppController(
         self._begin_direct_image_transition("delete rollback restored the image list")
 
         current_path = self._current_image_path()
+        current_batches = self._resolve_ranges_to_paths(self.batches)
+        current_stacks = self._resolve_ranges_to_paths(self.stacks)
+        batch_start, stack_start, stack_end = (
+            self.image_files[index].path
+            if index is not None and 0 <= index < len(self.image_files)
+            else None
+            for index in (
+                self.batch_start_index,
+                self.stack_start_index,
+                self.stack_end_index,
+            )
+        )
         images_by_key = {self._key(img.path): img for img in self.image_files}
         filtered_order = [
             self._key(image.path)
@@ -11010,33 +11243,31 @@ class AppController(
         # identity. Numeric snapshots are retained only for compatibility.
         ui = job.ui_state
         if ui is not None:
-            batch_groups = self._delete_batch_path_groups or ui.saved_batch_paths
-            self.batches = self._rebuild_ranges_from_paths(batch_groups)
-            batch_start_path = (
-                self._delete_batch_start_path or ui.saved_batch_start_path
+            returned = {self._key(image.path) for _index, image in items}
+            self.batches = self._rebuild_ranges_from_paths(
+                self._groups_with_returned(
+                    current_batches,
+                    self._delete_batch_path_groups or ui.saved_batch_paths,
+                    returned,
+                )
             )
-            self.batch_start_index = (
-                self._path_to_index.get(self._key(batch_start_path))
-                if batch_start_path is not None
-                else None
+            self.batch_start_index = self._visible_index_for_path(
+                batch_start or self._delete_batch_start_path or ui.saved_batch_start_path
             )
             metadata_saved = self._finalize_batch_state(emit=False, sync=False)
 
-            stack_groups = self._delete_stack_path_groups or ui.saved_stack_paths
-            self.stacks = self._rebuild_ranges_from_paths(stack_groups)
-            stack_start_path = (
-                self._delete_stack_start_path or ui.saved_stack_start_path
+            self.stacks = self._rebuild_ranges_from_paths(
+                self._groups_with_returned(
+                    current_stacks,
+                    self._delete_stack_path_groups or ui.saved_stack_paths,
+                    returned,
+                )
             )
-            stack_end_path = self._delete_stack_end_path or ui.saved_stack_end_path
-            self.stack_start_index = (
-                self._path_to_index.get(self._key(stack_start_path))
-                if stack_start_path is not None
-                else None
+            self.stack_start_index = self._visible_index_for_path(
+                stack_start or self._delete_stack_start_path or ui.saved_stack_start_path
             )
-            self.stack_end_index = (
-                self._path_to_index.get(self._key(stack_end_path))
-                if stack_end_path is not None
-                else None
+            self.stack_end_index = self._visible_index_for_path(
+                stack_end or self._delete_stack_end_path or ui.saved_stack_end_path
             )
             metadata_saved = self._persist_stack_state()
             self._metadata_cache_index = (-1, -1)
@@ -11796,6 +12027,14 @@ class AppController(
                 job.undo_requested = True
                 job.user_undone = True  # Keep for logic that checks if user intervened
 
+                if job.deleting_permanently:
+                    # Some of these files may already be gone for good, so
+                    # nothing is shown as restored until the worker has said
+                    # which: see _finish_undone_permanent_delete.
+                    self.update_status_message("Stopping the permanent delete...")
+                    log.info("Undo asked permanent delete job %d to stop", job_id)
+                    return
+
                 # Restore removed items to in-memory list immediately
                 removed_items = job.removed_items
                 previous_index = job.previous_index
@@ -11902,6 +12141,14 @@ class AppController(
                 log.warning(
                     "Restore skipped for %s: destination already exists", jpg_src.name
                 )
+            elif (
+                reason == "missing_in_bin"
+                and jpg_src.exists()
+                and raw_bin is not None
+                and raw_bin.exists()
+            ):
+                # An earlier undo brought the JPG back but not its RAW.
+                log.info("%s is already back; restoring its RAW", jpg_src.name)
             elif reason == "missing_in_bin":
                 # The recycled file is gone (e.g. recycle bin was emptied) —
                 # retrying this undo can never succeed, so don't re-append it.
@@ -12079,6 +12326,9 @@ class AppController(
         self._shutting_down = True  # set EARLY to make all slots no-op
         self._exif_pending_path = None
         log.info("Application shutting down (Qt cleanup).")
+
+        if self._saturation_settle_timer.isActive():
+            self._finish_saturation_change()
 
         # Drop the startup constraint: its release callbacks are now no-ops.
         # Save/refinement reasons stay until their own completion paths run or
@@ -12779,6 +13029,7 @@ class AppController(
         return {
             field_name: getattr(meta, field_name)
             for field_name in EntryMetadata.__dataclass_fields__
+            if field_name != "unknown_fields"  # not ours to restore
         }
 
     @staticmethod
@@ -18925,9 +19176,25 @@ class AppController(
         """Auto-level every image in the current batch, one at a time via event loop."""
         if self._block_auto_adjust_during_crop():
             return
-        batch_indices = sorted(self._get_batch_indices())
-        if not batch_indices:
+        # Paths, not positions: a rescan between two steps can move every row.
+        batch_paths = [
+            self.image_files[index].path
+            for index in sorted(self._get_batch_indices())
+            if 0 <= index < len(self.image_files)
+        ]
+        if not batch_paths:
             self.update_status_message("No images in batch.")
+            return
+        # A photo whose save is still running would be levelled from the pixels
+        # on disk, without the edits that save is about to write.
+        if self._block_if_saving(*batch_paths):
+            return
+        # The run reuses the editor, so edits on the photo on screen are saved
+        # first, as navigation does. Synchronously: the photo may be in the
+        # batch, and nothing is discarded when the save fails.
+        if not self._flush_current_live_edit_session_for_drag(
+            saving_status="Saving edits before batch auto levels..."
+        ):
             return
 
         self._clear_active_auto_adjust_state(
@@ -18935,14 +19202,15 @@ class AppController(
             clear_editor=True,
         )
 
-        self._batch_al_indices = batch_indices
+        self._batch_al_paths = batch_paths
         self._batch_al_pos = 0
         self._batch_al_processed = 0
+        self._batch_al_missing = 0
         self._batch_al_cancelled = False
         self._batch_al_t_start = time.perf_counter()
 
         self.dialog_opened("batch-auto-levels")
-        self.batchAutoLevelsProgress.emit(0, len(batch_indices))
+        self.batchAutoLevelsProgress.emit(0, len(batch_paths))
         QTimer.singleShot(0, self._batch_auto_levels_step)
 
     def cancel_batch_auto_levels(self):
@@ -18951,19 +19219,24 @@ class AppController(
 
     def _batch_auto_levels_step(self):
         """Process one image, then schedule the next via QTimer."""
-        indices = self._batch_al_indices
-        total = len(indices)
+        paths = self._batch_al_paths
+        total = len(paths)
 
         if self._batch_al_cancelled or self._batch_al_pos >= total:
             self._batch_auto_levels_done()
             return
 
-        idx = indices[self._batch_al_pos]
-        try:
-            if self._apply_auto_levels_at_index(idx):
-                self._batch_al_processed += 1
-        except Exception as e:
-            log.warning("batch auto levels: error on index %d: %s", idx, e)
+        path = paths[self._batch_al_pos]
+        idx = self._visible_index_for_path(path)
+        if idx is None:
+            log.warning("batch auto levels: %s is no longer in the list", path)
+            self._batch_al_missing += 1
+        else:
+            try:
+                if self._apply_auto_levels_at_index(idx):
+                    self._batch_al_processed += 1
+            except Exception as e:
+                log.warning("batch auto levels: error on %s: %s", path, e)
 
         self._batch_al_pos += 1
         self.batchAutoLevelsProgress.emit(self._batch_al_pos, total)
@@ -18974,7 +19247,8 @@ class AppController(
     def _batch_auto_levels_done(self):
         """Finish batch auto levels — refresh state and report."""
         processed = self._batch_al_processed
-        total = len(self._batch_al_indices)
+        total = len(self._batch_al_paths)
+        missing = self._batch_al_missing
         cancelled = self._batch_al_cancelled
         elapsed_ms = int((time.perf_counter() - self._batch_al_t_start) * 1000)
 
@@ -18997,16 +19271,20 @@ class AppController(
             self.batchAutoLevelsFinished.emit(processed, total)
 
         if cancelled:
-            msg = f"Batch auto levels cancelled: {processed}/{total} processed ({elapsed_ms} ms)"
+            msg = f"Batch auto levels cancelled: {processed}/{total} processed"
         else:
-            msg = f"Batch auto levels complete: {processed}/{total} processed ({elapsed_ms} ms)"
+            msg = f"Batch auto levels complete: {processed}/{total} processed"
+        if missing:
+            msg += f", {missing} no longer in the list"
+        msg += f" ({elapsed_ms} ms)"
         self.update_status_message(msg)
         log.info(msg)
 
         # Cleanup
-        del self._batch_al_indices
+        del self._batch_al_paths
         del self._batch_al_pos
         del self._batch_al_processed
+        del self._batch_al_missing
         del self._batch_al_cancelled
         del self._batch_al_t_start
 

@@ -4,6 +4,7 @@ import io
 from fractions import Fraction
 from pathlib import Path
 
+import pytest
 from PIL import Image, TiffImagePlugin
 
 from faststack.io import exif_restore as er
@@ -141,6 +142,54 @@ def test_other_frames_are_not_used(tmp_path):
     _camera_jpg(tmp_path / "IMG_0001.JPG")
     for name in ("PB230008.JPG", "IMG_0002.JPG"):
         assert er.restore_exif(_stripped_jpg(tmp_path / name), settle_s=0.05) is None
+
+
+@pytest.mark.parametrize(
+    ("photo", "same_day"),
+    [
+        ("2024-08-12 14.33.05.jpg", "2024-08-12 09.10.11.jpg"),
+        ("20240812 143305.jpg", "20240812 091011.jpg"),
+        ("12.08.2024 14.33.jpg", "12.08.2024 09.10.jpg"),
+        ("2024-08-12T14 33 05.jpg", "2024-08-12T14 10 11.jpg"),
+        ("2024 Ecuador 12.jpg", "2024 Ecuador 11.jpg"),
+        ("Ecuador2024 12.jpg", "Ecuador2024 11.jpg"),
+        ("2024-12-١٢T14 30.jpg", "2024-12-١٢T14 00.jpg"),
+    ],
+)
+def test_photos_that_share_a_date_are_not_one_frame(tmp_path, photo, same_day):
+    _camera_jpg(tmp_path / same_day)
+    stripped = _stripped_jpg(tmp_path / photo)
+    before = stripped.read_bytes()
+
+    assert er.sibling_sources(stripped) == []
+    assert er.restore_exif(stripped, settle_s=0.05) is None
+    assert stripped.read_bytes() == before
+
+
+def test_a_date_named_photo_still_uses_its_own_other_files(tmp_path):
+    _camera_jpg(tmp_path / "2024-08-12 09.10.11.jpg", when="2024:08:12 09:10:11")
+    _orf(tmp_path / "2024-08-12 14.33.05.ORF", when="2024:08:12 14:33:05")
+    stripped = _stripped_jpg(tmp_path / "2024-08-12 14.33.05.jpg")
+
+    assert er.restore_exif(stripped, settle_s=0.05).source == "2024-08-12 14.33.05.ORF"
+    assert _read(stripped)[1][er.TAG_DATETIME_ORIGINAL] == "2024:08:12 14:33:05"
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        "PB237900",
+        "IMG_1234",
+        "DSC02024",
+        "_MG_0012",
+        "IMG_E1234",
+        "IMG_20240812_143305",
+        "IMG_20123456",  # digits that are no date
+    ],
+)
+def test_a_name_that_starts_with_a_frame_number(frame):
+    assert er.frame_of(Path(f"{frame} stacked-openfocus.jpg")) == frame
+    assert er.frame_of(Path(f"{frame}-backup2.jpg")) == frame
 
 
 def test_splice_keeps_xmp_and_replaces_old_exif():
