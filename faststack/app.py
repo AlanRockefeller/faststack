@@ -7309,22 +7309,31 @@ class AppController(
                 self._batch_metadata_key(self.image_files[i].path) for i in indices
             )
 
+    def _has_undoable_saved_edit(self, key: str) -> bool:
+        """Whether Ctrl+Z can still undo a saved edit of the photo with this key."""
+        return any(
+            isinstance(data, dict)
+            and data.get("saved_path")
+            and self._batch_metadata_key(self._edit_undo_photo(data)) == key
+            for _action, data, _when in self.undo_history
+        )
+
+    def _keep_batched_if_not_undoable(self, photo: Path) -> None:
+        """After an edit reached the disk: with no undo entry to take it back,
+        the photo stays edited, so undoing a later edit leaves it batched."""
+        key = self._batch_metadata_key(photo)
+        if not self._has_undoable_saved_edit(key):
+            self._auto_batched_keys.discard(key)
+
     def _unbatch_after_edit_undo(self, photo: Path) -> None:
         """Take a photo out of the batch once the edit that put it there is undone.
 
-        It stays when the user batched it, or while Ctrl+Z can still undo a
-        saved edit of it. A filter may be hiding the photo.
+        It stays when the user batched it, or while it still has a saved edit.
+        A filter may be hiding the photo.
         """
         key = self._batch_metadata_key(photo)
-        if key not in self._auto_batched_keys:
+        if key not in self._auto_batched_keys or self._has_undoable_saved_edit(key):
             return
-        for _action, data, _when in self.undo_history:
-            if (
-                isinstance(data, dict)
-                and data.get("saved_path")
-                and self._batch_metadata_key(self._edit_undo_photo(data)) == key
-            ):
-                return
         self._auto_batched_keys.discard(key)
         meta = self.sidecar.get_metadata(photo, create=False)
         if meta is None or not meta.batch:
@@ -12873,15 +12882,9 @@ class AppController(
         metadata_path: Optional[Path] = None,
         metadata_before: Optional[dict] = None,
         sidecar: Optional[SidecarManager] = None,
-        photo_path: Optional[str] = None,
     ) -> dict:
-        """Build a backward-compatible undo payload for saved edit operations.
-
-        photo_path is the photo in the list, for a RAW mode save whose recipe
-        is kept under another file.
-        """
+        """Build a backward-compatible undo payload for saved edit operations."""
         return {
-            "photo_path": photo_path,
             "saved_path": str(saved_path),
             "backup_path": str(backup_path),
             "metadata_path": str(metadata_path) if metadata_path else None,
@@ -12892,9 +12895,7 @@ class AppController(
     @staticmethod
     def _edit_undo_photo(data: dict) -> Path:
         """The photo in the list that a saved edit's undo entry belongs to."""
-        return Path(
-            data.get("photo_path") or data.get("metadata_path") or data["saved_path"]
-        )
+        return Path(data.get("metadata_path") or data["saved_path"])
 
     @staticmethod
     def _parse_edit_undo_data(

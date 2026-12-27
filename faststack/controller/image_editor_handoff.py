@@ -298,6 +298,7 @@ class ImageEditorHandoffMixin:
                 meta.batch = True
                 self._auto_batched_keys.add(self._batch_metadata_key(path))
                 added += 1
+            self._keep_batched_if_not_undoable(path)
         if added:
             if not self._persist_sidecar():
                 return 0

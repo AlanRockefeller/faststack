@@ -1860,7 +1860,6 @@ class SavePipelineMixin:
                                 metadata_path=metadata_path,
                                 metadata_before=metadata_before,
                                 sidecar=save_sidecar,
-                                photo_path=save_image_path,
                             ),
                             time.time(),
                         )
@@ -1915,6 +1914,7 @@ class SavePipelineMixin:
                     else Path(saved_path)
                 )
                 self._auto_add_edited_to_batch_if_enabled(auto_add_path)
+                self._keep_batched_if_not_undoable(auto_add_path)
 
             if self.ui_state:
                 self.ui_state.variantBadgesChanged.emit()
