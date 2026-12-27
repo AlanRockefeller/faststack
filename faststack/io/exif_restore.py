@@ -63,6 +63,13 @@ _MAX_SIBLINGS = 8
 _DERIVED_SUFFIX_RE = re.compile(
     r"-(?:backup(?:-?\d+)?|working|linear)$", re.IGNORECASE
 )
+# Dates at the start of a name (2024-08-12, 20240812, 12.08.2024, Ecuador2024).
+# Many photos share one.
+_DATE_RE = re.compile(
+    r"(?:19|20)\d\d([-_.]?)\d\d\1\d\d"
+    r"|\d\d?[-_.]\d\d?[-_.](?:19|20)?\d\d"
+    r"|(?<=[A-Za-z]{5})(?:19|20)\d\d$"
+)
 _MAX_APP1_PAYLOAD = 65533  # a JPEG segment's length field counts itself
 
 
@@ -129,11 +136,16 @@ def base_name(stem: str) -> str:
 def frame_of(path: Path) -> str:
     """The camera's frame number at the start of the name ("PB237900" for
     "PB237900 stacked-openfocus.jpg"), or the whole base name when it does
-    not start with one (a bare word like "IMG" or "sunset" is no frame)."""
+    not start with one (a bare word like "IMG" or "sunset" is no frame).
+
+    Two photos taken for one frame swap capture times and GPS, so a first word
+    that is a date or a bare number does not count: "2024-08-12 14.33.05" is
+    one photo of many that day."""
     base = base_name(Path(path).stem)
-    frame = base.split(" ", 1)[0]
-    if len(frame) >= 4 and any(ch.isdigit() for ch in frame):
-        return frame
+    word = base.split(" ", 1)[0]
+    number = _DATE_RE.sub("", word)
+    if re.search(r"[A-Za-z]", word) and len(re.findall(r"\d", number)) >= 3:
+        return word
     return base
 
 
