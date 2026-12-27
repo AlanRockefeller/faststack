@@ -8,6 +8,21 @@ Todo: More testing Linux / Mac. Create Windows .exe. Write better documentation 
 - Ctrl+Z takes a photo back out of the batch when it was only there because you edited it. A photo you put in the batch yourself stays, and so does one that still has a saved edit.
 - Editing previews are drawn faster on computers with many cores: most of the work now runs on up to 10 cores instead of one. Quick auto adjust on a 20 MP photo filling a 3800-pixel-wide window took about 490 ms to draw on a 20-core machine and now takes about 130. Edits that were already quick gain less. The pictures are identical.
 - Holding an arrow key shows up to 30 photos per second on new installs (was 15), and still slows down by itself when photos cannot be decoded that fast. An existing install keeps its own setting: Held-key Speed (FPS) in Settings.
+- Auto-Level Batch no longer throws away unsaved edits to the photo you are on: they are saved first, and the batch does not start if that fails. It also keeps to the photos that were in the batch when it started. Files that appeared or disappeared while it ran could make it change a photo outside the batch and skip one in it.
+- Ctrl+Z during a permanent delete stops it. It said the delete was undone while the files went on being deleted. Photos already gone stay gone; the rest stay, and the ones that had gone to the recycle bin come back.
+- Permanent delete works on a full disk. It copied every file in full first, so that a JPG is not lost when its RAW cannot be deleted; it now keeps that protection without using space, except on drives that cannot do so (FAT and exFAT).
+- Saving an edit keeps the JPG's XMP: ratings, keywords and captions from Lightroom and other programs were lost. If an older version already dropped it, changing the edit brings it back, as long as the -backup file is still there.
+- Saving an edit keeps the JPG's color resolution. A 4:4:4 or 4:2:2 photo was saved as 4:2:0. Files saved from such photos are larger than before.
+- EXIF put back after an external edit, and the capture time and location in an iNaturalist upload, no longer come from another photo of the same day. That happened to photos without EXIF whose names start with a date, such as "2024-08-12 14.33.05.jpg".
+- The iNaturalist and MycoMap access tokens are no longer sent on when the server redirects to a different one.
+- A faststack.json or faststack.ini with a damaged character in it no longer stops the folder from opening or FastStack from starting. As with other damage, the file is kept as a .bak and FastStack goes on without it.
+- A faststack.ini saved by an editor that adds a byte-order mark keeps your settings. It was treated as damaged and replaced by the defaults.
+- faststack.json keeps information this version does not know, such as what a newer FastStack stored. Saving used to remove it.
+- The Actions menu scrolls when the window is too low for it. Improve Stack and Thumbnail View were cut off at the default window size.
+- Settings: on macOS, a cache size, prefetch radius, held-key speed or white balance limit typed just before clicking Save was ignored.
+- Shutter speeds longer than 30 seconds and shorter than 1/8000 are shown as they are. They read 30s and 1/8000s.
+- Dragging the Saturation slider is lighter: it no longer writes the settings file and drops all decoded photos at every step.
+- Lightroom catalog import: photos with capital letters in their names are marked now. The marks were written under names FastStack does not look up on Linux and macOS; if you imported there before, run the import again.
 
 ## 1.7.2 (2026-12-26)
 
