@@ -158,10 +158,15 @@ def test_a_missing_raw_marks_no_jpeg_when_two_have_its_name(tmp_path):
     assert app.get_metadata(folder / "img_2.jpg", create=False).uploaded
 
 
-def test_raw_entry_of_an_older_version_is_used_when_the_jpg_is_added(tmp_path):
+@pytest.mark.parametrize(
+    ("used", "other"), [("img_1.CR2", "img_1.ORF"), ("img_1.arw", "img_1.cr2")]
+)
+def test_raw_entry_of_an_older_version_is_used_when_the_jpg_is_added(
+    tmp_path, used, other
+):
     folder = _photo_dir(tmp_path, "img_1.cr2")
-    # The app looks for .CR2 before .ORF, whatever their order in the file.
-    entries = {"img_1.ORF": {"todo": True}, "img_1.CR2": {"favorite": True}}
+    # The app goes by extension: .arw, .cr2, .orf, whatever their order here.
+    entries = {other: {"todo": True}, used: {"favorite": True}}
 
     summary, _app = _import_green(folder, ["img_1.cr2"], _sidecar(entries))
     (folder / "img_1.jpg").write_bytes(b"x")

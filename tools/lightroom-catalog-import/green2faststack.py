@@ -741,9 +741,12 @@ class EntryKeys:
             # A RAW alone is not shown. Once its JPG is there, the app looks
             # for the JPG's older names, in this order.
             jpg = photo.with_suffix(".jpg")
-            older = older + self._rules._legacy_stem_keys(
-                jpg, self._rules.metadata_key_for_path(jpg)
-            )
+            older = [
+                *self._rules._legacy_stem_keys(
+                    jpg, self._rules.metadata_key_for_path(jpg)
+                ),
+                *older,
+            ]
         for key in older:
             if key not in self._entries or key in self._ambiguous:
                 continue
