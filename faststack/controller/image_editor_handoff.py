@@ -294,14 +294,11 @@ class ImageEditorHandoffMixin:
         added = 0
         for path in paths:
             meta = self.sidecar.get_metadata(path)
-            key = self._key(path)
             if not meta.batch:
                 meta.batch = True
-                self._auto_batched_keys.add(key)
+                self._auto_batched_keys.add(self._key(path))
                 added += 1
-            if not self._has_undoable_saved_edit(key):
-                # A new JPG has no original to go back to: it stays edited.
-                self._auto_batched_keys.discard(key)
+            self._keep_batched_if_not_undoable(path, path)
         if added:
             if not self._persist_sidecar():
                 return 0

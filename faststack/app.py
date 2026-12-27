@@ -7319,6 +7319,22 @@ class AppController(
             for _action, data, _when in self.undo_history
         )
 
+    def _keep_batched_if_not_undoable(self, photo: Path, written: Path) -> None:
+        """After an edit of ``photo`` was written to the file ``written``.
+
+        With no undo entry that puts that file back, the photo stays edited, so
+        undoing another edit leaves it in the batch. A RAW mode save has a file
+        of its own, which undoing a JPEG edit does not touch.
+        """
+        written_key = self._key(written)
+        if not any(
+            isinstance(data, dict)
+            and data.get("saved_path")
+            and self._key(Path(data["saved_path"])) == written_key
+            for _action, data, _when in self.undo_history
+        ):
+            self._auto_batched_keys.discard(self._key(photo))
+
     def _unbatch_after_edit_undo(
         self, photo: Path, sidecar: Optional[SidecarManager] = None
     ) -> bool:
