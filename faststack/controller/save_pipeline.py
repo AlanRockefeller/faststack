@@ -1914,7 +1914,11 @@ class SavePipelineMixin:
                     else Path(saved_path)
                 )
                 self._auto_add_edited_to_batch_if_enabled(auto_add_path)
-                self._keep_batched_if_not_undoable(auto_add_path)
+                if not should_record_undo:
+                    # Nothing takes this save back (RAW mode's go to a file of
+                    # their own), so undoing another edit leaves the photo in
+                    # the batch.
+                    self._auto_batched_keys.discard(self._key(auto_add_path))
 
             if self.ui_state:
                 self.ui_state.variantBadgesChanged.emit()

@@ -1236,9 +1236,10 @@ class AppController(
         # every consumer. Flag toggles (F, D, uploaded, ...) are deliberately
         # NOT batch-aware: they only change the current image.
         self.batches: List[List[int]] = []
-        # Sidecar keys of the photos that editing put in the batch, so that
+        # Path keys of the photos that editing put in the batch, so that
         # undoing the edit takes them out again. A photo the user also batched
-        # is not in here.
+        # is not in here. Kept as long as undo_history: opening a subfolder and
+        # coming back leaves both alone.
         self._auto_batched_keys: Set[str] = set()
 
         self._filter_string: str = ""  # Default filter
@@ -7290,7 +7291,7 @@ class AppController(
                 in_batch = any(start <= i <= end for start, end in self.batches)
                 if not in_batch:
                     self.batches.append([i, i])
-                    self._auto_batched_keys.add(self._batch_metadata_key(img.path))
+                    self._auto_batched_keys.add(self._key(img.path))
                     # This runs inside the first slider move or auto-adjust
                     # keystroke on an image, so the sidecar write goes to the
                     # background worker instead of stalling that interaction.
@@ -7306,7 +7307,7 @@ class AppController(
         """The user batched these photos, so undoing an edit leaves them there."""
         if self._auto_batched_keys:
             self._auto_batched_keys.difference_update(
-                self._batch_metadata_key(self.image_files[i].path) for i in indices
+                self._key(self.image_files[i].path) for i in indices
             )
 
     def _has_undoable_saved_edit(self, key: str) -> bool:
@@ -7314,48 +7315,48 @@ class AppController(
         return any(
             isinstance(data, dict)
             and data.get("saved_path")
-            and self._batch_metadata_key(self._edit_undo_photo(data)) == key
+            and self._key(self._edit_undo_photo(data)) == key
             for _action, data, _when in self.undo_history
         )
 
-    def _keep_batched_if_not_undoable(self, photo: Path) -> None:
-        """After an edit reached the disk: with no undo entry to take it back,
-        the photo stays edited, so undoing a later edit leaves it batched."""
-        key = self._batch_metadata_key(photo)
-        if not self._has_undoable_saved_edit(key):
-            self._auto_batched_keys.discard(key)
-
-    def _unbatch_after_edit_undo(self, photo: Path) -> None:
+    def _unbatch_after_edit_undo(
+        self, photo: Path, sidecar: Optional[SidecarManager] = None
+    ) -> bool:
         """Take a photo out of the batch once the edit that put it there is undone.
 
         It stays when the user batched it, or while it still has a saved edit.
-        A filter may be hiding the photo.
+        A filter may be hiding the photo. ``sidecar`` is the photo's own, for
+        an edit undone from another folder. Returns False when the change
+        could not be written.
         """
-        key = self._batch_metadata_key(photo)
+        key = self._key(photo)
         if key not in self._auto_batched_keys or self._has_undoable_saved_edit(key):
-            return
+            return True
         self._auto_batched_keys.discard(key)
-        meta = self.sidecar.get_metadata(photo, create=False)
+        in_this_folder = self._key(photo.parent) == self._key(self.image_dir)
+        if in_this_folder or sidecar is None:
+            sidecar = self.sidecar
+        meta = sidecar.get_metadata(photo, create=False)
         if meta is None or not meta.batch:
-            return
+            return True
 
         meta.batch = False
+        log.info("Undo takes %s back out of the batch", photo.name)
+        if not in_this_folder:
+            return self._persist_sidecar(sidecar)
         snapshot = self._filter_identity_snapshot
         if snapshot is not None:
             members = {
                 self._key(path) for group in snapshot["batch_groups"] for path in group
             }
             snapshot["batch_groups"] = self._path_groups_in_folder_order(
-                members - {self._key(photo)}
+                members - {key}
             )
         index = self._visible_index_for_path(photo)
         self.batches = self._ranges_from_indices(
             [i for i in self._get_batch_indices() if i != index]
         )
-        self._finalize_batch_state(
-            reapply_filter=True, background_persist=True, force_persist=True
-        )
-        log.info("Undo took %s back out of the batch", photo.name)
+        return self._finalize_batch_state(reapply_filter=True, force_persist=True)
 
     def remove_from_batch_or_stack(self):
         """Remove current image from any batch or stack it's in."""
@@ -9701,6 +9702,7 @@ class AppController(
             # Only clear history when switching base directories
             self.delete_history = []
             self.undo_history = []
+            self._auto_batched_keys.clear()
             # Clear grid navigation history (don't allow "back" to previous base folder)
             self._grid_nav_history.clear()
             self.ui_state.gridCanGoBackChanged.emit()
@@ -9717,7 +9719,6 @@ class AppController(
         self.stacks = []
         self._stack_identity_projection_blocked = False
         self.batches = []
-        self._auto_batched_keys.clear()
         self.batch_start_index = None
         self.stack_start_index = None
         self.stack_end_index = None
@@ -11741,11 +11742,15 @@ class AppController(
             # The invalidation dropped the cover frame too; without this the
             # photo stays on the small browsing frame until the next navigation.
             self._restart_quality_decode_timer()
+            batch_saved = True
             if 0 <= self.current_index < len(self.image_files):
-                self._unbatch_after_edit_undo(self.image_files[self.current_index].path)
+                batch_saved = self._unbatch_after_edit_undo(
+                    self.image_files[self.current_index].path
+                )
             if self.ui_state.isHistogramVisible:
                 self.update_histogram()
-            self.update_status_message("Undid unsaved edits")
+            if batch_saved:
+                self.update_status_message("Undid unsaved edits")
             return
 
         if not self.undo_history:
@@ -12001,15 +12006,16 @@ class AppController(
                     )
                     if action_type == "stack_version":
                         stack_undo_message = self._undo_stack_version_pick(action_data)
+                    batch_saved = True
                     if isinstance(action_data, dict):
-                        self._unbatch_after_edit_undo(
-                            self._edit_undo_photo(action_data)
+                        batch_saved = self._unbatch_after_edit_undo(
+                            self._edit_undo_photo(action_data), restore_sidecar
                         )
                     self._post_undo_refresh_and_select(
                         Path(saved_path),
                         update_hist=action_type != "crop",
                     )
-                    if not metadata_restored:
+                    if not metadata_restored or not batch_saved:
                         return False
                     if action_type == "save_edit":
                         self.update_status_message("Undid saved edit")

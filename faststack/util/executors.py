@@ -134,16 +134,14 @@ class DaemonThreadPoolExecutor:
         with self._lock:
             if self._shutdown:
                 raise RuntimeError("cannot schedule new futures after shutdown")
-            self._work_queue.put((fn, args, kwargs, future))
+            # Before queueing, so that a job which is refused is not kept.
             try:
                 self._spawn_if_needed()
             except RuntimeError:  # the system has no thread to give
                 if not self._threads:
-                    future.cancel()
                     raise
-                # The job is queued and the workers there are will get to it.
-                # Raising would leave it running with no future to wait on.
                 log.warning("Could not start another worker thread", exc_info=True)
+            self._work_queue.put((fn, args, kwargs, future))
         return future
 
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
