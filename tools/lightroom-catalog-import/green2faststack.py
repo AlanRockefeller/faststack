@@ -689,6 +689,7 @@ class EntryKeys:
     def __init__(self, folder: Path, data: dict) -> None:
         self._folder = folder
         self._entries = data["entries"]
+        self.moved = False  # an entry got today's name, see _key_for
         recorded = data.get("ambiguous_legacy_keys")
         self._ambiguous = set(recorded) if isinstance(recorded, list) else set()
         self._rules = _AppKeyRules(folder, None)
@@ -746,6 +747,7 @@ class EntryKeys:
             if key in need_probe and self._rules._jpeg_stem_is_ambiguous(photo):
                 continue
             self._entries[stable] = self._entries.pop(key)
+            self.moved = True
             break
         return stable
 
@@ -973,7 +975,7 @@ def update_faststack_json(
                 changed = True
                 logger.verbose(f"Creating sibling original entry: {key}")
 
-    should_write_json = changed or summary.json_created
+    should_write_json = changed or entry_keys.moved or summary.json_created
 
     if should_write_json and not dry_run:
         if json_path.exists():

@@ -177,6 +177,18 @@ def test_raw_entry_of_an_older_version_is_the_one_the_app_uses(tmp_path, names):
     assert meta.uploaded and meta.todo_date == used
 
 
+def test_an_uploaded_entry_under_an_older_name_moves_too(tmp_path):
+    folder = _photo_dir(tmp_path, "img_1.cr2")
+    entries = {"img_1.cr2": {"uploaded": True}, "img_1.arw": {"todo": True}}
+
+    summary, _app = _import_green(folder, ["img_1.cr2"], _sidecar(entries))
+
+    assert summary.already_uploaded == 1 and summary.newly_marked_uploaded == 0
+    (folder / "img_1.jpg").write_bytes(b"x")
+    meta = SidecarManager(folder, None).get_metadata(folder / "img_1.jpg", create=False)
+    assert meta.uploaded and not meta.todo
+
+
 def test_entry_under_a_full_path_is_updated(tmp_path):
     folder = _photo_dir(tmp_path, "img_1.jpg")
     entries = {str(folder / "img_1.jpg"): {"favorite": True}}
