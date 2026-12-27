@@ -2,7 +2,7 @@
 
 Todo: More testing Linux / Mac. Create Windows .exe. Write better documentation / help. Add splash screen / icon. Fix raw image support.
 
-## Unreleased
+## 1.7.2 (2026-12-26)
 
 - Holding Shift+Left or Shift+Right shows photos all the way. The picture used to stand still while the keys were held, and only the last photo appeared: every step asked for a photo 10 further on, 30 times per second, and replaced the request before it was decoded, so none ever got to the screen. FastStack still moves at the same speed, but now decodes only as many photos as the computer can keep up with, a little ahead of where you are, and shows each one that is ready. Letting go stops on the photo you see, which then sharpens to full quality first. This also works in the compact editor and the histogram window.
 - New: a Windows installer, `FastStack-windows-x64-setup.exe`. It installs for your user account without administrator rights, adds FastStack to the Start menu (and to the desktop if you like) and to Installed apps, upgrades an older installed version in place, and uninstalls without touching your settings, your photos or any file of your own. The portable `FastStack-windows-x64.zip` is still there.
