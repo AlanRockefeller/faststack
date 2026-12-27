@@ -315,8 +315,8 @@ Window {
                 }
                 return true
             }
-            // Other modifiers (Shift = jump 10 images) keep the main-window
-            // bindings.
+            // Other modifiers keep the main-window bindings. (Shift = jump 10
+            // images normally stops at the controller's event filter.)
             if (compactEditor.controllerRef)
                 compactEditor.controllerRef.handle_key_from_compact_editor(key, modifiers, "")
             return true
@@ -463,20 +463,6 @@ Window {
         return (key === "exposure" || key === "whites") ? 2.0 : 1.0
     }
 
-    Shortcut {
-        sequence: "Shift+Left"
-        context: Qt.WindowShortcut
-        enabled: compactEditor.visible && !compactEditor.cropActive && !discardDialog.opened
-        onActivated: compactEditor.handleArrowKey(Qt.Key_Left, Qt.ShiftModifier)
-    }
-
-    Shortcut {
-        sequence: "Shift+Right"
-        context: Qt.WindowShortcut
-        enabled: compactEditor.visible && !compactEditor.cropActive && !discardDialog.opened
-        onActivated: compactEditor.handleArrowKey(Qt.Key_Right, Qt.ShiftModifier)
-    }
-
     onClosing: (close) => {
         if (compactEditor.uiStateRef && compactEditor.controllerRef) {
             close.accepted = false
@@ -486,10 +472,11 @@ Window {
 
     // Keyboard handling for the compact editor window.
     //
-    // Arrow keys (see handleArrowKey): Left / Right switch images using the
-    // controller's loupe-navigation hold behavior, Up / Down adjust the
-    // highlighted slider, Ctrl+Left / Right also switch images, and
-    // Shift+Left / Right keep the main window's jump-by-10 binding.
+    // Arrow keys (see handleArrowKey): Left / Right switch images and
+    // Shift+Left / Right jump 10 images, both with the main window's hold
+    // behavior: the controller's event filter takes the physical presses and
+    // releases. Up / Down adjust the highlighted slider, and Ctrl+Left / Right
+    // also switch images.
     //
     // This focus scope handles the remaining compact-editor keys:
     //   - Esc / E / S / O  -> editor-local actions (close / save / crop)

@@ -439,11 +439,27 @@ ApplicationWindow {
             acceptedButtons: Qt.NoButton
         }
 
-        // -- Left: App title --
+        // -- Left: App icon and title --
+        Image {
+            id: appIcon
+            anchors.left: parent.left
+            anchors.leftMargin: 10
+            anchors.verticalCenter: parent.verticalCenter
+            width: 20
+            height: 20
+            mipmap: true
+            source: {
+                var wanted = width * Screen.devicePixelRatio
+                var sizes = [20, 24, 32, 40, 48, 64, 128]
+                for (var i = 0; i < sizes.length - 1 && sizes[i] < wanted; i++) {}
+                return "../icons/faststack-" + sizes[i] + ".png"
+            }
+        }
+
         Text {
             id: appTitleLabel
-            anchors.left: parent.left
-            anchors.leftMargin: 12
+            anchors.left: appIcon.right
+            anchors.leftMargin: 8
             anchors.verticalCenter: parent.verticalCenter
             text: "FastStack"
             color: root.currentTextColor
@@ -1892,7 +1908,20 @@ ApplicationWindow {
     }
 
     // -------- NEW-USER TOUR --------
+    TourCropDemo {
+        z: 101
+        anchors.top: root.fullScreenLoupe ? parent.top : customTitleBar.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: footerRect.top
+        visible: tourCard.showsCropping && !tourCard.gridActive
+                 && !root.uiStateRef.isCropping
+        leftButton: tourCard.cropButton === "left"
+        reservedRight: tourCard.width + 16
+    }
+
     TourCard {
+        id: tourCard
         z: 102
         uiStateRef: root.uiStateRef
         isDarkTheme: root.isDarkTheme
@@ -2501,7 +2530,7 @@ ApplicationWindow {
                           "<b>Navigation:</b><br>" +
                           "&nbsp;&nbsp;Right Arrow: Next Image<br>" +
                           "&nbsp;&nbsp;Left Arrow: Previous Image<br>" +
-                          "&nbsp;&nbsp;Shift+Left / Right: Jump 10 images<br>" +
+                          "&nbsp;&nbsp;Shift+Left / Right: Jump 10 images (hold to scroll quickly)<br>" +
                           "&nbsp;&nbsp;G: Jump to Image Number<br>" +
                           "&nbsp;&nbsp;Alt+U: Jump to Last Uploaded<br>" +
                           "&nbsp;&nbsp;I: Show EXIF Data<br>" +

@@ -17,11 +17,44 @@ from turbojpeg import TurboJPEG
 ROOT = Path(SPECPATH).parent
 APP_NAME = "FastStack"
 BUNDLE_ID = "dev.faststack.FastStack"
+PUBLISHER = "Alan Rockefeller"
+ICONS = ROOT / "faststack" / "icons"  # made by packaging/make_icons.py
 
 
 def project_version() -> str:
     with (ROOT / "pyproject.toml").open("rb") as f:
         return tomllib.load(f)["project"]["version"]
+
+
+def windows_version_info():
+    """What Windows shows in the properties of FastStack.exe and in Task Manager."""
+    from PyInstaller.utils.win32 import versioninfo as vi
+
+    version = project_version()
+    numbers = [int(n) for n in re.match(r"\d+(?:\.\d+)*", version)[0].split(".")]
+    numbers = tuple((numbers + [0, 0, 0, 0])[:4])
+    strings = {
+        "CompanyName": PUBLISHER,
+        "FileDescription": APP_NAME,
+        "FileVersion": version,
+        "InternalName": APP_NAME,
+        "OriginalFilename": f"{APP_NAME}.exe",
+        "ProductName": APP_NAME,
+        "ProductVersion": version,
+    }
+    return vi.VSVersionInfo(
+        ffi=vi.FixedFileInfo(filevers=numbers, prodvers=numbers),
+        kids=[
+            vi.StringFileInfo(
+                [
+                    vi.StringTable(
+                        "040904B0", [vi.StringStruct(k, v) for k, v in strings.items()]
+                    )
+                ]
+            ),
+            vi.VarFileInfo([vi.VarStruct("Translation", [0x0409, 1200])]),
+        ],
+    )
 
 
 def existing_binary(
@@ -43,6 +76,9 @@ def required_data_file(path: str | os.PathLike[str]) -> str:
 
 datas = [
     (str(ROOT / "faststack" / "qml"), "faststack/qml"),
+    # The icon of the windows; the SVG is for the Linux menu entry.
+    (str(ICONS / "*.png"), "faststack/icons"),
+    (required_data_file(ICONS / "faststack.svg"), "faststack/icons"),
     # Bundle the README next to the package so Help > View Readme works in
     # the frozen macOS/Windows builds (see resources.faststack_readme_path).
     (required_data_file(ROOT / "README.md"), "faststack"),
@@ -314,6 +350,16 @@ if sys.platform.startswith("linux"):
 
 pyz = PYZ(a.pure)
 
+# The icon and version of the .exe file itself; other platforms have neither.
+windows_options = (
+    {
+        "icon": required_data_file(ICONS / "faststack.ico"),
+        "version": windows_version_info(),
+    }
+    if sys.platform == "win32"
+    else {}
+)
+
 exe = EXE(
     pyz,
     a.scripts,
@@ -330,6 +376,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    **windows_options,
 )
 coll = COLLECT(
     exe,
@@ -345,7 +392,7 @@ if sys.platform == "darwin":
     app = BUNDLE(
         coll,
         name=f"{APP_NAME}.app",
-        icon=None,
+        icon=required_data_file(ICONS / "faststack.icns"),
         bundle_identifier=BUNDLE_ID,
         info_plist={
             "CFBundleDisplayName": APP_NAME,

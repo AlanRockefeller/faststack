@@ -1,6 +1,6 @@
 # FastStack
 
-# Version 1.7.1 - December 23, 2026
+# Version 1.7.2 - December 26, 2026
 
 # By Alan Rockefeller
 
@@ -8,17 +8,13 @@ Ultra-fast, caching JPG viewer designed for culling and selecting RAW or JPG fil
 
 This tool is optimized for speed, using `libjpeg-turbo` for decoding, aggressive prefetching, and byte-aware LRU caches to provide a fluid experience when reviewing thousands of images.
 
-## What's New in 1.7.1
+## What's New in 1.7.2
 
-- **Improve Stack:** redo a focus stack your camera made, several ways, then flip between the results and keep the best one.
-- **Better RAW editing:** a RAW now starts out looking like the camera's JPG, with much more highlight and shadow detail to bring back. Its edits stay with the photo, separate from the JPG's.
-- **Background selection:** the new Bkgd button picks out the background for you, so you can darken it or calm its colors.
-- **Easier white balance:** click Pick and then something grey in the photo, or press `W` to redo a badly off photo from its RAW.
-- **Copy a photo:** `Ctrl+Shift+C` copies the photo itself, ready to paste into a chat, email or editor.
-- **iNaturalist upload:** identify with Codex, fill in missing locations for many finds at once, and leave photos out. Photos uploaded this way get their own "Uploaded to iNat" mark, which you can filter by.
-- **Safer round trips to other editors:** when Photoshop, GIMP or another editor saves over a photo, your original is kept as a backup and `Ctrl+Z` brings it back.
-- **Easier to get started:** a short tour (Help > Take the Tour), a Linux download, and a Windows download that is fast with nothing extra to install.
-- **Clearer updates:** the update notice shows what is new since the version you have.
+- **Fast browsing you can see:** hold `Shift+Left` or `Shift+Right` and the photos fly past, instead of the picture standing still until you let go.
+- **Windows installer:** adds FastStack to the Start menu without administrator rights, upgrades in place, and uninstalls without touching your settings or photos. The portable ZIP is still there.
+- **iNaturalist upload:** name plants, animals and other life too, not only fungi.
+- **An icon:** on the windows, the taskbar, the shortcuts and the macOS app.
+- **Tour:** a new step shows how to crop.
 
 Highlights of earlier versions are in [WhatsNew.md](WhatsNew.md), and every change is in the [full changelog](ChangeLog.md).
 
@@ -39,7 +35,7 @@ Highlights of earlier versions are in [WhatsNew.md](WhatsNew.md), and every chan
 - **Background Selection:** The compact editor's "Bkgd" button selects the background by estimated depth, as a dodge & burn layer: an Amount slider sets how much of the scene, back to front, is selected, the sliders then change only that part, and the brush adds to or removes from the selection. The depth model (Depth Anything V2 Small, about 100 MB) is downloaded only after you agree, the first time you press Bkgd, and runs offline.
 - **Quick Auto Adjust:** Press `l` for quick auto-levels, `L` for auto white balance + auto-levels together, `A` for auto white balance, `-`/`_` to keep adjusting the highlight/white side in 14-point steps, and `=`/`+` to adjust the shadow/black side in 7-point steps. These update the live in-memory edit session immediately and save once when you navigate away, start a drag, or explicitly save. Auto-levels treats its clip threshold as a budget (a few already-clipped specular pixels won't disable the stretch), brightens underexposed midtones toward a configurable target, and rolls off stretched highlights smoothly instead of hard-clipping them. Auto white balance analyzes only the cropped area, fades its correction when the scene lacks reliable neutrals, and damps magenta/green corrections so foliage isn't mistaken for a color cast. The midtone target, channel clip budget, highlight rolloff, export dithering, and tint correction strength are all adjustable in Settings.
 - **Improve Stack:** Actions > Improve Stack takes a focus stack your camera made ("... stacked.JPG") and stacks its input frames again with OpenFocus, several ways, in the background, on one photo or the whole batch. Flip between the versions with `V` and keep the best with `Ctrl+Enter`. The version made from the RAW frames can then be edited in 16-bit in RAW mode.
-- **iNaturalist Upload:** Actions > iNaturalist upload groups the batched photos into observations by time and GPS, identifies each with MycoMap Vision (or with Codex, when the Codex CLI is installed and signed in), lets you split, merge or drag photos between observation cards, leave photos out, place GPS-less finds on an OpenStreetMap map (many at once if you like), and uploads them to your iNaturalist account. It corrects for a camera clock set to the wrong time zone, and photos of a find you already put on iNaturalist (from your phone, say) can be added to that observation instead of making a duplicate.
+- **iNaturalist Upload:** Actions > iNaturalist upload groups the batched photos into observations by time and GPS, identifies each with MycoMap Vision (or with Codex, when the Codex CLI is installed and signed in), names plants, animals and other life that is not a fungus, lets you split, merge or drag photos between observation cards, leave photos out, place GPS-less finds on an OpenStreetMap map (many at once if you like), and uploads them to your iNaturalist account. It corrects for a camera clock set to the wrong time zone, and photos of a find you already put on iNaturalist (from your phone, say) can be added to that observation instead of making a duplicate.
 - **Photoshop / GIMP Integration:** Edit the current image in Photoshop or GIMP (P key). Photoshop gets the RAW file when one exists; GIMP gets the JPG. If the editor saves over the JPG, the original is kept as a backup.
 - **Image Filtering:** Filter images by filename
 - **Theme Support:** Toggle between light and dark themes
@@ -59,8 +55,12 @@ Most users should grab a prebuilt **Windows**, **macOS** or **Linux** build — 
 Python setup required. Download the latest release for your platform from the
 [GitHub Releases](https://github.com/AlanRockefeller/faststack/releases) page:
 
-- **Windows:** Download the Windows build, unzip it, and run
-  `FastStack.exe`.
+- **Windows:** Download `FastStack-windows-x64-setup.exe` and run it. It needs
+  no administrator rights, adds FastStack to the Start menu, and upgrades an
+  installed version in place. To run FastStack without installing it, download
+  the portable `FastStack-windows-x64.zip` instead, unzip it, and run
+  `FastStack.exe`. See
+  [Installing FastStack on Windows](docs/install/INSTALL-Windows.md).
 - **macOS:** Download the macOS ZIP archive, extract it, and move FastStack to
   your Applications folder. On first launch you need to right-click the app
   and choose **Open** to bypass Gatekeeper.
@@ -195,8 +195,8 @@ faststack "C:\path\to\photos"
 
 - `Right Arrow`: Next Image
 - `Left Arrow`: Previous Image
-- `Shift+Right Arrow`: Jump forward 10 images in loupe view
-- `Shift+Left Arrow`: Jump back 10 images in loupe view
+- `Shift+Right Arrow`: Jump forward 10 images in loupe view; hold to scroll quickly through the folder
+- `Shift+Left Arrow`: Jump back 10 images in loupe view; hold to scroll quickly
 - `Shift+D`: Dodge & burn brush in the compact editor. Sliders set the brush recipe; left-drag paints, right/Alt-drag erases, `[`/`]` brush size, Space+drag or middle-drag pans, Ctrl+Z undoes a stroke, `M` (or hold Ctrl) shows the mask, Esc leaves brush mode. The compact editor's "Stack" button (with its input dropdown) switches to stack paint, which uses the same brush keys; right/Alt-drag restores the stack there
 - `G`: Jump to Image Number
 - `Alt+U`: Jump to the last uploaded image
@@ -311,7 +311,8 @@ browse and adjust without reaching for the mouse:
 
 - `Left` / `Right` — go to the previous / next image. (Any unsaved edits on the
   current image are committed first — see _Saving_ below.)
-- `Shift+Left` / `Shift+Right` — jump backward / forward 10 images.
+- `Shift+Left` / `Shift+Right` — jump backward / forward 10 images; hold to
+  scroll quickly.
 - `Up` / `Down` — raise / lower the **highlighted** slider. The highlighted row
   is tinted and outlined; Exposure is highlighted by default.
 - **Click a slider's label** (or its value) to make it the highlighted slider

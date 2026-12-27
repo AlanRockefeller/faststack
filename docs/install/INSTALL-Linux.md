@@ -26,17 +26,26 @@ found, `~/.local/bin` is not on your `PATH`; run
 
 ```bash
 mkdir -p ~/.local/share/applications
+for size in 16 24 32 48 64 128 256 512; do
+  install -Dm644 ~/.local/opt/FastStack/_internal/faststack/icons/faststack-$size.png \
+    ~/.local/share/icons/hicolor/${size}x$size/apps/faststack.png
+done
 cat > ~/.local/share/applications/faststack.desktop <<EOF
 [Desktop Entry]
 Type=Application
 Name=FastStack
 Comment=Fast photo viewer and editor
 Exec="$HOME/.local/opt/FastStack/FastStack" %f
-Icon=camera-photo
+Icon=faststack
+StartupWMClass=FastStack
 Categories=Graphics;Photography;
 MimeType=inode/directory;
 EOF
 ```
+
+Keep the file name `faststack.desktop`: Wayland desktops find the window's icon
+through it. When you run FastStack from source, the icons are in
+`faststack/icons/` of the checkout.
 
 ## If It Does Not Start
 
@@ -55,6 +64,7 @@ its place.
 ```bash
 rm -r ~/.local/opt/FastStack
 rm -f ~/.local/bin/faststack ~/.local/share/applications/faststack.desktop
+rm -f ~/.local/share/icons/hicolor/*/apps/faststack.png
 ```
 
 Settings stay in `~/.faststack`.

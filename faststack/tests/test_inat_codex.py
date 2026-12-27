@@ -110,10 +110,10 @@ def test_cli_gets_pixels_only_and_its_answer_is_parsed(tmp_path):
     assert args[:2] == ["-a", "never"] and "--ephemeral" in args
     assert "--model=gpt-x" in args
     assert 'model_reasoning_effort="medium"' in args
-    # Rounded location, marked as obscured (geoprivacy), no exact accuracy.
-    assert "[37.8, -122.4]" in call["prompt"]
-    assert "regional clue only" in call["prompt"]
-    assert "reported_location_accuracy_meters" not in call["prompt"]
+    # The exact location, to be kept out of the comment (geoprivacy).
+    assert "[37.7749, -122.4194]" in call["prompt"]
+    assert "Hidden by the observer" in call["prompt"]
+    assert '"reported_location_accuracy_meters": 12' in call["prompt"]
     assert "Under pine" in call["prompt"]
 
     with Image.open(tmp_path / "sent-0.jpg") as sent:
@@ -466,7 +466,7 @@ def test_upload_leaves_out_a_card_waiting_for_its_first_codex_answer(
     assert started and card.chosen_name == "Amanita muscaria"
 
 
-def test_refine_lookups_for_an_obscured_card_are_coarse():
+def test_refine_lookups_use_the_exact_location():
     seen = []
 
     class Client:
@@ -488,7 +488,7 @@ def test_refine_lookups_for_an_obscured_card_are_coarse():
     codex.local_record_counts(
         observation, _identification(), Client(), codex.CodexCancellation()
     )
-    assert seen == [(37.8, -122.4)]
+    assert seen == [(37.7749, -122.4194)]
 
 
 def test_login_kept_in_the_keyring_is_found(tmp_path, monkeypatch):
@@ -559,7 +559,7 @@ def test_follow_up_sends_the_cards_context_as_it_is_now(monkeypatch):
     later = codex.follow_up_with_codex(
         "codex", first, "Any look-alikes?", codex.CodexCancellation(), options, oregon
     )
-    assert "[44.0, -123.1]" in sent[0] and "Douglas fir" in sent[0]
+    assert "[44.05, -123.09]" in sent[0] and "Douglas fir" in sent[0]
     assert "-122.4" not in sent[0]
     # The first turn's record of what was sent is unchanged.
     assert "-122.4" in later.turns[0].prompt

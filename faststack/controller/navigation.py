@@ -775,7 +775,9 @@ class NavigationMixin:
                     self._paced_present_ready = False
         if fallback_due_t is not None:
             self._navigation_gate_watchdog_timer.stop()
-            if self._paced_navigation_queue or self._held_navigation_direction:
+            if self._fast_scan is not None:
+                self._fast_scan_advance(now)
+            elif self._paced_navigation_queue or self._held_navigation_direction:
                 if (
                     self._held_navigation_direction
                     and not self._navigation_repeat_started
@@ -791,6 +793,7 @@ class NavigationMixin:
                 self._navigation_hold_timer.start()
             else:
                 self._restart_quality_decode_timer()
+                self._prefetch_after_fast_scan()
         if not self.debug_cache:
             return
         with self._nav_trace_lock:
@@ -887,7 +890,9 @@ class NavigationMixin:
                 self._paced_present_ready = False
         if pace_due_t is not None:
             self._navigation_gate_watchdog_timer.stop()
-            if self._paced_navigation_queue or self._held_navigation_direction:
+            if self._fast_scan is not None:
+                self._fast_scan_advance(time.perf_counter())
+            elif self._paced_navigation_queue or self._held_navigation_direction:
                 if (
                     self._held_navigation_direction
                     and not self._navigation_repeat_started
@@ -907,6 +912,7 @@ class NavigationMixin:
                 self._navigation_hold_timer.start()
             else:
                 self._restart_quality_decode_timer()
+                self._prefetch_after_fast_scan()
 
         if not self.debug_cache:
             return
@@ -1369,6 +1375,8 @@ class NavigationMixin:
         """Move once, then enter stable-rate navigation after the repeat delay."""
         if direction not in (-1, 1) or self._is_grid_view_active:
             return
+        if self._fast_scan is not None:
+            self._abandon_paced_navigation_state("fast scan became a normal hold")
         if (
             self._held_navigation_direction == direction
             and self._navigation_hold_source is source
@@ -1423,6 +1431,8 @@ class NavigationMixin:
         self._navigation_hold_source = None
         self._navigation_repeat_started = False
         self._quality_decode_immediate_pending = False
+        self._clear_fast_scan()
+        self._prefetch_after_present = False
         self._navigation_hold_timer.stop()
         self._navigation_gate_watchdog_timer.stop()
         abandoned_logs = []
@@ -1565,6 +1575,9 @@ class NavigationMixin:
         self._paced_navigation_queue.clear()
         self._navigation_repeat_started = False
         self._navigation_hold_timer.stop()
+        if self._fast_scan is not None:
+            self._end_fast_scan()
+            return True
         if direction:
             # A real key release identifies the final target precisely. If its
             # frame is still decoding/presenting, preserve this request until
@@ -1640,6 +1653,8 @@ class NavigationMixin:
 
     def _resume_paced_navigation(self) -> None:
         """Continue queued/held input after a request could not be published."""
+        if self._fast_scan is not None:
+            return  # Its own timer keeps running.
         if self._paced_navigation_queue or self._held_navigation_direction:
             self._navigation_hold_timer.setInterval(
                 max(1, round(self._effective_navigation_interval_ms()))
@@ -1647,6 +1662,7 @@ class NavigationMixin:
             self._navigation_hold_timer.start()
         else:
             self._restart_quality_decode_timer()
+            self._prefetch_after_fast_scan()
 
     @Slot()
     def _on_paced_present_timeout(self) -> None:
@@ -1839,6 +1855,15 @@ class NavigationMixin:
         """Publish a cache-ready adjacent target without catch-up acceleration."""
         if target_index != self.current_index + direction:
             return
+        if not self._publish_paced_target(target_index, direction):
+            self._resume_paced_navigation()
+
+    def _publish_paced_target(self, target_index: int, direction: int) -> bool:
+        """Make a decoded photo current; False when pending edits kept the old one.
+
+        Opens the presentation gate: no further photo is published before this
+        one has been on screen.
+        """
         commit_started = time.perf_counter()
         self._navigation_hold_timer.stop()
         with self._nav_trace_lock:
@@ -1862,8 +1887,7 @@ class NavigationMixin:
                 self._paced_present_gate = None
                 self._paced_present_ready = False
             self._navigation_gate_watchdog_timer.stop()
-            self._resume_paced_navigation()
-            return
+            return False
         # _set_current_index may mint a fresh sequence for the target: in
         # debug-cache mode a source refresh during the pending decode
         # re-targets the navigation records at the displayed image, so the
@@ -1875,3 +1899,4 @@ class NavigationMixin:
             gate = self._paced_present_gate
             if gate is not None and gate.get("seq") != self._current_nav_seq:
                 gate["seq"] = self._current_nav_seq
+        return True

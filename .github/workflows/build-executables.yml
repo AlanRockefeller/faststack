@@ -122,6 +122,15 @@ jobs:
           New-Item -ItemType Directory -Force -Path artifacts
           Compress-Archive -Path dist\FastStack\* -DestinationPath artifacts\FastStack-${{ matrix.artifact }}.zip -Force
 
+      # Inno Setup is part of the runner image.
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        run: python packaging/build_installer.py
+
+      - name: Check that the Windows installer works
+        if: runner.os == 'Windows'
+        run: python packaging/check_installer.py artifacts/FastStack-${{ matrix.artifact }}-setup.exe
+
       - name: Package macOS artifact
         if: runner.os == 'macOS'
         run: |
@@ -204,7 +213,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          mapfile -t assets < <(find release-artifacts -type f \( -name 'FastStack-*.zip' -o -name 'FastStack-*.tar.gz' \) | sort)
+          mapfile -t assets < <(find release-artifacts -type f \( -name 'FastStack-*.zip' -o -name 'FastStack-*-setup.exe' -o -name 'FastStack-*.tar.gz' \) | sort)
           if [ "${#assets[@]}" -eq 0 ]; then
             echo "No release assets were downloaded." >&2
             find release-artifacts -maxdepth 4 -type f -print >&2

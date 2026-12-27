@@ -104,6 +104,15 @@ class TestRenderReleaseNotes(unittest.TestCase):
         notes = render_release_notes(SAMPLE_CHANGELOG, "v1.6.8-build1")
         self.assertNotIn("Packaging rebuild", notes)
 
+    def test_downloads_follow_the_highlights(self):
+        # FastStack 1.7.0 and older show the first lines as their update notice.
+        notes = render_release_notes(SAMPLE_CHANGELOG, "v1.6.8-build1")
+        self.assertLess(
+            notes.index("Auto levels no longer"), notes.index("Which file to download")
+        )
+        self.assertIn("installer (recommended) | `FastStack-windows-x64-setup.exe`", notes)
+        self.assertIn("portable: unzip and run", notes)
+
     def test_missing_section_degrades_gracefully(self):
         notes = render_release_notes(SAMPLE_CHANGELOG, "v9.9.9-build1")
         self.assertIn("FastStack 9.9.9", notes)
