@@ -176,7 +176,15 @@ def test_a_date_named_photo_still_uses_its_own_other_files(tmp_path):
 
 @pytest.mark.parametrize(
     "frame",
-    ["PB237900", "IMG_1234", "DSC02024", "_MG_0012", "IMG_E1234", "IMG_20240812_143305"],
+    [
+        "PB237900",
+        "IMG_1234",
+        "DSC02024",
+        "_MG_0012",
+        "IMG_E1234",
+        "IMG_20240812_143305",
+        "IMG_20123456",  # digits that are no date
+    ],
 )
 def test_a_name_that_starts_with_a_frame_number(frame):
     assert er.frame_of(Path(f"{frame} stacked-openfocus.jpg")) == frame

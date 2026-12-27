@@ -1,6 +1,7 @@
 """Non-destructive image editor: crop, rotate, exposure, contrast, WB, sharpness."""
 
 import copy
+import hashlib
 import io
 import logging
 import math
@@ -780,7 +781,73 @@ _XMP_HEADERS = (
     b"http://ns.adobe.com/xap/1.0/\x00",
     b"http://ns.adobe.com/xmp/extension/\x00",
 )
-_XMP_TURNED = re.compile(rb"""(tiff:Orientation\s*(?:=\s*["']|>\s*))[2-8]""")
+# An extended part: header, MD5 of the whole packet, its length, this offset.
+_XMP_PART_HEAD = len(_XMP_HEADERS[1]) + 32 + 4 + 4
+_XML_MARKUP = re.compile(
+    rb"""<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|<(?:"[^"]*"|'[^']*'|[^<>"'])*>""",
+    re.DOTALL,
+)
+_XML_ELEMENT = re.compile(rb"<([^\s/>!?]+)")
+_XML_ATTRIBUTE = re.compile(rb"""([^\s=<]+)\s*=\s*(["'])(.*?)\2""", re.DOTALL)
+_XMP_TIFF_PREFIX = re.compile(
+    rb"""xmlns:([^\s=]+)\s*=\s*["']http://ns\.adobe\.com/tiff/1\.0/["']"""
+)
+_XMP_TURNED = re.compile(rb"\s*([2-8])\s*(?:<|$)")
+
+
+def _upright_xmp(packet: bytes) -> bytes:
+    """An XMP packet with its TIFF orientation set to 1; the length stays.
+
+    Only the property itself changes, not a caption that quotes it.
+    """
+    names = {prefix + b":Orientation" for prefix in _XMP_TIFF_PREFIX.findall(packet)}
+    if not any(name in packet for name in names):
+        return packet
+    result = bytearray(packet)
+    for tag in _XML_MARKUP.finditer(packet):
+        element = _XML_ELEMENT.match(tag[0])
+        if element is None:
+            continue
+        if element[1] in names:
+            value = _XMP_TURNED.match(packet, tag.end())
+            if value:
+                result[value.start(1)] = ord("1")
+        for attribute in _XML_ATTRIBUTE.finditer(packet, tag.start(), tag.end()):
+            value = attribute[1] in names and _XMP_TURNED.match(attribute[3])
+            if value:
+                result[attribute.start(3) + value.start(1)] = ord("1")
+    return bytes(result)
+
+
+def _upright_xmp_segments(segments: List[bytes]) -> List[bytes]:
+    """The XMP segments of a JPEG, for a copy whose pixels are upright."""
+    main_header = _XMP_HEADERS[0]
+    result = list(segments)
+    parts: Dict[bytes, List[int]] = {}
+    for i, data in enumerate(segments):
+        if data.startswith(main_header):
+            result[i] = main_header + _upright_xmp(data[len(main_header) :])
+        else:
+            parts.setdefault(data[35:67], []).append(i)
+    for digest, indices in parts.items():
+        # The parts are cut anywhere, so look at the packet as a whole.
+        indices.sort(key=lambda i: segments[i][71:_XMP_PART_HEAD])
+        packet = b"".join(segments[i][_XMP_PART_HEAD:] for i in indices)
+        upright = _upright_xmp(packet)
+        if upright == packet:
+            continue
+        # The main packet names the extended one by its MD5.
+        new_digest = hashlib.md5(upright, usedforsecurity=False).hexdigest().upper()
+        start = 0
+        for i in indices:
+            end = start + len(segments[i]) - _XMP_PART_HEAD
+            head = segments[i][:_XMP_PART_HEAD]
+            result[i] = head.replace(digest, new_digest.encode()) + upright[start:end]
+            start = end
+        for i, data in enumerate(result):
+            if data.startswith(main_header):
+                result[i] = data.replace(digest, new_digest.encode())
+    return result
 
 
 def _read_jpeg_header(path: Path) -> Tuple[List[bytes], Optional[int], bool]:
@@ -846,7 +913,7 @@ def _jpeg_save_options(
         # says in the EXIF.
         options["extra"] = b"".join(
             b"\xff\xe1" + (len(data) + 2).to_bytes(2, "big") + data
-            for data in (_XMP_TURNED.sub(rb"\g<1>1", data) for data in segments)
+            for data in _upright_xmp_segments(segments)
         )
     return options
 

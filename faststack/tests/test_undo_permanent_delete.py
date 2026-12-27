@@ -133,3 +133,49 @@ def test_permanent_delete_without_undo_keeps_recycled_photos_undoable(permanent_
     assert [entry[0] for entry in controller.undo_history] == ["delete"]
     controller.undo_delete()
     assert paths[0].exists()
+
+
+def test_a_raw_that_cannot_be_put_back_stays_undoable(permanent_job):
+    controller, paths = permanent_job
+    raw = paths[0].with_suffix(".orf")
+    recycled_jpg = controller.delete_history[0][0][1]
+    recycled_raw = recycled_jpg.with_suffix(".orf")
+    recycled_raw.write_bytes(b"raw")
+    record = ((paths[0], recycled_jpg), (raw, recycled_raw))
+    controller.delete_history[:] = [record]
+    job = next(iter(controller._pending_delete_jobs.values()))
+    job.completed_undo_actions = [("delete", record, job.timestamp)]
+    real_move = app_module.shutil.move
+
+    def move(src, dst):
+        if str(src).endswith(".orf"):
+            raise OSError("busy")
+        return real_move(src, dst)
+
+    controller.undo_delete()
+    with patch.object(app_module.shutil, "move", side_effect=move):
+        controller._on_delete_finished(_run_submitted(controller))
+        assert paths[0].exists() and not raw.exists()
+        assert "3 restored, 1 still in the recycle bin" in _last_status(controller)
+        controller.undo_delete()  # still busy: the entry has to survive this
+    assert [entry[:2] for entry in controller.undo_history] == [("delete", record)]
+
+    controller.undo_delete()
+    assert raw.read_bytes() == b"raw"
+    assert paths[0].exists()
+    assert controller.undo_history == []
+
+
+def test_groups_cleared_while_the_delete_stops_stay_cleared(permanent_job):
+    controller, _paths = permanent_job
+    job = next(iter(controller._pending_delete_jobs.values()))
+    job.ui_state.saved_stack_paths = [[_paths[1], _paths[2]]]
+
+    controller.undo_delete()
+    controller.clear_all_batches()
+    controller.clear_all_stacks()
+    controller._on_delete_finished(_run_submitted(controller))
+
+    assert _shown(controller) == ["a", "b", "c", "d", "e"]
+    assert controller.batches == []
+    assert controller.stacks == []

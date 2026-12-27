@@ -23,7 +23,7 @@ _PROBE = textwrap.dedent(
     r"""
     import json, sys, time
     from PySide6.QtCore import QCoreApplication, QObject, QPoint, QPointF, Qt, QUrl, Slot
-    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtGui import QGuiApplication, QWheelEvent
     from PySide6.QtQml import QQmlApplicationEngine, QQmlEngine, QQmlExpression
     from PySide6.QtQuick import QQuickItem, QQuickWindow  # noqa: F401 (registers types)
     from PySide6.QtTest import QTest
@@ -80,7 +80,11 @@ _PROBE = textwrap.dedent(
     result = {"height": window.height(), "items": len(items())}
     # Turn the wheel, as a user would, as far as it goes.
     for _ in range(20):
-        QTest.wheelEvent(window, QPointF(300, window.height() / 2), QPoint(0, -120))
+        # QTest.wheelEvent needs Qt 6.8.
+        spot = QPointF(300, window.height() / 2)
+        app.sendEvent(window, QWheelEvent(
+            spot, window.mapToGlobal(spot), QPoint(), QPoint(0, -120),
+            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False))
         settle(0.02)
     # No wait here: a click right after the wheel has to work too.
     bottom = last.mapToScene(QPointF(0, last.height())).y()

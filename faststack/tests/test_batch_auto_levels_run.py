@@ -93,7 +93,7 @@ def test_batch_waits_for_a_photo_that_is_still_saving(batch_controller):
 
     controller.batch_auto_levels()
 
-    assert not getattr(controller, "_batch_al_total", 0)
+    assert controller._batch_al_paths == []
     assert "still saving" in controller.update_status_message.call_args.args[0]
 
 

@@ -20,7 +20,7 @@ The highlights of each version. Every change is listed in the
 - Saving an edit keeps ratings, keywords and captions from Lightroom, and the photo's full color detail.
 - Auto-Level Batch no longer loses unsaved edits or touches photos outside the batch.
 - Ctrl+Z stops a permanent delete that is still running.
-- Permanent delete works when the disk is full.
+- Permanent delete works when the disk is full (not on FAT or exFAT, as on most memory cards).
 
 ## 1.7.2 (2026-12-26)
 

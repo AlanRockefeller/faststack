@@ -134,6 +134,54 @@ def test_existing_app_entry_is_updated_not_shadowed(tmp_path, key):
     assert summary.newly_created_entries == 0
 
 
+def _sidecar(entries):
+    return {"version": 2, "last_index": 0, "entries": entries, "stacks": []}
+
+
+def test_a_missing_jpeg_does_not_mark_another_one(tmp_path):
+    folder = _photo_dir(tmp_path, "img_1.jpg")
+    entries = {"img_1.jpg": {"favorite": True}, "img_1.jpeg": {"todo": True}}
+
+    _summary, app = _import_green(folder, ["img_1.jpeg"], _sidecar(entries))
+
+    assert not app.data.entries["img_1.jpg"].uploaded
+    assert app.data.entries["img_1.jpeg"].uploaded
+
+
+def test_a_missing_raw_marks_no_jpeg_when_two_have_its_name(tmp_path):
+    folder = _photo_dir(tmp_path, "img_1.jpg", "img_1.jpeg", "img_2.jpg")
+
+    _summary, app = _import_green(folder, ["img_1.orf", "img_2.orf"])
+
+    assert app.get_metadata(folder / "img_1.jpg", create=False) is None
+    assert app.get_metadata(folder / "img_1.jpeg", create=False) is None
+    assert app.get_metadata(folder / "img_2.jpg", create=False).uploaded
+
+
+def test_raw_entry_of_an_older_version_is_used_when_the_jpg_is_added(tmp_path):
+    folder = _photo_dir(tmp_path, "img_1.cr2")
+    # The app looks for .CR2 before .ORF, whatever their order in the file.
+    entries = {"img_1.ORF": {"todo": True}, "img_1.CR2": {"favorite": True}}
+
+    summary, _app = _import_green(folder, ["img_1.cr2"], _sidecar(entries))
+    (folder / "img_1.jpg").write_bytes(b"x")
+
+    meta = SidecarManager(folder, None).get_metadata(folder / "img_1.jpg", create=False)
+    assert meta.favorite and meta.uploaded and not meta.todo
+    assert summary.newly_created_entries == 0
+
+
+def test_entry_under_a_full_path_is_updated(tmp_path):
+    folder = _photo_dir(tmp_path, "img_1.jpg")
+    entries = {str(folder / "img_1.jpg"): {"favorite": True}}
+
+    summary, app = _import_green(folder, ["img_1.jpg"], _sidecar(entries))
+
+    meta = app.get_metadata(folder / "img_1.jpg", create=False)
+    assert meta.favorite and meta.uploaded
+    assert summary.newly_created_entries == 0
+
+
 def test_original_of_a_green_export_is_marked_too(tmp_path):
     folder = _photo_dir(tmp_path, "IMG_7.ORF", "IMG_7.JPG", "IMG_7 Costa Rica.JPG")
 

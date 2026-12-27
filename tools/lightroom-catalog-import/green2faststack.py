@@ -66,7 +66,7 @@ from typing import Iterable
 # need nothing beyond the standard library.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from faststack.io.indexer import find_images  # noqa: E402
+from faststack.io.indexer import JPG_EXTENSIONS, find_images  # noqa: E402
 from faststack.io.sidecar import SidecarManager  # noqa: E402
 from faststack.models import Sidecar  # noqa: E402
 
@@ -700,6 +700,14 @@ class EntryKeys:
             and _WSL_MOUNT_RE.match(f"{folder}/") is not None
             and all(key == key.lower() for key in self._entries)
         )
+        # Entries under any other name the app still understands, such as a
+        # full path; as in the app, the first one counts.
+        self._older_names: dict[str, str] = {}
+        for key in self._entries:
+            if key not in self._ambiguous:
+                self._older_names.setdefault(
+                    self._rules._stable_key_from_key(key, check_fs=True), key
+                )
         # Every file of a photo leads to the file the app shows it by.
         self._by_name: dict[str, list[Path]] = {}
         self._by_stem: dict[str, list[Path]] = {}
@@ -711,9 +719,13 @@ class EntryKeys:
     def for_file(self, name: str) -> list[str]:
         """Entry names for a file, which need not be on disk (any more)."""
         listed = self._folder / name
-        photos = self._by_name.get(name.lower()) or self._by_stem.get(
-            listed.stem.lower()
-        )
+        photos = self._by_name.get(name.lower())
+        if not photos and listed.suffix.lower() not in JPG_EXTENSIONS:
+            # A RAW that was moved away: the JPG of that name is the photo,
+            # unless there are two. A missing JPG is a photo of its own.
+            photos = self._by_stem.get(listed.stem.lower())
+            if photos and len(photos) > 1:
+                photos = None
         if not photos or listed in photos:
             photos = [listed]
         return list(dict.fromkeys(self._key_for(photo) for photo in photos))
@@ -725,13 +737,20 @@ class EntryKeys:
         stable, older, need_probe = self._rules._lookup_keys(photo)
         if stable in self._entries:
             return stable
+        if photo.suffix.lower() not in JPG_EXTENSIONS:
+            # A RAW alone is not shown. Once its JPG is there, the app looks
+            # for the JPG's older names, in this order.
+            jpg = photo.with_suffix(".jpg")
+            older = older + self._rules._legacy_stem_keys(
+                jpg, self._rules.metadata_key_for_path(jpg)
+            )
         for key in older:
             if key not in self._entries or key in self._ambiguous:
                 continue
             if key in need_probe and self._rules._jpeg_stem_is_ambiguous(photo):
                 continue
             return key
-        return stable
+        return self._older_names.get(stable, stable)
 
 
 EMPTY_FASTSTACK_JSON = {

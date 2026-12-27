@@ -8178,6 +8178,15 @@ class AppController(
         self.stacks = []
         self.stack_start_index = None
         self.stack_end_index = None
+        # Photos a running delete gives back must not bring the stacks back.
+        self._delete_stack_path_groups = []
+        self._delete_stack_start_path = None
+        self._delete_stack_end_path = None
+        for job in self._pending_delete_jobs.values():
+            if job.ui_state is not None:
+                job.ui_state.saved_stack_paths = []
+                job.ui_state.saved_stack_start_path = None
+                job.ui_state.saved_stack_end_path = None
         # Do NOT clear batches here
 
         persisted = self._persist_stack_state(clear_all=True)
@@ -8231,6 +8240,13 @@ class AppController(
             )
         self.batches = []
         self.batch_start_index = None
+        # Photos a running delete gives back must not bring the batch back.
+        self._delete_batch_path_groups = []
+        self._delete_batch_start_path = None
+        for job in self._pending_delete_jobs.values():
+            if job.ui_state is not None:
+                job.ui_state.saved_batch_paths = []
+                job.ui_state.saved_batch_start_path = None
         if snapshot is not None:
             snapshot["batch_groups"] = []
             snapshot["batch_start"] = None
@@ -10765,8 +10781,9 @@ class AppController(
     ) -> None:
         """Leave a delete entry in the undo history for photos still in the bin."""
         for s in records:
-            if not s.jpg or not s.recycled_jpg or not s.recycled_jpg.exists():
-                continue  # Only the RAW is left: a delete entry restores by JPG.
+            in_bin = [p for p in (s.recycled_jpg, s.recycled_raw) if p and p.exists()]
+            if not s.jpg or not s.recycled_jpg or not in_bin:
+                continue
             record = ((s.jpg, s.recycled_jpg), (s.raw, s.recycled_raw))
             self.active_recycle_bins.add(s.recycled_jpg.parent)
             if record not in self.delete_history:
@@ -10839,9 +10856,11 @@ class AppController(
                 if path is not None
             ]
         )
+        # A photo whose RAW is still in the bin is not counted as restored.
+        without_raw = sum(1 for s in not_restored if s.jpg and s.jpg.exists())
         self.update_status_message(
             self._undone_delete_status(
-                len(kept), len(result.perm_success), len(not_restored)
+                len(kept) - without_raw, len(result.perm_success), len(not_restored)
             )
         )
 
@@ -12051,6 +12070,14 @@ class AppController(
                 log.warning(
                     "Restore skipped for %s: destination already exists", jpg_src.name
                 )
+            elif (
+                reason == "missing_in_bin"
+                and jpg_src.exists()
+                and raw_bin is not None
+                and raw_bin.exists()
+            ):
+                # An earlier undo brought the JPG back but not its RAW.
+                log.info("%s is already back; restoring its RAW", jpg_src.name)
             elif reason == "missing_in_bin":
                 # The recycled file is gone (e.g. recycle bin was emptied) —
                 # retrying this undo can never succeed, so don't re-append it.

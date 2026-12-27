@@ -881,13 +881,13 @@ class SidecarManager:
                     self._dirty = False
                     self._last_save_error = None
                     return True
-                recovered_payload = None
+                theirs = None
                 with _sidecar_write_lock(self._write_lock_path):
-                    if self._load_failed:
-                        recovered_payload = self._read_disk_payload()
-                        if recovered_payload is not None:
-                            self._load_failed = False
-                        elif self.path.exists():
+                    if self._load_failed or not self._disk_matches_baseline():
+                        theirs = self._read_disk_payload()
+                        if theirs is None and self.path.exists():
+                            # Damaged, or from another version: either when we
+                            # loaded it or by a write since then.
                             recovery_backup = self.path.with_name(
                                 f"{self.path.name}.unreadable-{time.time_ns()}.bak"
                             )
@@ -897,25 +897,14 @@ class SidecarManager:
                                 recovery_backup,
                             )
                             self._recovery_backup_notice = recovery_backup
-                            self._load_failed = False
-                        else:
-                            self._load_failed = False
+                        self._load_failed = False
 
-                    theirs = (
-                        recovered_payload
-                        if recovered_payload is not None
-                        else (
-                            None
-                            if self._disk_matches_baseline()
-                            else self._read_disk_payload()
-                        )
-                    )
                     if theirs is None:
                         # Either nobody has touched the file since our baseline,
-                        # or what is there is unreadable/pre-v2 and load() has
-                        # already discarded it. Both mean there is nothing to
-                        # merge, so write our state straight out. This keeps a
-                        # legacy or corrupt file from making every save a no-op.
+                        # or what is there is unreadable/pre-v2 and now backed
+                        # up. Both mean there is nothing to merge, so write our
+                        # state straight out. This keeps a legacy or corrupt
+                        # file from making every save a no-op.
                         atomic_write_text(self.path, _sidecar_file_text(ours))
                         self._baseline_payload = ours
                         self._baseline_stamp = self._disk_stamp()

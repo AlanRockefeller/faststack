@@ -458,13 +458,18 @@ def test_invalid_byte_written_while_open_does_not_block_saving(tmp_path):
     sm = SidecarManager(tmp_path, None)
     sm.get_metadata(tmp_path / "img_1.jpg").todo = True
     assert sm.save() is True
-    (tmp_path / "faststack.json").write_bytes(b'{"version":2,"x":"\xff"}')
+    damaged = b'{"version":2,"x":"\xff"}'
+    (tmp_path / "faststack.json").write_bytes(damaged)
     sm.get_metadata(tmp_path / "img_1.jpg").favorite = True
 
     assert sm.save() is True
 
     meta = SidecarManager(tmp_path, None).data.entries["img_1.jpg"]
     assert meta.todo and meta.favorite
+    backup = sm.take_recovery_backup_notice()
+    assert backup is not None and backup.read_bytes() == damaged
+    assert sm.save() is True
+    assert len(list(tmp_path.glob("*.unreadable-*.bak"))) == 1
 
 
 NEWER_SIDECAR = {

@@ -4,18 +4,23 @@ Both were lost on every editor save: the XMP (ratings, keywords, captions) was
 not carried over at all, and Pillow's default turned a 4:4:4 JPG into 4:2:0.
 """
 
+import hashlib
 import io
 
 import numpy as np
 import pytest
 from PIL import Image, JpegImagePlugin
 
-from faststack.imaging.editor import ImageEditor
+from faststack.imaging.editor import ImageEditor, _upright_xmp
 
 MAIN = b"http://ns.adobe.com/xap/1.0/\x00"
 EXTENDED = b"http://ns.adobe.com/xmp/extension/\x00"
 PACKET = (
-    b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description '
+    b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+    b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+    b'<rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" '
+    b'xmlns:tiff="http://ns.adobe.com/tiff/1.0/" '
+    b'xmlns:dc="http://purl.org/dc/elements/1.1/" '
     b'xmp:Rating="4" tiff:Orientation="6"><dc:subject>Mycena</dc:subject>'
     b"</rdf:Description></rdf:RDF></x:xmpmeta>"
 )
@@ -153,3 +158,52 @@ def test_grayscale_jpg_still_saves(tmp_path):
     _edit(path, FLOAT)
     with Image.open(path) as img:
         assert img.size == (32, 24)
+
+
+TIFF_NS = b'xmlns:%s="http://ns.adobe.com/tiff/1.0/"'
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (b'<d %s tiff:Orientation="6"/>', b'<d %s tiff:Orientation="1"/>'),
+        (
+            b"<d %s><tiff:Orientation>8</tiff:Orientation></d>",
+            b"<d %s><tiff:Orientation>1</tiff:Orientation></d>",
+        ),
+        # Text that only looks like the property.
+        (b'<d %s><c>tiff:Orientation="6"</c></d>', None),
+        (b"<d %s c='tiff:Orientation=\"6\"'/>", None),
+        (b'<d %s><!-- <e tiff:Orientation="6"/> --></d>', None),
+    ],
+)
+def test_only_the_orientation_property_changes(before, after):
+    packet = before % (TIFF_NS % b"tiff")
+    assert _upright_xmp(packet) == (packet if after is None else after % TIFF_NS % b"tiff")
+
+
+def test_the_orientation_is_found_under_another_prefix():
+    packet = b"<d " + TIFF_NS % b"t" + b" t:Orientation='6' u:Orientation='6'/>"
+    assert _upright_xmp(packet) == packet.replace(b" t:Orientation='6'", b" t:Orientation='1'")
+
+
+def test_orientation_split_between_extended_xmp_parts(tmp_path):
+    digest = hashlib.md5(PACKET).hexdigest().upper().encode()
+    cut = PACKET.index(b"Orientation") + 4
+    size = len(PACKET).to_bytes(4, "big")
+    parts = [
+        EXTENDED + digest + size + start.to_bytes(4, "big") + data
+        for start, data in ((0, PACKET[:cut]), (cut, PACKET[cut:]))
+    ]
+    main = MAIN + b'<d xmpNote:HasExtendedXMP="' + digest + b'"/>'
+    path = tmp_path / "a.jpg"
+    _write_jpg(path, xmp=(main, parts[1], parts[0]))
+
+    _edit(path, FLOAT)
+
+    main, second, first = _xmp(path)
+    packet = first[75:] + second[75:]
+    assert packet == PACKET.replace(b'Orientation="6"', b'Orientation="1"')
+    new_digest = hashlib.md5(packet).hexdigest().upper().encode()
+    assert first[35:67] == second[35:67] == new_digest
+    assert new_digest in main
