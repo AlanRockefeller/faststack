@@ -89,6 +89,7 @@ from faststack.inat.mycomap_vision import (
 from faststack.inat.mycomap_vision import describe_error as describe_vision_error
 from faststack.inat import gps_guess
 from faststack.inat.photo_facts import read_gps_photo, read_photo_facts
+from faststack.inat.regions import region_code
 from faststack.inat.tiles import TileCache, TileFetcher
 from faststack.inat.tuning import HISTORY_FILE, GroupingHistory, pairs_from_groups
 from faststack.io.indexer import JPG_EXTENSIONS, RAW_EXTENSIONS
@@ -3514,21 +3515,25 @@ class INatUploadController(QObject):
                 if cancel.is_set():
                     self._identifyDone.emit(card.id, token, run, None, "Cancelled")
                     return
-                # The life buttons say that no location is sent, and the photo
-                # files carry one.
-                prepare = (
-                    images.prepare_jpeg_pixels_only if life else images.prepare_jpeg
-                )
                 payload = [
-                    (p.path.name, prepare(p.path, images.VISION_LONG_EDGE))
+                    (p.path.name, images.prepare_jpeg(p.path, images.VISION_LONG_EDGE))
                     for p in sent
                 ]
+                region = (
+                    region_code(loc.lat, loc.lon, self._http) if life and loc else None
+                )
                 client = MycoMapVisionClient(key, self._http)
                 ref = client_ref_for([p.path for p in photos])
 
                 def ask() -> VisionResult:
                     if life:
-                        return client.identify_life(payload, client_ref=ref)
+                        return client.identify_life(
+                            payload,
+                            latitude=loc.lat if loc else None,
+                            longitude=loc.lon if loc else None,
+                            region=region,
+                            client_ref=ref,
+                        )
                     return client.identify(
                         payload,
                         latitude=loc.lat if loc else None,
