@@ -13,7 +13,7 @@ number at release time (build-release.sh checks for it).
 The highlights of each version. Every change is listed in the
 [full changelog](ChangeLog.md).
 
-## Unreleased
+## 1.7.2 (2026-12-26)
 
 - Holding Shift+arrow now shows the photos flying past instead of a frozen picture.
 - Windows: a proper installer, with Start menu entry, easy upgrades and clean uninstall.

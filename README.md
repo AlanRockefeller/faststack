@@ -1,6 +1,6 @@
 # FastStack
 
-# Version 1.7.1 - December 23, 2026
+# Version 1.7.2 - December 26, 2026
 
 # By Alan Rockefeller
 
@@ -8,17 +8,13 @@ Ultra-fast, caching JPG viewer designed for culling and selecting RAW or JPG fil
 
 This tool is optimized for speed, using `libjpeg-turbo` for decoding, aggressive prefetching, and byte-aware LRU caches to provide a fluid experience when reviewing thousands of images.
 
-## What's New in 1.7.1
+## What's New in 1.7.2
 
-- **Improve Stack:** redo a focus stack your camera made, several ways, then flip between the results and keep the best one.
-- **Better RAW editing:** a RAW now starts out looking like the camera's JPG, with much more highlight and shadow detail to bring back. Its edits stay with the photo, separate from the JPG's.
-- **Background selection:** the new Bkgd button picks out the background for you, so you can darken it or calm its colors.
-- **Easier white balance:** click Pick and then something grey in the photo, or press `W` to redo a badly off photo from its RAW.
-- **Copy a photo:** `Ctrl+Shift+C` copies the photo itself, ready to paste into a chat, email or editor.
-- **iNaturalist upload:** identify with Codex, fill in missing locations for many finds at once, and leave photos out. Photos uploaded this way get their own "Uploaded to iNat" mark, which you can filter by.
-- **Safer round trips to other editors:** when Photoshop, GIMP or another editor saves over a photo, your original is kept as a backup and `Ctrl+Z` brings it back.
-- **Easier to get started:** a short tour (Help > Take the Tour), a Linux download, and a Windows download that is fast with nothing extra to install.
-- **Clearer updates:** the update notice shows what is new since the version you have.
+- **Fast browsing you can see:** hold `Shift+Left` or `Shift+Right` and the photos fly past, instead of the picture standing still until you let go.
+- **Windows installer:** adds FastStack to the Start menu without administrator rights, upgrades in place, and uninstalls without touching your settings or photos. The portable ZIP is still there.
+- **iNaturalist upload:** name plants, animals and other life too, not only fungi.
+- **An icon:** on the windows, the taskbar, the shortcuts and the macOS app.
+- **Tour:** a new step shows how to crop.
 
 Highlights of earlier versions are in [WhatsNew.md](WhatsNew.md), and every change is in the [full changelog](ChangeLog.md).
 
