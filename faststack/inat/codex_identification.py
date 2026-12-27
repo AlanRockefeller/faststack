@@ -3,7 +3,7 @@
 Ported from Observation Workbench. The photos are the card's local files
 rather than iNaturalist downloads; Codex gets fresh JPEGs of their pixels
 only (no EXIF, so no GPS or camera serial), turned upright. Only the card's
-date, rounded location and notes go into the prompt.
+date, location and notes go into the prompt.
 
 Nothing here touches Qt: the controller runs these functions on a worker
 thread and keeps the frozen results on its cards.
@@ -135,8 +135,8 @@ class CodexObservation:
     observed_on: str = ""
     latitude: Optional[float] = None
     longitude: Optional[float] = None
-    # The location will be obscured or private on iNaturalist: a regional
-    # clue only, as Workbench treats an obscured observation.
+    # The location will be obscured or private on iNaturalist: Codex uses it
+    # but keeps it out of the public comment.
     obscured: bool = False
     accuracy_m: Optional[int] = None
     notes: str = ""
@@ -341,16 +341,17 @@ def _build_prompt(observation: CodexObservation, photo_count: int) -> str:
         "mycomap_vision_suggestions": list(observation.vision_suggestions),
     }
     if observation.latitude is not None and observation.longitude is not None:
-        context["approximate_public_latitude_longitude"] = [
-            round(observation.latitude, 1),
-            round(observation.longitude, 1),
+        context["latitude_longitude"] = [
+            round(observation.latitude, 6),
+            round(observation.longitude, 6),
         ]
-        if observation.obscured:
-            context["location_precision"] = (
-                "Obscured by the observer; regional clue only."
-            )
-        elif observation.accuracy_m is not None:
+        if observation.accuracy_m is not None:
             context["reported_location_accuracy_meters"] = observation.accuracy_m
+        if observation.obscured:
+            context["location_note"] = (
+                "Hidden by the observer on iNaturalist: use it to identify, but "
+                "name no place more exact than the region in id_comment."
+            )
 
     return dedent(f"""\
         Act as a field naturalist reviewing an observation about to be uploaded to
@@ -679,9 +680,6 @@ def local_record_counts(
 ) -> LocalRecords:
     """Count iNaturalist records near the observation for Codex's candidates."""
     lat, lng = observation.latitude, observation.longitude
-    if lat is not None and lng is not None and observation.obscured:
-        # No finer than Codex was told: about 10 km.
-        lat, lng = round(lat, 1), round(lng, 1)
     if lat is None or lng is None:
         return LocalRecords(
             _LOCAL_RADIUS_KM,

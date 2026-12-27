@@ -392,7 +392,7 @@ Window {
                 enabled: dialog.uploader && !dialog.uploader.uploading && dialog.uploader.cardCount > 0
                 onClicked: dialog.uploader.identifyAllWithCodex()
                 ToolTip.visible: hovered
-                ToolTip.text: "Send each card's photos, date, rough location and notes to your signed-in Codex CLI (two at a time). Cards Codex already identified are skipped."
+                ToolTip.text: "Send each card's photos, date, location and notes to your signed-in Codex CLI (two at a time). Cards Codex already identified are skipped."
             }
             Button {
                 objectName: "identifyAllLifeButton"
@@ -400,7 +400,7 @@ Window {
                 enabled: dialog.uploader && !dialog.uploader.busy && dialog.uploader.cardCount > 0
                 onClicked: dialog.uploader.identifyAllLife()
                 ToolTip.visible: hovered
-                ToolTip.text: "For plants, animals and anything else that is not a fungus: name every card that has no answer yet, or that MycoMap Vision said is not a fungus. Uses your MycoMap Vision key; no location is sent. MycoMap also sends up to 3 of each card's photos to iNaturalist's computer vision for a second opinion, using the iNaturalist account linked to your MycoMap account."
+                ToolTip.text: "For plants, animals and anything else that is not a fungus: name every card that has no answer yet, or that MycoMap Vision said is not a fungus. Uses your MycoMap Vision key. The location is sent too, since the state or province helps to tell species apart. MycoMap also sends up to 3 of each card's photos to iNaturalist's computer vision for a second opinion, using the iNaturalist account linked to your MycoMap account."
             }
             Button {
                 text: dialog.uploader && dialog.uploader.selectedCount > 1
@@ -1974,7 +1974,7 @@ Window {
                     text: "ID other life"
                     onClicked: dialog.uploader.identifyCardLife(card.cardId)
                     ToolTip.visible: hovered
-                    ToolTip.text: "Not a fungus? Name a plant, animal or other living thing from up to 5 photos, with your MycoMap Vision key. The list covers species recorded in the US and Canada; no location is sent. MycoMap also sends up to 3 of the photos to iNaturalist's computer vision for a second opinion, using the iNaturalist account linked to your MycoMap account."
+                    ToolTip.text: "Not a fungus? Name a plant, animal or other living thing from up to 5 photos, with your MycoMap Vision key. The list covers species recorded in the US and Canada. The location is sent too, since the state or province helps to tell species apart. MycoMap also sends up to 3 of the photos to iNaturalist's computer vision for a second opinion, using the iNaturalist account linked to your MycoMap account."
                 }
                 // Take this card out of the upload and the batch (asks first).
                 ToolButton {

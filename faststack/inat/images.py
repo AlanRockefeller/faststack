@@ -6,7 +6,7 @@ import io
 import logging
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image
 
 log = logging.getLogger(__name__)
 
@@ -55,34 +55,6 @@ def prepare_jpeg(path: Path, long_edge: int, quality: int = JPEG_QUALITY) -> byt
         buf = io.BytesIO()
         img.save(buf, format="JPEG", **kwargs)
         return buf.getvalue()
-
-
-
-def prepare_jpeg_pixels_only(
-    path: Path, long_edge: int, quality: int = JPEG_QUALITY
-) -> bytes:
-    """Like ``prepare_jpeg``, for a service that must not learn the location.
-
-    Always encoded anew from the pixels alone, turned upright, with nothing but
-    the colour profile kept: GPS can be in EXIF, XMP or a maker note, and a
-    file within the size limit has them too.
-    """
-    with Image.open(path) as img:
-        scale = min(1.0, long_edge / max(img.size))
-        icc = img.info.get("icc_profile") if img.mode in ("RGB", "L") else None
-        try:
-            img.draft("RGB", (int(img.width * scale), int(img.height * scale)))
-        except Exception:
-            pass
-        upright = ImageOps.exif_transpose(img)
-        if upright.mode not in ("RGB", "L"):
-            upright = upright.convert("RGB")
-        upright.thumbnail((long_edge, long_edge), Image.Resampling.LANCZOS)
-        clean = Image.frombytes(upright.mode, upright.size, upright.tobytes())
-    kwargs = {"icc_profile": icc} if icc else {}
-    buf = io.BytesIO()
-    clean.save(buf, format="JPEG", quality=quality, optimize=True, **kwargs)
-    return buf.getvalue()
 
 
 def _is_jpeg(img: Image.Image) -> bool:

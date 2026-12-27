@@ -279,11 +279,16 @@ class MycoMapVisionClient:
         self,
         photos: Sequence[tuple[str, bytes]],
         *,
+        latitude: Optional[float] = None,
+        longitude: Optional[float] = None,
+        region: Optional[str] = None,
         client_ref: Optional[str] = None,
     ) -> VisionResult:
         """Names for anything living that is not a fungus (docs/life.md).
 
-        Takes no coordinates or date. Asks for iNaturalist's second opinion
+        ``region``, a US state's or Canadian province's two-letter code, is
+        what the service weighs the names with; it does not read the
+        coordinates so far. Asks for iNaturalist's second opinion
         too: MycoMap sends up to three of the photos to iNaturalist's computer
         vision with the iNaturalist account linked to the key owner's MycoMap
         account.
@@ -291,19 +296,35 @@ class MycoMapVisionClient:
         if not photos:
             raise ValueError("identify_life() needs at least one photo")
         fields: dict[str, Any] = {"second_opinion": "true"}
+        if latitude is not None and longitude is not None:
+            fields["latitude"] = f"{latitude:.6f}"
+            fields["longitude"] = f"{longitude:.6f}"
+        if region:
+            fields["region"] = region
         if client_ref:
             fields["client_ref"] = client_ref[:64]
         files = [
             ("photos", (name, data, "image/jpeg"))
             for name, data in list(photos)[:MAX_LIFE_PHOTOS]
         ]
-        data = self._http.request(
-            "POST",
-            f"{self._base}/identify/life",
-            headers=self._headers(),
-            multipart=(fields, files),
-            timeout=300,
-        )
+
+        def ask() -> Any:
+            return self._http.request(
+                "POST",
+                f"{self._base}/identify/life",
+                headers=self._headers(),
+                multipart=(fields, files),
+                timeout=300,
+            )
+
+        try:
+            data = ask()
+        except ApiError as exc:
+            if exc.status != 400 or "region" not in exc.detail or not region:
+                raise
+            # A place its list does not have: the names without it.
+            del fields["region"]
+            data = ask()
         return parse_life_result(data if isinstance(data, dict) else {})
 
 
