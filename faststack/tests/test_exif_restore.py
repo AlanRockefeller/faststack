@@ -153,6 +153,7 @@ def test_other_frames_are_not_used(tmp_path):
         ("2024-08-12T14 33 05.jpg", "2024-08-12T14 10 11.jpg"),
         ("2024 Ecuador 12.jpg", "2024 Ecuador 11.jpg"),
         ("Ecuador2024 12.jpg", "Ecuador2024 11.jpg"),
+        ("2024-12-١٢T14 30.jpg", "2024-12-١٢T14 00.jpg"),
     ],
 )
 def test_photos_that_share_a_date_are_not_one_frame(tmp_path, photo, same_day):

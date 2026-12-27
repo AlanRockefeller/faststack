@@ -6,9 +6,9 @@ import json
 import logging
 import os
 import shutil
+import stat
 import threading
 import time
-from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Iterator, Literal, Optional, Union, overload
@@ -46,6 +46,8 @@ def _entrymetadata_from_json(meta: dict) -> EntryMetadata:
             if k not in _ENTRY_FIELDS and k not in _RETIRED_ENTRY_FIELDS
         }
         return EntryMetadata(**known, unknown_fields=unknown)
+    except RecursionError:
+        raise  # The whole file is kept aside, see load().
     except Exception as e:
         log.warning(f"Error parsing metadata entry: {e}")
         return EntryMetadata()
@@ -597,22 +599,21 @@ def _directory_has_images(directory: Path) -> bool:
     return False
 
 
-def _count_jpegs_by_stem(directory: Path) -> Counter[str]:
-    """How many JPEGs in ``directory`` have each (normalized) stem.
+def _file_identity(path: Path) -> object:
+    """Equal for two names of one file, or None if ``path`` is no file.
 
-    Counts the names in the folder. Asking for "a.jpg" and "a.JPG" finds one
-    file twice where names ignore case, as on macOS.
+    On macOS "a.jpg" also finds "a.JPG", so comparing names is not enough. Some
+    network drives report no file number; there the names have to do.
     """
-    counts: Counter[str] = Counter()
     try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                stem, suffix = os.path.splitext(entry.name)
-                if suffix.lower() in JPG_EXTENSIONS and entry.is_file():
-                    counts[os.path.normcase(stem)] += 1
-    except OSError as e:
-        log.debug("Could not list %s: %s", directory, e)
-    return counts
+        status = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(status.st_mode):
+        return None
+    if status.st_ino:
+        return status.st_dev, status.st_ino
+    return os.path.normcase(os.path.abspath(str(path)))
 
 
 class SidecarManager:
@@ -673,7 +674,6 @@ class SidecarManager:
     def _record_ambiguous_legacy_keys(self) -> bool:
         """Persist stem-only entries that currently match multiple JPEGs."""
         recorded = set(self.data.ambiguous_legacy_keys)
-        jpeg_counts: dict[Path, Counter[str]] = {}
         changed = False
         for key in self.data.entries:
             if key in recorded or Path(key).suffix.lower() in KNOWN_IMAGE_EXTENSIONS:
@@ -681,10 +681,12 @@ class SidecarManager:
             candidate = Path(key)
             if not candidate.is_absolute():
                 candidate = self.directory / candidate
-            parent = candidate.parent
-            if parent not in jpeg_counts:
-                jpeg_counts[parent] = _count_jpegs_by_stem(parent)
-            if jpeg_counts[parent][os.path.normcase(candidate.name)] > 1:
+            matches = {
+                _file_identity(candidate.with_suffix(suffix))
+                for extension in JPG_EXTENSIONS
+                for suffix in (extension, extension.upper())
+            }
+            if len(matches - {None}) > 1:
                 recorded.add(key)
                 changed = True
                 log.warning(
@@ -741,10 +743,12 @@ class SidecarManager:
         """
         try:
             with self.path.open("r", encoding="utf-8-sig") as f:
-                payload = json.load(f)
+                # Merging copies the values; one nested too deep for that makes
+                # the file as unusable as a damaged one.
+                payload = copy.deepcopy(json.load(f))
         except FileNotFoundError:
             return None
-        except (OSError, ValueError) as e:  # ValueError: not JSON, or not UTF-8
+        except (OSError, ValueError, RecursionError) as e:  # as in load()
             log.warning(f"Ignoring unreadable sidecar file {self.path}: {e}")
             return None
         if not isinstance(payload, dict):
@@ -794,9 +798,10 @@ class SidecarManager:
             log.info(f"No sidecar file found at {self.path}. Creating new one.")
             self._baseline_stamp = None
             return Sidecar()
-        except (OSError, ValueError, TypeError) as e:
+        except (OSError, ValueError, TypeError, RecursionError) as e:
             # ValueError covers text that is not JSON and bytes that are not
-            # UTF-8: either way the file is kept and backed up on the next save.
+            # UTF-8, RecursionError values nested too deep to handle: either
+            # way the file is kept and backed up on the next save.
             self._load_failed = True
             log.warning(
                 "Could not read sidecar %s; using safe in-memory state and "
@@ -960,7 +965,7 @@ class SidecarManager:
                 self._last_save_error = None
                 return True
 
-            except (OSError, TypeError, ValueError, json.JSONDecodeError) as e:
+            except (OSError, TypeError, ValueError, RecursionError) as e:
                 self._last_save_error = str(e)
                 log.error(f"Failed to merge or save sidecar file {self.path}: {e}")
                 return False

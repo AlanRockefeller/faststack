@@ -415,23 +415,64 @@ def test_metadata_key_for_path_normalizes_case_on_windows(mock_sidecar_dir):
         assert key_upper != key_lower
 
 
-def test_one_jpeg_is_not_ambiguous_where_names_ignore_case(tmp_path, monkeypatch):
-    """On macOS "a.jpg" also finds "a.JPG": one photo, not two of that name."""
-    (tmp_path / "IMG_1234.JPG").write_bytes(b"x")
+@pytest.fixture
+def names_ignore_case(monkeypatch):
+    """Files are found whatever the case of their name, as on macOS."""
+    real_stat = Path.stat
+
+    def stat(self, **kwargs):
+        for name in os.listdir(self.parent):
+            if name.lower() == self.name.lower():
+                return real_stat(self.with_name(name), **kwargs)
+        return real_stat(self, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+
+
+@pytest.mark.parametrize(
+    ("files", "ambiguous"),
+    [
+        (["IMG_1234.JPG"], []),
+        (["IMG_1234.JPG", "img_1234.jpeg"], ["IMG_1234"]),
+    ],
+)
+def test_ambiguous_names_where_names_ignore_case(
+    tmp_path, names_ignore_case, files, ambiguous
+):
+    """There "a.jpg" also finds "a.JPG": one photo, not two of that name."""
+    for name in files:
+        (tmp_path / name).write_bytes(b"x")
     (tmp_path / "faststack.json").write_text(
         '{"version":2,"entries":{"IMG_1234":{"favorite":true}}}'
-    )
-    monkeypatch.setattr(
-        Path,
-        "is_file",
-        lambda self: self.name.lower() in [n.lower() for n in os.listdir(self.parent)],
     )
 
     sm = SidecarManager(tmp_path, None)
 
-    assert sm.data.ambiguous_legacy_keys == []
+    assert sm.data.ambiguous_legacy_keys == ambiguous
+    if len(files) > 1:
+        (tmp_path / files[1]).unlink()
+        sm = SidecarManager(tmp_path, None)
     meta = sm.get_metadata(tmp_path / "IMG_1234.JPG", create=False)
-    assert meta is not None and meta.favorite
+    assert (meta is not None and meta.favorite) is not bool(ambiguous)
+
+
+@pytest.mark.parametrize("in_entry", [True, False], ids=["entry", "folder"])
+def test_values_nested_too_deep_are_kept_in_a_backup(tmp_path, in_entry):
+    deep = '"new":' + "[" * 700 + "]" * 700
+    entry = '"favorite":true' + (f",{deep}" if in_entry else "")
+    text = '{"version":2,"entries":{"img_1.jpg":{%s}}%s}' % (
+        entry,
+        "" if in_entry else f",{deep}",
+    )
+    (tmp_path / "faststack.json").write_text(text)
+
+    sm = SidecarManager(tmp_path, None)
+    sm.get_metadata(tmp_path / "img_1.jpg").todo = True
+
+    assert sm.save() is True
+    backups = list(tmp_path.glob("faststack.json.unreadable-*.bak"))
+    assert [backup.read_text() for backup in backups] == [text]
+    assert SidecarManager(tmp_path, None).data.entries["img_1.jpg"].todo
 
 
 # Lowercase names below: FastStack for Windows writes its keys that way.

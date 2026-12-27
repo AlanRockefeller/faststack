@@ -1,5 +1,7 @@
 """Undo pressed while the permanent-delete fallback is running."""
 
+import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -203,6 +205,37 @@ def test_undoing_the_clear_brings_the_groups_back_for_every_photo(permanent_job)
     assert _shown(controller) == ["a", "b", "c", "d", "e"]
     assert controller.batches == [[0, 4]]
     assert controller.stacks == [[1, 2], [4, 4]]
+
+
+def test_undoing_the_clear_after_the_delete_stopped(permanent_job):
+    controller, paths = permanent_job
+    controller.sidecar = SidecarManager(controller.image_dir, None)
+    job = next(iter(controller._pending_delete_jobs.values()))
+    job.ui_state.saved_stack_paths = [[paths[1], paths[2]]]
+    controller.batches = [[0, 0]]
+    controller._finalize_batch_state()
+    controller.stacks = [[0, 0]]
+    controller._persist_stack_state()
+
+    controller.undo_delete()
+    controller.clear_all_batches()
+    controller.clear_all_stacks()
+    controller._on_delete_finished(_run_submitted(controller))
+    assert controller.batches == controller.stacks == []
+
+    controller.undo_delete()
+    controller.undo_delete()
+    assert controller.batches == [[0, 4]]
+    assert controller.stacks == [[1, 2], [4, 4]]
+
+
+def test_returned_photos_rejoin_many_groups_quickly(app_controller):
+    names = [[Path(f"/p/{g}_{i}.jpg") for i in range(3)] for g in range(1500)]
+    returned = {app_controller._key(path) for group in names for path in group[1:]}
+    start = time.perf_counter()
+    groups = app_controller._groups_with_returned([g[:1] for g in names], names, returned)
+    assert time.perf_counter() - start < 10  # it took a minute
+    assert sorted(map(sorted, groups)) == sorted(names)
 
 
 def test_groups_changed_while_the_delete_runs_stay_changed(permanent_job):

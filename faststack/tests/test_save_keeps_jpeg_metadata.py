@@ -6,6 +6,7 @@ not carried over at all, and Pillow's default turned a 4:4:4 JPG into 4:2:0.
 
 import hashlib
 import io
+import time
 
 import numpy as np
 import pytest
@@ -207,3 +208,12 @@ def test_orientation_split_between_extended_xmp_parts(tmp_path):
     new_digest = hashlib.md5(packet).hexdigest().upper().encode()
     assert first[35:67] == second[35:67] == new_digest
     assert new_digest in main
+
+
+def test_long_names_in_the_xmp_do_not_stall_the_save():
+    long = b"n" * 60_000
+    tiff = TIFF_NS % b"tiff"
+    packet = b"<" + long + b" " + long + b" " + tiff + b' tiff:Orientation="6"/>'
+    start = time.perf_counter()
+    assert b'tiff:Orientation="1"' in _upright_xmp(packet)
+    assert time.perf_counter() - start < 10  # it took minutes

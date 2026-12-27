@@ -66,7 +66,7 @@ _DERIVED_SUFFIX_RE = re.compile(
 # Dates at the start of a name (2024-08-12, 20240812, 12.08.2024, Ecuador2024).
 # Many photos share one.
 _DATE_RE = re.compile(
-    r"(?:19|20)\d\d([-_.]?)(?:0[1-9]|1[0-2])\1(?:0[1-9]|[12]\d|3[01])"
+    r"(?:19|20)\d\d([-_.]?)(?!00|1[3-9]|[2-9])\d\d\1(?!00|3[2-9]|[4-9])\d\d"
     r"|\d\d?[-_.]\d\d?[-_.](?:19|20)?\d\d"
     r"|(?<=[A-Za-z]{5})(?:19|20)\d\d$"
 )

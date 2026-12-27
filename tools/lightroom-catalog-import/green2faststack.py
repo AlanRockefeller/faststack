@@ -716,44 +716,38 @@ class EntryKeys:
                 self._by_name.setdefault(member.name.lower(), []).append(image.path)
             self._by_stem.setdefault(image.path.stem.lower(), []).append(image.path)
 
-    def for_file(self, name: str) -> list[str]:
-        """Entry names for a file, which need not be on disk (any more)."""
+    def for_file(self, name: str) -> str:
+        """The entry name for a file, which need not be on disk (any more)."""
         listed = self._folder / name
         photos = self._by_name.get(name.lower())
         if not photos and listed.suffix.lower() not in JPG_EXTENSIONS:
-            # A RAW that was moved away: the JPG of that name is the photo,
-            # unless there are two. A missing JPG is a photo of its own.
+            # A RAW that was moved away: the JPG of that name is the photo. A
+            # missing JPG is a photo of its own.
             photos = self._by_stem.get(listed.stem.lower())
-            if photos and len(photos) > 1:
-                photos = None
-        if not photos or listed in photos:
-            photos = [listed]
-        return list(dict.fromkeys(self._key_for(photo) for photo in photos))
+        # With two candidates nothing says which one was meant.
+        if not photos or len(photos) > 1 or listed in photos:
+            return self._key_for(listed)
+        return self._key_for(photos[0])
 
     def _key_for(self, photo: Path) -> str:
-        """The app's name for this photo's entry, or an older one it still reads."""
+        """The app's name for this photo's entry.
+
+        An entry under an older name moves to today's, as it does when the app
+        opens the photo; some of its features look only there.
+        """
         if self._windows_names:
             photo = photo.with_name(photo.name.lower())
         stable, older, need_probe = self._rules._lookup_keys(photo)
         if stable in self._entries:
             return stable
-        if photo.suffix.lower() not in JPG_EXTENSIONS:
-            # A RAW alone is not shown. Once its JPG is there, the app looks
-            # for the JPG's older names, in this order.
-            jpg = photo.with_suffix(".jpg")
-            older = [
-                *self._rules._legacy_stem_keys(
-                    jpg, self._rules.metadata_key_for_path(jpg)
-                ),
-                *older,
-            ]
-        for key in older:
+        for key in [*older, self._older_names.get(stable)]:
             if key not in self._entries or key in self._ambiguous:
                 continue
             if key in need_probe and self._rules._jpeg_stem_is_ambiguous(photo):
                 continue
-            return key
-        return self._older_names.get(stable, stable)
+            self._entries[stable] = self._entries.pop(key)
+            break
+        return stable
 
 
 EMPTY_FASTSTACK_JSON = {
@@ -865,9 +859,7 @@ def update_faststack_json(
     for stem in sorted(dir_stems.keys()):
         source_paths = dir_stems[stem]
         keys = dict.fromkeys(
-            key
-            for path_str in source_paths
-            for key in entry_keys.for_file(_file_name(path_str))
+            entry_keys.for_file(_file_name(path_str)) for path_str in source_paths
         )
         for key in keys:
             if key in entries:
@@ -956,9 +948,7 @@ def update_faststack_json(
             continue
 
         keys = dict.fromkeys(
-            key
-            for name in dir_file_stems[file_stem]
-            for key in entry_keys.for_file(name)
+            entry_keys.for_file(name) for name in dir_file_stems[file_stem]
         )
         for key in keys:
             if key in entries:

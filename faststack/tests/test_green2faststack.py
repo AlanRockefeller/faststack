@@ -148,8 +148,9 @@ def test_a_missing_jpeg_does_not_mark_another_one(tmp_path):
     assert app.data.entries["img_1.jpeg"].uploaded
 
 
-def test_a_missing_raw_marks_no_jpeg_when_two_have_its_name(tmp_path):
-    folder = _photo_dir(tmp_path, "img_1.jpg", "img_1.jpeg", "img_2.jpg")
+@pytest.mark.parametrize("raw", [(), ("img_1.orf",)], ids=["missing", "present"])
+def test_a_raw_marks_no_jpeg_when_two_have_its_name(tmp_path, raw):
+    folder = _photo_dir(tmp_path, "img_1.jpg", "img_1.jpeg", "img_2.jpg", *raw)
 
     _summary, app = _import_green(folder, ["img_1.orf", "img_2.orf"])
 
@@ -158,22 +159,22 @@ def test_a_missing_raw_marks_no_jpeg_when_two_have_its_name(tmp_path):
     assert app.get_metadata(folder / "img_2.jpg", create=False).uploaded
 
 
-@pytest.mark.parametrize(
-    ("used", "other"), [("img_1.CR2", "img_1.ORF"), ("img_1.arw", "img_1.cr2")]
-)
-def test_raw_entry_of_an_older_version_is_used_when_the_jpg_is_added(
-    tmp_path, used, other
-):
+@pytest.mark.parametrize("names", [("ORF", "CR2"), ("arw", "cr2"), ("cr2", "ORF")])
+def test_raw_entry_of_an_older_version_is_the_one_the_app_uses(tmp_path, names):
     folder = _photo_dir(tmp_path, "img_1.cr2")
-    # The app goes by extension: .arw, .cr2, .orf, whatever their order here.
-    entries = {other: {"todo": True}, used: {"favorite": True}}
+    entries = {f"img_1.{name}": {"todo_date": name} for name in names}
+    (folder / "faststack.json").write_text(json.dumps(_sidecar(entries)))
+    used = SidecarManager(folder, None).get_metadata(folder / "img_1.cr2").todo_date
 
-    summary, _app = _import_green(folder, ["img_1.cr2"], _sidecar(entries))
-    (folder / "img_1.jpg").write_bytes(b"x")
+    summary, app = _import_green(folder, ["img_1.cr2"], _sidecar(entries))
 
-    meta = SidecarManager(folder, None).get_metadata(folder / "img_1.jpg", create=False)
-    assert meta.favorite and meta.uploaded and not meta.todo
+    meta = app.get_metadata(folder / "img_1.cr2", create=False)
+    assert meta.uploaded and meta.todo_date == used
     assert summary.newly_created_entries == 0
+    # The same entry goes on to the JPG when that is added later.
+    (folder / "img_1.jpg").write_bytes(b"x")
+    meta = SidecarManager(folder, None).get_metadata(folder / "img_1.jpg", create=False)
+    assert meta.uploaded and meta.todo_date == used
 
 
 def test_entry_under_a_full_path_is_updated(tmp_path):
@@ -182,7 +183,8 @@ def test_entry_under_a_full_path_is_updated(tmp_path):
 
     summary, app = _import_green(folder, ["img_1.jpg"], _sidecar(entries))
 
-    meta = app.get_metadata(folder / "img_1.jpg", create=False)
+    # migrate=False: how Jump to Last Uploaded looks.
+    meta = app.get_metadata(folder / "img_1.jpg", create=False, migrate=False)
     assert meta.favorite and meta.uploaded
     assert summary.newly_created_entries == 0
 
@@ -214,5 +216,5 @@ def test_a_windows_folder_seen_from_wsl_keeps_the_windows_names(monkeypatch):
     windows = green2faststack.EntryKeys(folder, {"entries": {"img_0.jpg": {}}})
     linux = green2faststack.EntryKeys(folder, {"entries": {"IMG_0.JPG": {}}})
 
-    assert windows.for_file("IMG_1.JPG") == ["img_1.jpg"]
-    assert linux.for_file("IMG_1.JPG") == ["IMG_1.JPG"]
+    assert windows.for_file("IMG_1.JPG") == "img_1.jpg"
+    assert linux.for_file("IMG_1.JPG") == "IMG_1.JPG"

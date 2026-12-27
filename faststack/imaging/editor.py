@@ -788,7 +788,7 @@ _XML_MARKUP = re.compile(
     re.DOTALL,
 )
 _XML_ELEMENT = re.compile(rb"<([^\s/>!?]+)")
-_XML_ATTRIBUTE = re.compile(rb"""([^\s=<]+)\s*=\s*(["'])(.*?)\2""", re.DOTALL)
+_XML_ATTRIBUTE = re.compile(rb"""\s([^\s=<]+)\s*=\s*(["'])(.*?)\2""", re.DOTALL)
 _XMP_TIFF_PREFIX = re.compile(
     rb"""xmlns:([^\s=]+)\s*=\s*["']http://ns\.adobe\.com/tiff/1\.0/["']"""
 )

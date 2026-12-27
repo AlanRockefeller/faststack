@@ -8099,6 +8099,7 @@ class AppController(
         if not self._undo_entry_is_for_this_folder(data, "stacks"):
             return False
         snapshot = self._filter_identity_snapshot
+        groups = self._restore_delete_groups(data, data["groups"])
         if data["blocked"]:
             # The stacks could not be shown in this image list, so they were
             # only on disk: put the stored identities back as they were.
@@ -8113,12 +8114,11 @@ class AppController(
         else:
             if self._filter_enabled and snapshot is not None:
                 # Hidden members live only here until the filter lifts.
-                snapshot["stack_groups"] = copy.deepcopy(data["groups"])
+                snapshot["stack_groups"] = copy.deepcopy(groups)
                 snapshot["stack_start"] = data["start"]
                 snapshot["stack_end"] = data["end"]
-            self.stacks = self._rebuild_ranges_from_paths(data["groups"])
+            self.stacks = self._rebuild_ranges_from_paths(groups)
             persisted = self._persist_stack_state()
-        self._restore_delete_groups(data)
         self.stack_start_index = self._visible_index_for_path(data["start"])
         self.stack_end_index = self._visible_index_for_path(data["end"])
         self._metadata_cache_index = (-1, -1)
@@ -8130,29 +8130,52 @@ class AppController(
         self.update_status_message("Restored cleared stacks")
         return True
 
-    def _clear_delete_groups(self, kind: str) -> list[tuple[Any, str, Any]]:
+    def _clear_delete_groups(self, kind: str) -> dict[str, Any]:
         """Forget the batches or stacks saved for the deletes still running.
 
         Photos these give back must not bring a cleared group back. Returns what
         _restore_delete_groups() needs when the clear is undone.
         """
+        jobs = self._pending_delete_jobs.values()
         paths = [f"{kind}_start_path"] + (["stack_end_path"] if kind == "stack" else [])
         saved = [(self, f"_delete_{kind}_path_groups", [])]
         saved += [(self, f"_delete_{name}", None) for name in paths]
-        for job in self._pending_delete_jobs.values():
+        for job in jobs:
             if job.ui_state is not None:
                 saved.append((job.ui_state, f"saved_{kind}_paths", []))
                 saved += [(job.ui_state, f"saved_{name}", None) for name in paths]
         previous = [(owner, name, getattr(owner, name)) for owner, name, _ in saved]
         for owner, name, empty in saved:
             setattr(owner, name, empty)
-        return previous
+        return {
+            "saved": previous,
+            "groups": [
+                group
+                for _owner, name, value in previous
+                if name.endswith(("_groups", "_paths"))
+                for group in value
+            ],
+            "deleted": {
+                self._key(image.path) for job in jobs for _i, image in job.removed_items
+            },
+        }
 
-    def _restore_delete_groups(self, data: dict[str, Any]) -> None:
-        """Undo _clear_delete_groups() while a delete is still running."""
+    def _restore_delete_groups(
+        self, data: dict[str, Any], groups: List[List[Path]]
+    ) -> List[List[Path]]:
+        """Undo _clear_delete_groups(): running deletes get their groups back.
+
+        Returns the cleared ``groups`` with the photos in them that were being
+        deleted at the time of the clear and have come back since.
+        """
+        cleared = data.get("delete_groups")
+        if not cleared:
+            return groups
         if self._pending_delete_jobs:
-            for owner, name, value in data.get("delete_groups", ()):
+            for owner, name, value in cleared["saved"]:
                 setattr(owner, name, value)
+        back = cleared["deleted"] & self._path_to_index.keys()
+        return self._groups_with_returned(groups, cleared["groups"], back)
 
     def _undo_clear_batches(self, data: dict[str, Any]) -> bool:
         """Restore the batches removed by the last clear_all_batches()."""
@@ -8161,7 +8184,8 @@ class AppController(
         preserved_path = self._current_image_path()
         present = {self._key(image.path) for image in self._all_images}
         restored_keys: set[str] = set()
-        for path in data["paths"]:
+        returned = self._restore_delete_groups(data, [])
+        for path in [*data["paths"], *(path for group in returned for path in group)]:
             key = self._key(path)
             if key not in present:
                 continue  # Deleted or moved since; never recreate its entry.
@@ -8182,7 +8206,6 @@ class AppController(
             ]
         )
         self.batch_start_index = self._visible_index_for_path(data["start"])
-        self._restore_delete_groups(data)
         _ = self._finalize_batch_state(persist=False)
         if not self._persist_sidecar():
             return False
@@ -11123,20 +11146,21 @@ class AppController(
 
         Whatever else changed since the delete stays as it is now.
         """
-        groups = [group[:] for group in current]
+        groups = [{self._key(path): path for path in group} for group in current]
+        group_of = {key: group for group in groups for key in group}
         for saved_group in saved:
-            keys = {self._key(path) for path in saved_group}
-            if not keys & returned:
+            keyed = {self._key(path): path for path in saved_group}
+            merged = {key: path for key, path in keyed.items() if key in returned}
+            if not merged:
                 continue
-            merged = [path for path in saved_group if self._key(path) in returned]
-            others = []
-            for group in groups:
-                if any(self._key(path) in keys for path in group):
-                    merged += group
-                else:
-                    others.append(group)
-            groups = [*others, merged]
-        return groups
+            for key in keyed:
+                group = group_of.get(key)
+                if group:
+                    merged.update(group)
+                    group.clear()
+            group_of.update(dict.fromkeys(merged, merged))
+            groups.append(merged)
+        return [list(group.values()) for group in groups if group]
 
     def _rollback_ui_items(self, items: List[Tuple[int, Any]], job: DeleteJob) -> bool:
         """Restore items by stable path identity in the delete transaction order."""
