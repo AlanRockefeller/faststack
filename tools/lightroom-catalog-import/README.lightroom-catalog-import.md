@@ -80,13 +80,14 @@ Using that chain, plus the filename stem and extension, the scripts were able to
 
 ## Step 3: use the recovered paths to update FastStack
 
-FastStack stores metadata in `faststack.json`, with image entries keyed by lowercase filename stem, for example:
+FastStack stores metadata in `faststack.json`, with one entry per photo. A JPG's entry is named after the file, extension included; a RAW without a JPG is named without its extension:
 
-- `P3270037.JPG` becomes `p3270037`
+- `P3270037.JPG` stays `P3270037.JPG` (FastStack for Windows writes `p3270037.jpg`)
+- `P3270038.ORF` becomes `P3270038`
 
-That means once a Lightroom-exported path is known, it can be converted into a lowercase stem and matched against FastStack JSON entries, or added as a new entry when needed.
+The import tool uses FastStack's own code to name entries, so what it writes is what the app looks up. That is why it has to be run from a copy of the FastStack repository; it needs no other packages.
 
-This is helpful for RAW/JPG pairs too. If Lightroom recorded a RAW file like `foo.ORF` and FastStack has an entry keyed as `foo`, the stem still matches.
+This works for RAW/JPG pairs too. FastStack shows a pair as one photo, so if Lightroom recorded a RAW file like `foo.ORF` and there is a `foo.JPG` next to it, the photo's entry `foo.JPG` is marked.
 
 ---
 
@@ -264,7 +265,7 @@ In JSON mode, the script:
 
 1. reads all exported Lightroom paths from the text file
 2. filters those paths down to the ones that belong to the target `--json` directory
-3. derives exact lowercase filename stems from those in-directory paths
+3. finds the photo each of those paths belongs to, ignoring upper and lower case, and the name FastStack uses for its entry
 4. loads the target `faststack.json`, or creates it if it does not exist
 5. marks matching existing entries as uploaded
 6. creates new uploaded entries for green-labeled files in that directory that are not yet tracked in the JSON
@@ -273,27 +274,25 @@ In JSON mode, the script:
 
 ### Matching strategy
 
-Matching is **stem-based**, not extension-based, but the script now preserves each file's exact lowercase stem instead of collapsing descriptive exports back to a shorter original stem.
+Lightroom's names are matched with the files in the folder without regard to case, and then written the way FastStack names its entries. Descriptive exports are not collapsed back to a shorter original name.
 
-That means:
+With all three files in the folder:
 
-- `IMG_1234.ORF` becomes `img_1234`
-- `IMG_1234.JPG` becomes `img_1234`
-- `IMG_1234 Description.JPG` becomes `img_1234 description`
-
-The first two still share the same stem key because the filename stem itself is the same:
-
-- `img_1234`
+- `IMG_1234.JPG` is `IMG_1234.JPG`
+- `IMG_1234.ORF` is also `IMG_1234.JPG`, the photo FastStack shows the pair as
+- `IMG_1234 Description.JPG` is `IMG_1234 Description.JPG`
 
 The third gets its own separate FastStack entry because it is a different file with a different stem.
+
+Versions before this one wrote lowercase names without an extension, such as `img_1234`. FastStack for Linux and macOS did not find those when the file name has capitals, so the photos did not show as uploaded: run the import again to fix that.
 
 This is intentional and is what makes the tool useful both for RAW/JPG pairs and for Lightroom exports that append descriptive text to the filename.
 
 ### Sibling propagation
 
-If `IMG_1234 Description.JPG` is Green in Lightroom, FastStack keeps that export as its own entry under `img_1234 description`.
+If `IMG_1234 Description.JPG` is Green in Lightroom, FastStack keeps that export as its own entry under `IMG_1234 Description.JPG`.
 
-After that, the script scans sibling image files in the target directory and also marks `img_1234` as uploaded when it finds an original whose stem is a prefix of the green stem followed by a space. That is how a green-labeled derived export can mark its original as uploaded without merging the two entries into one.
+After that, the script scans sibling image files in the target directory and also marks `IMG_1234` as uploaded when it finds an original whose stem is a prefix of the green stem followed by a space. That is how a green-labeled derived export can mark its original as uploaded without merging the two entries into one.
 
 For sibling detection, the current code scans common image extensions such as `.jpg`, `.jpeg`, `.png`, `.tif`, `.tiff`, `.bmp`, `.orf`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.dng`, `.raf`, `.rw2`, `.pef`, `.srw`, and `.x3f`; see the `IMAGE_EXTENSIONS` set in `green2faststack.py` for the authoritative list.
 
@@ -332,7 +331,7 @@ If the script is run under WSL or Linux, those exact strings may not pass an exi
 - `/mnt/c/Users/...`
 
 So existence checks should be understood as **best-effort diagnostics**, not the core matching method.
-The real FastStack update logic is based on stems.
+The real FastStack update logic is based on file names.
 
 ---
 
@@ -418,7 +417,7 @@ This project worked because three separate observations lined up:
 
 1. The Green state was stored plainly enough to discover.
 2. The file path could be reconstructed from catalog tables.
-3. FastStack tracks entries by lowercase stem, which made RAW/JPG pair handling practical.
+3. FastStack tracks entries by file name, with one entry for a RAW/JPG pair.
 
 That combination may hold for many modern Lightroom Classic catalogs, but it may not hold forever.
 
@@ -448,16 +447,15 @@ Examples:
 
 The scripts assume FastStack JSON behavior based on observed sample files, especially:
 
-- lowercase stem keys
 - `entries` dictionary
 - `uploaded` and `uploaded_date` fields
 - when creating a missing `faststack.json`, an empty file shape of `{"version": 2, "last_index": 0, "entries": {}, "stacks": []}`
 
-If FastStack changes its JSON structure in the future, the migration script may need to be updated.
+Entry names come from FastStack's own code. If FastStack changes its JSON structure in the future, the migration script may need to be updated.
 
 ## Best-effort existence checks
 
-A file may fail the existence check and still be a valid match for FastStack stem-based import.
+A file may fail the existence check and still be a valid match for the FastStack import.
 
 ---
 
