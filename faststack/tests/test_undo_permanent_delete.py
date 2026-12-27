@@ -6,6 +6,7 @@ import pytest
 from PySide6.QtWidgets import QApplication
 
 from faststack import app as app_module
+from faststack.io.sidecar import SidecarManager
 from faststack.models import ImageFile
 
 REAL_PERMANENT_DELETE = app_module.permanently_delete_image_files
@@ -179,3 +180,40 @@ def test_groups_cleared_while_the_delete_stops_stay_cleared(permanent_job):
     assert _shown(controller) == ["a", "b", "c", "d", "e"]
     assert controller.batches == []
     assert controller.stacks == []
+
+
+def test_undoing_the_clear_brings_the_groups_back_for_every_photo(permanent_job):
+    controller, paths = permanent_job
+    controller.sidecar = SidecarManager(controller.image_dir, None)
+    job = next(iter(controller._pending_delete_jobs.values()))
+    job.ui_state.saved_stack_paths = [[paths[1], paths[2]]]
+    controller.batches = [[0, 0]]  # e, the only photo left in the list
+    controller._finalize_batch_state()
+    controller.stacks = [[0, 0]]
+    controller._persist_stack_state()
+
+    controller.clear_all_batches()
+    controller.clear_all_stacks()
+    controller.undo_delete()
+    controller.undo_delete()
+    assert controller.batches == controller.stacks == [[0, 0]]
+    controller.undo_delete()
+    controller._on_delete_finished(_run_submitted(controller))
+
+    assert _shown(controller) == ["a", "b", "c", "d", "e"]
+    assert controller.batches == [[0, 4]]
+    assert controller.stacks == [[1, 2], [4, 4]]
+
+
+def test_groups_changed_while_the_delete_runs_stay_changed(permanent_job):
+    controller, _paths = permanent_job
+    controller.undo_delete()
+    controller.batches = [[0, 0]]
+    controller._finalize_batch_state()
+    controller.stacks = [[0, 0]]
+    controller._persist_stack_state()
+
+    controller._on_delete_finished(_run_submitted(controller))
+
+    assert controller.batches == [[0, 4]]
+    assert controller.stacks == [[4, 4]]

@@ -8118,6 +8118,7 @@ class AppController(
                 snapshot["stack_end"] = data["end"]
             self.stacks = self._rebuild_ranges_from_paths(data["groups"])
             persisted = self._persist_stack_state()
+        self._restore_delete_groups(data)
         self.stack_start_index = self._visible_index_for_path(data["start"])
         self.stack_end_index = self._visible_index_for_path(data["end"])
         self._metadata_cache_index = (-1, -1)
@@ -8128,6 +8129,30 @@ class AppController(
             return False
         self.update_status_message("Restored cleared stacks")
         return True
+
+    def _clear_delete_groups(self, kind: str) -> list[tuple[Any, str, Any]]:
+        """Forget the batches or stacks saved for the deletes still running.
+
+        Photos these give back must not bring a cleared group back. Returns what
+        _restore_delete_groups() needs when the clear is undone.
+        """
+        paths = [f"{kind}_start_path"] + (["stack_end_path"] if kind == "stack" else [])
+        saved = [(self, f"_delete_{kind}_path_groups", [])]
+        saved += [(self, f"_delete_{name}", None) for name in paths]
+        for job in self._pending_delete_jobs.values():
+            if job.ui_state is not None:
+                saved.append((job.ui_state, f"saved_{kind}_paths", []))
+                saved += [(job.ui_state, f"saved_{name}", None) for name in paths]
+        previous = [(owner, name, getattr(owner, name)) for owner, name, _ in saved]
+        for owner, name, empty in saved:
+            setattr(owner, name, empty)
+        return previous
+
+    def _restore_delete_groups(self, data: dict[str, Any]) -> None:
+        """Undo _clear_delete_groups() while a delete is still running."""
+        if self._pending_delete_jobs:
+            for owner, name, value in data.get("delete_groups", ()):
+                setattr(owner, name, value)
 
     def _undo_clear_batches(self, data: dict[str, Any]) -> bool:
         """Restore the batches removed by the last clear_all_batches()."""
@@ -8157,6 +8182,7 @@ class AppController(
             ]
         )
         self.batch_start_index = self._visible_index_for_path(data["start"])
+        self._restore_delete_groups(data)
         _ = self._finalize_batch_state(persist=False)
         if not self._persist_sidecar():
             return False
@@ -8178,15 +8204,9 @@ class AppController(
         self.stacks = []
         self.stack_start_index = None
         self.stack_end_index = None
-        # Photos a running delete gives back must not bring the stacks back.
-        self._delete_stack_path_groups = []
-        self._delete_stack_start_path = None
-        self._delete_stack_end_path = None
-        for job in self._pending_delete_jobs.values():
-            if job.ui_state is not None:
-                job.ui_state.saved_stack_paths = []
-                job.ui_state.saved_stack_start_path = None
-                job.ui_state.saved_stack_end_path = None
+        delete_groups = self._clear_delete_groups("stack")
+        if undo_data is not None:
+            undo_data["delete_groups"] = delete_groups
         # Do NOT clear batches here
 
         persisted = self._persist_stack_state(clear_all=True)
@@ -8213,6 +8233,7 @@ class AppController(
             if self._filter_enabled and snapshot is not None
             else self._capture_filter_identity()["batch_start"]
         )
+        delete_groups = self._clear_delete_groups("batch")
         batched_paths: list[Path] = []
         for image in self._all_images:
             meta = self.sidecar.get_metadata(image.path, create=False, migrate=False)
@@ -8231,6 +8252,7 @@ class AppController(
                         "directory": str(self.image_dir),
                         "paths": batched_paths,
                         "start": batch_start,
+                        "delete_groups": delete_groups,
                         "live_edit_mark": (
                             self._get_current_preview_session_provenance()
                         ),
@@ -8240,13 +8262,6 @@ class AppController(
             )
         self.batches = []
         self.batch_start_index = None
-        # Photos a running delete gives back must not bring the batch back.
-        self._delete_batch_path_groups = []
-        self._delete_batch_start_path = None
-        for job in self._pending_delete_jobs.values():
-            if job.ui_state is not None:
-                job.ui_state.saved_batch_paths = []
-                job.ui_state.saved_batch_start_path = None
         if snapshot is not None:
             snapshot["batch_groups"] = []
             snapshot["batch_start"] = None
@@ -11101,6 +11116,28 @@ class AppController(
         if self._index_rescan_needed and not self._index_scan_inflight:
             self._maybe_start_index_scan()
 
+    def _groups_with_returned(
+        self, current: List[List[Path]], saved: List[List[Path]], returned: set[str]
+    ) -> List[List[Path]]:
+        """The current path groups, with returned photos back in their saved ones.
+
+        Whatever else changed since the delete stays as it is now.
+        """
+        groups = [group[:] for group in current]
+        for saved_group in saved:
+            keys = {self._key(path) for path in saved_group}
+            if not keys & returned:
+                continue
+            merged = [path for path in saved_group if self._key(path) in returned]
+            others = []
+            for group in groups:
+                if any(self._key(path) in keys for path in group):
+                    merged += group
+                else:
+                    others.append(group)
+            groups = [*others, merged]
+        return groups
+
     def _rollback_ui_items(self, items: List[Tuple[int, Any]], job: DeleteJob) -> bool:
         """Restore items by stable path identity in the delete transaction order."""
         if not items:
@@ -11109,6 +11146,18 @@ class AppController(
         self._begin_direct_image_transition("delete rollback restored the image list")
 
         current_path = self._current_image_path()
+        current_batches = self._resolve_ranges_to_paths(self.batches)
+        current_stacks = self._resolve_ranges_to_paths(self.stacks)
+        batch_start, stack_start, stack_end = (
+            self.image_files[index].path
+            if index is not None and 0 <= index < len(self.image_files)
+            else None
+            for index in (
+                self.batch_start_index,
+                self.stack_start_index,
+                self.stack_end_index,
+            )
+        )
         images_by_key = {self._key(img.path): img for img in self.image_files}
         filtered_order = [
             self._key(image.path)
@@ -11170,33 +11219,31 @@ class AppController(
         # identity. Numeric snapshots are retained only for compatibility.
         ui = job.ui_state
         if ui is not None:
-            batch_groups = self._delete_batch_path_groups or ui.saved_batch_paths
-            self.batches = self._rebuild_ranges_from_paths(batch_groups)
-            batch_start_path = (
-                self._delete_batch_start_path or ui.saved_batch_start_path
+            returned = {self._key(image.path) for _index, image in items}
+            self.batches = self._rebuild_ranges_from_paths(
+                self._groups_with_returned(
+                    current_batches,
+                    self._delete_batch_path_groups or ui.saved_batch_paths,
+                    returned,
+                )
             )
-            self.batch_start_index = (
-                self._path_to_index.get(self._key(batch_start_path))
-                if batch_start_path is not None
-                else None
+            self.batch_start_index = self._visible_index_for_path(
+                batch_start or self._delete_batch_start_path or ui.saved_batch_start_path
             )
             metadata_saved = self._finalize_batch_state(emit=False, sync=False)
 
-            stack_groups = self._delete_stack_path_groups or ui.saved_stack_paths
-            self.stacks = self._rebuild_ranges_from_paths(stack_groups)
-            stack_start_path = (
-                self._delete_stack_start_path or ui.saved_stack_start_path
+            self.stacks = self._rebuild_ranges_from_paths(
+                self._groups_with_returned(
+                    current_stacks,
+                    self._delete_stack_path_groups or ui.saved_stack_paths,
+                    returned,
+                )
             )
-            stack_end_path = self._delete_stack_end_path or ui.saved_stack_end_path
-            self.stack_start_index = (
-                self._path_to_index.get(self._key(stack_start_path))
-                if stack_start_path is not None
-                else None
+            self.stack_start_index = self._visible_index_for_path(
+                stack_start or self._delete_stack_start_path or ui.saved_stack_start_path
             )
-            self.stack_end_index = (
-                self._path_to_index.get(self._key(stack_end_path))
-                if stack_end_path is not None
-                else None
+            self.stack_end_index = self._visible_index_for_path(
+                stack_end or self._delete_stack_end_path or ui.saved_stack_end_path
             )
             metadata_saved = self._persist_stack_state()
             self._metadata_cache_index = (-1, -1)
