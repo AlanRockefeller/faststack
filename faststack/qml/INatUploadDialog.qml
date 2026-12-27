@@ -400,7 +400,7 @@ Window {
                 enabled: dialog.uploader && !dialog.uploader.busy && dialog.uploader.cardCount > 0
                 onClicked: dialog.uploader.identifyAllLife()
                 ToolTip.visible: hovered
-                ToolTip.text: "For plants, animals and anything else that is not a fungus: name every card that has no answer yet, or that MycoMap Vision said is not a fungus. Uses your MycoMap Vision key."
+                ToolTip.text: "For plants, animals and anything else that is not a fungus: name every card that has no answer yet, or that MycoMap Vision said is not a fungus. Uses your MycoMap Vision key; no location is sent. MycoMap also sends up to 3 of each card's photos to iNaturalist's computer vision for a second opinion, using the iNaturalist account linked to your MycoMap account."
             }
             Button {
                 text: dialog.uploader && dialog.uploader.selectedCount > 1

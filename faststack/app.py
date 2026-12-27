@@ -9528,14 +9528,19 @@ class AppController(
         finally:
             self.dialog_closed(token)
 
-    def _flush_directory_state_before_switch(self) -> None:
-        """Persist the outgoing folder's sidecar and session position."""
+    def _flush_directory_state_before_switch(self) -> bool:
+        """Persist the outgoing folder's sidecar and session position.
+
+        Returns False when the sidecar could not be written.
+        """
+        saved = True
         old_dir = getattr(self, "image_dir", None)
         old_sidecar = getattr(self, "sidecar", None)
         if old_sidecar is not None and getattr(old_sidecar, "dirty", False):
             try:
-                old_sidecar.save()
+                saved = old_sidecar.save() is not False
             except Exception:
+                saved = False
                 log.exception("Could not flush the sidecar before leaving %s", old_dir)
         timer = getattr(self, "_session_save_timer", None)
         if timer is not None and timer.isActive():
@@ -9546,6 +9551,7 @@ class AppController(
                 log.exception(
                     "Could not persist the position before leaving %s", old_dir
                 )
+        return saved
 
     def _switch_to_directory(
         self, folder_path: Path, update_base_directory: bool = True
@@ -9590,7 +9596,8 @@ class AppController(
         # retry a durable write that failed earlier, and persist the position
         # the 1s session debounce has not written yet (the timer would
         # otherwise fire after the switch and record the new folder instead).
-        self._flush_directory_state_before_switch()
+        old_dir = self.image_dir
+        old_state_saved = self._flush_directory_state_before_switch()
 
         # Stop the old watcher
         if self.watcher:
@@ -9690,6 +9697,14 @@ class AppController(
 
         # Load the observed authoritative snapshot into both loupe and grid.
         self.load(skip_thumbnail_refresh=True)
+        if not old_state_saved:
+            # Its sidecar manager is gone, so nothing retries this write.
+            self.update_status_message(
+                f'The latest flags and edit settings in "{Path(old_dir).name}" '
+                "could not be saved.",
+                timeout=10000,
+                color="#FFD54F",
+            )
         return True
 
     def _set_folder_loaded(self, loaded: bool, *, notify: bool = True) -> bool:

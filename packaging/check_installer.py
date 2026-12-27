@@ -20,7 +20,13 @@ LOCAL = Path(os.environ["LOCALAPPDATA"])
 ROAMING = Path(os.environ["APPDATA"])
 APP = LOCAL / "Programs" / "FastStack"
 SHORTCUT = ROAMING / "Microsoft/Windows/Start Menu/Programs/FastStack.lnk"
-DESKTOP_SHORTCUT = Path(os.environ["USERPROFILE"]) / "Desktop" / "FastStack.lnk"
+# The Desktop can be elsewhere than in the profile, for example in OneDrive.
+with winreg.OpenKey(
+    winreg.HKEY_CURRENT_USER,
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+) as _folders:
+    _desktop = winreg.QueryValueEx(_folders, "Desktop")[0]
+DESKTOP_SHORTCUT = Path(os.path.expandvars(_desktop)) / "FastStack.lnk"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
 SILENT = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
 
