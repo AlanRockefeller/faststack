@@ -413,3 +413,97 @@ def test_metadata_key_for_path_normalizes_case_on_windows(mock_sidecar_dir):
         assert key_upper == key_lower
     else:
         assert key_upper != key_lower
+
+
+def test_invalid_byte_opens_the_folder_and_keeps_the_damaged_file(tmp_path):
+    """Bytes that are not UTF-8 are handled like any other damaged sidecar."""
+    path = tmp_path / "faststack.json"
+    damaged = b'{"version":2,"entries":{"IMG_\xff.JPG":{"favorite":true}}}'
+    path.write_bytes(damaged)
+
+    sm = SidecarManager(tmp_path, None)
+
+    assert sm.data.entries == {}
+    assert path.read_bytes() == damaged
+    sm.get_metadata(tmp_path / "IMG_2.JPG").favorite = True
+    assert sm.save() is True
+    backups = list(tmp_path.glob("faststack.json.unreadable-*.bak"))
+    assert [b.read_bytes() for b in backups] == [damaged]
+    assert SidecarManager(tmp_path, None).data.entries["IMG_2.JPG"].favorite
+
+
+def test_invalid_byte_written_while_open_does_not_block_saving(tmp_path):
+    sm = SidecarManager(tmp_path, None)
+    sm.get_metadata(tmp_path / "IMG_1.JPG").todo = True
+    assert sm.save() is True
+    (tmp_path / "faststack.json").write_bytes(b'{"version":2,"x":"\xff"}')
+    sm.get_metadata(tmp_path / "IMG_1.JPG").favorite = True
+
+    assert sm.save() is True
+
+    meta = SidecarManager(tmp_path, None).data.entries["IMG_1.JPG"]
+    assert meta.todo and meta.favorite
+
+
+NEWER_SIDECAR = {
+    "version": 2,
+    "last_index": 0,
+    "entries": {
+        "IMG_1.JPG": {"favorite": True, "stars": 4, "tags": {"a": [1]}},
+        "IMG_2.JPG": {"stars": 5, "flag": True, "reject": False},
+    },
+    "stacks": [],
+    "album": {"name": "Ecuador"},
+}
+
+
+def test_saving_keeps_fields_from_a_newer_version(mock_sidecar_dir):
+    d = mock_sidecar_dir(NEWER_SIDECAR)
+    sm = SidecarManager(d, None)
+    sm.get_metadata(d / "IMG_1.JPG").uploaded = True
+    assert sm.save() is True
+    # A second write starts from what the first one left in memory.
+    sm.set_last_index(3)
+    seq, payload = sm.prepare_background_write()
+    assert sm.write_prepared(seq, payload) == "written"
+
+    data = json.loads((d / "faststack.json").read_text())
+    assert data["album"] == {"name": "Ecuador"}
+    assert data["last_index"] == 3
+    assert data["entries"]["IMG_1.JPG"] == {
+        "favorite": True,
+        "uploaded": True,
+        "stars": 4,
+        "tags": {"a": [1]},
+    }
+    # flag and reject belong to old releases and are dropped on purpose.
+    assert data["entries"]["IMG_2.JPG"] == {"stars": 5}
+
+
+def test_unknown_fields_follow_changes_of_another_process(mock_sidecar_dir):
+    d = mock_sidecar_dir(NEWER_SIDECAR)
+    sm = SidecarManager(d, None)
+    newer = json.loads(json.dumps(NEWER_SIDECAR))
+    newer["entries"]["IMG_1.JPG"]["stars"] = 1
+    newer["entries"]["IMG_3.JPG"] = {"stars": 2}
+    newer["album"] = {"name": "Peru"}
+    (d / "faststack.json").write_text(json.dumps(newer))
+
+    sm.get_metadata(d / "IMG_1.JPG").todo = True
+    assert sm.save() is True
+    sm.set_last_index(1)
+    assert sm.save() is True
+
+    data = json.loads((d / "faststack.json").read_text())
+    assert data["entries"]["IMG_1.JPG"]["stars"] == 1
+    assert data["entries"]["IMG_1.JPG"]["todo"] is True
+    assert data["entries"]["IMG_3.JPG"] == {"stars": 2}
+    assert data["album"] == {"name": "Peru"}
+
+
+def test_byte_order_mark_does_not_make_a_sidecar_unreadable(tmp_path):
+    (tmp_path / "faststack.json").write_bytes(
+        b'\xef\xbb\xbf{"version":2,"entries":{"IMG_1.JPG":{"favorite":true}}}'
+    )
+    sm = SidecarManager(tmp_path, None)
+    assert sm.data.entries["IMG_1.JPG"].favorite

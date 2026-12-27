@@ -22,24 +22,29 @@ KNOWN_IMAGE_EXTENSIONS = frozenset(
 )
 _MISSING = object()
 
+_ENTRY_FIELDS = frozenset(
+    f.name for f in dataclasses.fields(EntryMetadata) if f.name != "unknown_fields"
+)
+_SIDECAR_FIELDS = frozenset(
+    f.name for f in dataclasses.fields(Sidecar) if f.name != "unknown_fields"
+)
+# Written by old releases and dropped on purpose: nothing reads them any more.
+_RETIRED_ENTRY_FIELDS = frozenset({"flag", "reject"})
+
 
 def _entrymetadata_from_json(meta: dict) -> EntryMetadata:
     """
-    Helper to create EntryMetadata from JSON dict, handling legacy fields
-    and filtering unknown keys.
+    Helper to create EntryMetadata from JSON dict, dropping legacy fields
+    and setting unknown ones aside so that saving keeps them.
     """
     try:
-        # Handle legacy keys
-        # Legacy 'flag' and 'reject' do not map to current EntryMetadata fields,
-        # so they will be filtered out by valid_keys check below.
-
-        # stack_id IS in the current model, so we keep it (don't delete it).
-
-        # Filter out unknown keys
-        valid_keys = {f.name for f in dataclasses.fields(EntryMetadata)}
-        filtered_meta = {k: v for k, v in meta.items() if k in valid_keys}
-
-        return EntryMetadata(**filtered_meta)
+        known = {k: v for k, v in meta.items() if k in _ENTRY_FIELDS}
+        unknown = {
+            k: copy.deepcopy(v)
+            for k, v in meta.items()
+            if k not in _ENTRY_FIELDS and k not in _RETIRED_ENTRY_FIELDS
+        }
+        return EntryMetadata(**known, unknown_fields=unknown)
     except Exception as e:
         log.warning(f"Error parsing metadata entry: {e}")
         return EntryMetadata()
@@ -48,11 +53,14 @@ def _entrymetadata_from_json(meta: dict) -> EntryMetadata:
 def _entrymetadata_to_json(meta: EntryMetadata) -> dict:
     """Convert EntryMetadata to a detached JSON-ready dict.
 
-    ``edit_state`` is the only nested mutable field, so copying it explicitly
-    detaches the entry without a full deepcopy — this runs once per entry on
-    every save, which is a UI-thread cost on large folders.
+    ``edit_state`` and ``unknown_fields`` are the only nested mutable fields, so
+    copying them explicitly detaches the entry without a full deepcopy — this
+    runs once per entry on every save, which is a UI-thread cost on large folders.
     """
     data = meta.__dict__.copy()
+    unknown = data.pop("unknown_fields", None)
+    if unknown:
+        data.update(copy.deepcopy(unknown))
     edit_state = data.get("edit_state")
     if edit_state is None:
         data.pop("edit_state", None)
@@ -142,6 +150,7 @@ def _sidecar_file_text(payload: dict) -> str:
 def _sidecar_to_json(sidecar: Sidecar) -> dict:
     """Return a detached JSON payload for a sidecar."""
     return {
+        **copy.deepcopy(sidecar.unknown_fields),
         "version": sidecar.version,
         "last_index": sidecar.last_index,
         "last_path": sidecar.last_path,
@@ -189,6 +198,11 @@ def _sidecar_from_json(data: dict) -> Sidecar:
         ambiguous_legacy_keys=[
             key for key in ambiguous_legacy_keys if isinstance(key, str) and key
         ],
+        unknown_fields={
+            key: copy.deepcopy(value)
+            for key, value in data.items()
+            if key not in _SIDECAR_FIELDS
+        },
     )
 
 
@@ -712,11 +726,11 @@ class SidecarManager:
         the bad file in place to break every subsequent save too.
         """
         try:
-            with self.path.open("r") as f:
+            with self.path.open("r", encoding="utf-8-sig") as f:
                 payload = json.load(f)
         except FileNotFoundError:
             return None
-        except (OSError, json.JSONDecodeError) as e:
+        except (OSError, ValueError) as e:  # ValueError: not JSON, or not UTF-8
             log.warning(f"Ignoring unreadable sidecar file {self.path}: {e}")
             return None
         if not isinstance(payload, dict):
@@ -746,7 +760,7 @@ class SidecarManager:
             # the older stamp and the next save falls back to a full merge,
             # which is the safe direction to be wrong in.
             self._baseline_stamp = self._disk_stamp()
-            with self.path.open("r") as f:
+            with self.path.open("r", encoding="utf-8-sig") as f:
                 data = json.load(f)
             json_load_time = time.perf_counter() - t_start
             if not isinstance(data, dict):
@@ -766,7 +780,9 @@ class SidecarManager:
             log.info(f"No sidecar file found at {self.path}. Creating new one.")
             self._baseline_stamp = None
             return Sidecar()
-        except (OSError, json.JSONDecodeError, TypeError) as e:
+        except (OSError, ValueError, TypeError) as e:
+            # ValueError covers text that is not JSON and bytes that are not
+            # UTF-8: either way the file is kept and backed up on the next save.
             self._load_failed = True
             log.warning(
                 "Could not read sidecar %s; using safe in-memory state and "
@@ -919,6 +935,7 @@ class SidecarManager:
                     self.data.ambiguous_legacy_keys[:] = (
                         merged_data.ambiguous_legacy_keys
                     )
+                    self.data.unknown_fields = merged_data.unknown_fields
                     for key in list(self.data.entries):
                         if key not in merged_data.entries:
                             del self.data.entries[key]

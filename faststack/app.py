@@ -12907,6 +12907,7 @@ class AppController(
         return {
             field_name: getattr(meta, field_name)
             for field_name in EntryMetadata.__dataclass_fields__
+            if field_name != "unknown_fields"  # not ours to restore
         }
 
     @staticmethod
