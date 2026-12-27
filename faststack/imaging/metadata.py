@@ -100,6 +100,7 @@ _SHUTTER_TABLE = [
 ]
 _SHUTTER_SECONDS = [t for (t, _) in _SHUTTER_TABLE]
 _SHUTTER_LOG_SECONDS = [math.log(t) for t in _SHUTTER_SECONDS]
+_HALF_SHUTTER_STEP = 2 ** (1 / 6)
 
 
 def _exif_rational_to_seconds(x: Any) -> Optional[float]:
@@ -144,14 +145,18 @@ def _exif_rational_to_seconds(x: Any) -> Optional[float]:
 
 
 def format_shutter_speed_camera_style(exposure_value: Any) -> str:
-    """Format ExposureTime like a camera UI (nearest standard 1/3-stop step)."""
+    """Format ExposureTime like a camera UI (nearest standard 1/3-stop step).
+
+    Bulb exposures and electronic shutters go past the ends of the standard
+    steps; those show their own time.
+    """
     sec = _exif_rational_to_seconds(exposure_value)
     if sec is None or not math.isfinite(sec) or sec <= 0:
         return ""
-    if sec >= _SHUTTER_SECONDS[0]:
-        return _SHUTTER_TABLE[0][1]
-    if sec <= _SHUTTER_SECONDS[-1]:
-        return _SHUTTER_TABLE[-1][1]
+    if sec > _SHUTTER_SECONDS[0] * _HALF_SHUTTER_STEP:
+        return f"{sec:.0f}s"
+    if sec < _SHUTTER_SECONDS[-1] / _HALF_SHUTTER_STEP:
+        return f"1/{float(f'{1 / sec:.3g}'):.0f}s"
     log_sec = math.log(sec)
     best_i = 0
     best_err = float("inf")

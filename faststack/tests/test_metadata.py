@@ -2,9 +2,35 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from PIL import ExifTags
 
-from faststack.imaging.metadata import clean_exif_value, get_exif_brief, get_exif_data
+from faststack.imaging.metadata import (
+    clean_exif_value,
+    format_shutter_speed_camera_style,
+    get_exif_brief,
+    get_exif_data,
+)
+
+
+@pytest.mark.parametrize(
+    ("exposure", "shown"),
+    [
+        ((60, 1), "60s"),  # bulb and electronic shutter: past the standard steps
+        (241.3, "241s"),
+        ((1, 10000), "1/10000s"),
+        ((1, 32000), "1/32000s"),
+        (1 / 31891, "1/31900s"),
+        ((30, 1), "30s"),  # the ends themselves, as recorded by some cameras
+        ((32, 1), "30s"),
+        ((1, 8000), "1/8000s"),
+        ((1, 8192), "1/8000s"),
+        ((1, 197), "1/200s"),
+        (0, ""),
+    ],
+)
+def test_shutter_speed_label(exposure, shown):
+    assert format_shutter_speed_camera_style(exposure) == shown
 
 
 class TestMetadata(unittest.TestCase):
