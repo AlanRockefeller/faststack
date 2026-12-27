@@ -1409,6 +1409,14 @@ class AppController(
             self._fire_auto_adjust_save_debounce
         )
 
+        # Ends a drag of the saturation slider: each step only redraws the
+        # current photo; the settings file and the photos around it wait for
+        # the last one.
+        self._saturation_settle_timer = QTimer(self)
+        self._saturation_settle_timer.setSingleShot(True)
+        self._saturation_settle_timer.setInterval(300)
+        self._saturation_settle_timer.timeout.connect(self._finish_saturation_change)
+
         # Debounce timer for crash-recovery session persistence. Flushes the
         # current image path plus an index fallback to the folder sidecar and
         # refreshes this instance's session record ~1s after the user settles,
@@ -9028,23 +9036,36 @@ class AppController(
 
     @Slot(float)
     def set_saturation_factor(self, factor: float):
-        """Sets saturation factor and refreshes images."""
+        """Sets saturation factor and redraws the current photo.
+
+        Called for every step of a slider drag. _finish_saturation_change does
+        the rest once the slider rests.
+        """
         factor = max(0.0, min(1.0, factor))  # Clamp to 0-1
-        log.info("Setting saturation factor to: %.2f", factor)
+        log.debug("Setting saturation factor to: %.2f", factor)
         config.set("color", "saturation_factor", str(factor))
-        config.save()
+        self._saturation_settle_timer.start()
 
         # Only refresh if in saturation mode
         if self.get_color_mode() == "saturation":
-            self.image_cache.clear()
             self.prefetcher.cancel_all()
             self._bump_display_generation()
-            self.prefetcher.update_prefetch(self.current_index)
+            self.prefetcher.update_prefetch(self.current_index, radius_limit=0)
             self.sync_ui_state()
             self._restart_quality_decode_timer()
 
         # Notify QML
         self.ui_state.saturationFactorChanged.emit()
+
+    def _finish_saturation_change(self) -> None:
+        """Save the slider's last value and decode the photos around with it."""
+        self._saturation_settle_timer.stop()
+        config.save()
+        if self._shutting_down or self.get_color_mode() != "saturation":
+            return
+        # Frames of the earlier steps can never be shown again.
+        self.image_cache.retain_generations(self._reachable_display_generations())
+        self.prefetcher.update_prefetch(self.current_index)
 
     @Slot()
     def show_color_information_dialog(self):
@@ -12207,6 +12228,9 @@ class AppController(
         self._shutting_down = True  # set EARLY to make all slots no-op
         self._exif_pending_path = None
         log.info("Application shutting down (Qt cleanup).")
+
+        if self._saturation_settle_timer.isActive():
+            self._finish_saturation_change()
 
         # Drop the startup constraint: its release callbacks are now no-ops.
         # Save/refinement reasons stay until their own completion paths run or
