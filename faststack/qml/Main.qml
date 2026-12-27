@@ -991,6 +991,7 @@ ApplicationWindow {
         id: actionsMenu
         parent: Overlay.overlay
         implicitWidth: 220
+        onAboutToShow: actionsMenuView.contentY = 0
         onClosed: { sortSubMenu.close(); showOnlySubMenu.close() }
 
         background: Rectangle {
@@ -1001,400 +1002,437 @@ ApplicationWindow {
             radius: 4
         }
 
-        contentItem: Column {
-            id: actionsMenuColumn
-
-            // Develop RAW / Edit RAW / Edit JPG: which file the editor works on
-            MenuActionItem {
-                width: 220
-                readonly property bool rawEditable: root.uiStateRef ? root.uiStateRef.hasRawDevelop : false
-                readonly property bool leavesRaw: root.uiStateRef ? (root.uiStateRef.isRawActive && root.uiStateRef.hasJpeg && rawEditable) : false
-                text: (root.uiStateRef && root.uiStateRef.isRawDeveloping) ? "Developing RAW..." : (leavesRaw ? "Edit JPG" : (rawEditable ? "Edit RAW" : "Develop RAW"))
-                enabled: root.uiStateRef ? (root.uiStateRef.hasRaw && !root.uiStateRef.isRawDeveloping && !(root.uiStateRef.isRawActive && rawEditable && !leavesRaw)) : false
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
-                onClicked: {
-                    if (root.uiStateRef) {
-                        if (leavesRaw) root.uiStateRef.editJpeg()
-                        else root.uiStateRef.enableRawEditing()
-                    }
-                    actionsMenu.close()
+        // Taller than a small window: Qt shrinks the menu to fit, so the items
+        // have to scroll.
+        contentItem: Flickable {
+            id: actionsMenuView
+            implicitWidth: 220
+            implicitHeight: actionsMenuColumn.implicitHeight
+            contentHeight: actionsMenuColumn.implicitHeight
+            readonly property bool overflows: contentHeight > height + 0.5
+            interactive: overflows
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            // The submenus do not move with the item that opened them.
+            onContentYChanged: { sortSubMenu.close(); showOnlySubMenu.close() }
+            // The Flickable's own wheel scrolling counts as moving for half a
+            // second after it stops, and swallows a click made in that time.
+            WheelHandler {
+                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                onWheel: (event) => {
+                    var step = event.pixelDelta.y !== 0 ? event.pixelDelta.y : event.angleDelta.y * 0.6
+                    var end = Math.max(0, actionsMenuView.contentHeight - actionsMenuView.height)
+                    actionsMenuView.contentY = Math.max(0, Math.min(end, actionsMenuView.contentY - step))
+                }
+            }
+            // Slim, and in a color that shows on the menu: it is the only sign
+            // that there are more items.
+            ScrollBar.vertical: ScrollBar {
+                policy: actionsMenuView.overflows ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+                width: 8
+                padding: 2
+                background: Item {}
+                contentItem: Rectangle {
+                    radius: 2
+                    color: root.isDarkTheme ? "#888888" : "#999999"
                 }
             }
 
-            // Re-develop RAW: only after changing RawTherapee or its settings
-            MenuActionItem {
-                width: 220
-                visible: root.uiStateRef ? (root.uiStateRef.hasRawFile && root.uiStateRef.hasRawDevelop) : false
-                text: "Re-develop RAW"
-                enabled: root.uiStateRef ? !root.uiStateRef.isRawDeveloping : false
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
-                onClicked: {
-                    if (root.uiStateRef) root.uiStateRef.developRaw()
-                    actionsMenu.close()
-                }
-            }
+            Column {
+                id: actionsMenuColumn
 
-            // Edit Image (from old Main.qml)
-            MenuActionItem {
-                width: 220
-                text: "Edit Image"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: {
-                    if (root.uiStateRef) {
-                        if (root.uiStateRef.isCropping) {
-                            root.uiStateRef.statusMessage = "Apply or cancel the crop before editing"
-                            actionsMenu.close()
-                            return
+                // Develop RAW / Edit RAW / Edit JPG: which file the editor works on
+                MenuActionItem {
+                    width: 220
+                    readonly property bool rawEditable: root.uiStateRef ? root.uiStateRef.hasRawDevelop : false
+                    readonly property bool leavesRaw: root.uiStateRef ? (root.uiStateRef.isRawActive && root.uiStateRef.hasJpeg && rawEditable) : false
+                    text: (root.uiStateRef && root.uiStateRef.isRawDeveloping) ? "Developing RAW..." : (leavesRaw ? "Edit JPG" : (rawEditable ? "Edit RAW" : "Develop RAW"))
+                    enabled: root.uiStateRef ? (root.uiStateRef.hasRaw && !root.uiStateRef.isRawDeveloping && !(root.uiStateRef.isRawActive && rawEditable && !leavesRaw)) : false
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
+                    onClicked: {
+                        if (root.uiStateRef) {
+                            if (leavesRaw) root.uiStateRef.editJpeg()
+                            else root.uiStateRef.enableRawEditing()
                         }
-                        if (root.uiStateRef.isEditorOpen) {
-                            root.uiStateRef.isEditorOpen = false
-                        } else {
-                            root.uiStateRef.isEditorExpanded = false
-                            root.uiStateRef.isEditorOpen = true
-                            if (root.controllerRef) root.controllerRef.open_image_for_editing()
+                        actionsMenu.close()
+                    }
+                }
+
+                // Re-develop RAW: only after changing RawTherapee or its settings
+                MenuActionItem {
+                    width: 220
+                    visible: root.uiStateRef ? (root.uiStateRef.hasRawFile && root.uiStateRef.hasRawDevelop) : false
+                    text: "Re-develop RAW"
+                    enabled: root.uiStateRef ? !root.uiStateRef.isRawDeveloping : false
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
+                    onClicked: {
+                        if (root.uiStateRef) root.uiStateRef.developRaw()
+                        actionsMenu.close()
+                    }
+                }
+
+                // Edit Image (from old Main.qml)
+                MenuActionItem {
+                    width: 220
+                    text: "Edit Image"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: {
+                        if (root.uiStateRef) {
+                            if (root.uiStateRef.isCropping) {
+                                root.uiStateRef.statusMessage = "Apply or cancel the crop before editing"
+                                actionsMenu.close()
+                                return
+                            }
+                            if (root.uiStateRef.isEditorOpen) {
+                                root.uiStateRef.isEditorOpen = false
+                            } else {
+                                root.uiStateRef.isEditorExpanded = false
+                                root.uiStateRef.isEditorOpen = true
+                                if (root.controllerRef) root.controllerRef.open_image_for_editing()
+                            }
+                        }
+                        actionsMenu.close()
+                    }
+                }
+                MenuActionItem {
+                    width: 220
+                    text: "Crop Image"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: {
+                        if (root.controllerRef) {
+                            root.controllerRef.toggle_crop_mode()
+                        }
+                        actionsMenu.close()
+                    }
+                }
+                MenuActionItem {
+                    width: 220
+                    text: "Duplicate Image"
+                    enabled: root.uiStateRef ? root.uiStateRef.imageCount > 0 : false
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
+                    onClicked: {
+                        if (root.controllerRef) root.controllerRef.duplicate_current_image()
+                        actionsMenu.close()
+                    }
+                }
+
+                MenuActionItem {
+                    width: 220
+                    text: "Run Stacks (raw)"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: { if (root.uiStateRef) root.uiStateRef.launch_helicon(true); actionsMenu.close() }
+                }
+                MenuActionItem {
+                    width: 220
+                    text: "Run Stacks (jpg)"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: { if (root.uiStateRef) root.uiStateRef.launch_helicon(false); actionsMenu.close() }
+                }
+                MenuActionItem {
+                    width: 220
+                    text: "iNaturalist upload"
+                    enabled: root.uiStateRef ? root.uiStateRef.imageCount > 0 : false
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
+                    onClicked: {
+                        actionsMenu.close()
+                        root.openINatUploadDialog()
+                    }
+                }
+                MenuActionItem {
+                    width: 220
+                    text: "Clear Stacks"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: { if (root.uiStateRef) root.uiStateRef.clear_all_stacks(); actionsMenu.close() }
+                }
+                MenuActionItem {
+                    width: 220
+                    text: "Show Stacks"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: { root.openDialogSafely(showStacksDialog); actionsMenu.close() }
+                }
+                MenuActionItem {
+                    width: 220
+                    text: "Preload All Images"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: { if (root.uiStateRef) root.uiStateRef.preloadAllImages(); actionsMenu.close() }
+                }
+                MenuActionItem {
+                    width: 220
+                    text: "Filter Images..."
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: { root.openDialogSafely(filterDialog); actionsMenu.close() }
+                }
+                ItemDelegate {
+                    id: showOnlyLauncher
+                    width: 220
+                    height: 36
+                    hoverEnabled: true
+                    background: Rectangle {
+                        color: showOnlyLauncher.hovered ? root.menuHoverColor : "transparent"
+                    }
+                    contentItem: Item {
+                        Text {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 10
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "Show Only"
+                            color: root.currentTextColor
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        Text {
+                            anchors.right: parent.right
+                            anchors.rightMargin: 10
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "▶" // Right-pointing triangle
+                            font.pixelSize: 10
+                            color: root.currentTextColor
+                            opacity: 0.6
+                            verticalAlignment: Text.AlignVCenter
                         }
                     }
-                    actionsMenu.close()
-                }
-            }
-            MenuActionItem {
-                width: 220
-                text: "Crop Image"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: {
-                    if (root.controllerRef) {
-                        root.controllerRef.toggle_crop_mode()
+                    onHoveredChanged: {
+                        if (hovered) {
+                            sortSubMenu.close()
+                            showOnlySubMenu.popupAt(showOnlyLauncher, showOnlyLauncher.width - 4, 0)
+                        }
                     }
-                    actionsMenu.close()
-                }
-            }
-            MenuActionItem {
-                width: 220
-                text: "Duplicate Image"
-                enabled: root.uiStateRef ? root.uiStateRef.imageCount > 0 : false
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
-                onClicked: {
-                    if (root.controllerRef) root.controllerRef.duplicate_current_image()
-                    actionsMenu.close()
-                }
-            }
-
-            MenuActionItem {
-                width: 220
-                text: "Run Stacks (raw)"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: { if (root.uiStateRef) root.uiStateRef.launch_helicon(true); actionsMenu.close() }
-            }
-            MenuActionItem {
-                width: 220
-                text: "Run Stacks (jpg)"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: { if (root.uiStateRef) root.uiStateRef.launch_helicon(false); actionsMenu.close() }
-            }
-            MenuActionItem {
-                width: 220
-                text: "iNaturalist upload"
-                enabled: root.uiStateRef ? root.uiStateRef.imageCount > 0 : false
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
-                onClicked: {
-                    actionsMenu.close()
-                    root.openINatUploadDialog()
-                }
-            }
-            MenuActionItem {
-                width: 220
-                text: "Clear Stacks"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: { if (root.uiStateRef) root.uiStateRef.clear_all_stacks(); actionsMenu.close() }
-            }
-            MenuActionItem {
-                width: 220
-                text: "Show Stacks"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: { root.openDialogSafely(showStacksDialog); actionsMenu.close() }
-            }
-            MenuActionItem {
-                width: 220
-                text: "Preload All Images"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: { if (root.uiStateRef) root.uiStateRef.preloadAllImages(); actionsMenu.close() }
-            }
-            MenuActionItem {
-                width: 220
-                text: "Filter Images..."
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: { root.openDialogSafely(filterDialog); actionsMenu.close() }
-            }
-            ItemDelegate {
-                id: showOnlyLauncher
-                width: 220
-                height: 36
-                hoverEnabled: true
-                background: Rectangle {
-                    color: showOnlyLauncher.hovered ? root.menuHoverColor : "transparent"
-                }
-                contentItem: Item {
-                    Text {
-                        anchors.left: parent.left
-                        anchors.leftMargin: 10
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "Show Only"
-                        color: root.currentTextColor
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                    Text {
-                        anchors.right: parent.right
-                        anchors.rightMargin: 10
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "▶" // Right-pointing triangle
-                        font.pixelSize: 10
-                        color: root.currentTextColor
-                        opacity: 0.6
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                }
-                onHoveredChanged: {
-                    if (hovered) {
+                    onClicked: {
                         sortSubMenu.close()
                         showOnlySubMenu.popupAt(showOnlyLauncher, showOnlyLauncher.width - 4, 0)
                     }
+                    // Ensure keyboard activation works reliably
+                    Keys.onReturnPressed: clicked()
+                    Keys.onEnterPressed: clicked()
+                    Keys.onSpacePressed: clicked()
                 }
-                onClicked: {
-                    sortSubMenu.close()
-                    showOnlySubMenu.popupAt(showOnlyLauncher, showOnlyLauncher.width - 4, 0)
-                }
-                // Ensure keyboard activation works reliably
-                Keys.onReturnPressed: clicked()
-                Keys.onEnterPressed: clicked()
-                Keys.onSpacePressed: clicked()
-            }
 
-            // Separator before Sort options
-            Rectangle {
-                width: 220
-                height: 1
-                color: root.isDarkTheme ? "#666666" : "#cccccc"
-            }
+                // Separator before Sort options
+                Rectangle {
+                    width: 220
+                    height: 1
+                    color: root.isDarkTheme ? "#666666" : "#cccccc"
+                }
 
-            ItemDelegate {
-                id: sortPhotosLauncher
-                width: 220
-                height: 36
-                hoverEnabled: true
-                background: Rectangle {
-                    color: sortPhotosLauncher.hovered ? root.menuHoverColor : "transparent"
-                }
-                contentItem: Item {
-                    Text {
-                        anchors.left: parent.left
-                        anchors.leftMargin: 10
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "Sort Photos"
-                        color: root.currentTextColor
-                        verticalAlignment: Text.AlignVCenter
+                ItemDelegate {
+                    id: sortPhotosLauncher
+                    width: 220
+                    height: 36
+                    hoverEnabled: true
+                    background: Rectangle {
+                        color: sortPhotosLauncher.hovered ? root.menuHoverColor : "transparent"
                     }
-                    Text {
-                        anchors.right: parent.right
-                        anchors.rightMargin: 10
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "\u25B6" // Right-pointing triangle
-                        font.pixelSize: 10
-                        color: root.currentTextColor
-                        opacity: 0.6
-                        verticalAlignment: Text.AlignVCenter
+                    contentItem: Item {
+                        Text {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 10
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "Sort Photos"
+                            color: root.currentTextColor
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        Text {
+                            anchors.right: parent.right
+                            anchors.rightMargin: 10
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "\u25B6" // Right-pointing triangle
+                            font.pixelSize: 10
+                            color: root.currentTextColor
+                            opacity: 0.6
+                            verticalAlignment: Text.AlignVCenter
+                        }
                     }
-                }
-                onHoveredChanged: {
-                    if (hovered) {
+                    onHoveredChanged: {
+                        if (hovered) {
+                            showOnlySubMenu.close()
+                            sortSubMenu.popupAt(sortPhotosLauncher, sortPhotosLauncher.width - 4, 0)
+                        }
+                    }
+                    onClicked: {
                         showOnlySubMenu.close()
                         sortSubMenu.popupAt(sortPhotosLauncher, sortPhotosLauncher.width - 4, 0)
                     }
+                    // Ensure keyboard activation works reliably
+                    Keys.onReturnPressed: clicked()
+                    Keys.onEnterPressed: clicked()
+                    Keys.onSpacePressed: clicked()
                 }
-                onClicked: {
-                    showOnlySubMenu.close()
-                    sortSubMenu.popupAt(sortPhotosLauncher, sortPhotosLauncher.width - 4, 0)
-                }
-                // Ensure keyboard activation works reliably
-                Keys.onReturnPressed: clicked()
-                Keys.onEnterPressed: clicked()
-                Keys.onSpacePressed: clicked()
-            }
 
-            // Clear Filename Filter (from old Main.qml)
-            MenuActionItem {
-                width: 220
-                text: "Clear Filename Filter"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: {
-                    if (root.controllerRef) root.controllerRef.clear_filter()
-                    actionsMenu.close()
-                }
-            }
-            MenuActionItem {
-                width: 220
-                text: "Add Favorites to Batch"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: {
-                    if (root.uiStateRef) root.uiStateRef.addFavoritesToBatch()
-                    actionsMenu.close()
-                }
-            }
-            MenuActionItem {
-                width: 220
-                text: "Add Uploaded to Batch"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: {
-                    if (root.uiStateRef) root.uiStateRef.addUploadedToBatch()
-                    actionsMenu.close()
-                }
-            }
-            MenuActionItem {
-                width: 220
-                text: "Add Edited to Batch"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: {
-                    if (root.uiStateRef) root.uiStateRef.addEditedToBatch()
-                    actionsMenu.close()
-                }
-            }
-            MenuActionItem {
-                width: 220
-                text: "Clear Batches..."
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: {
-                    root.openDialogSafely(clearBatchesDialog)
-                    actionsMenu.close()
-                }
-            }
-
-            MenuActionItem {
-                width: 220
-                text: "Automatically add edited photos to batch"
-                showCheckbox: true
-                checkboxChecked: root.uiStateRef ? root.uiStateRef.autoAddEditedToBatch : true
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: {
-                    if (root.uiStateRef) {
-                        root.uiStateRef.autoAddEditedToBatch = !root.uiStateRef.autoAddEditedToBatch
+                // Clear Filename Filter (from old Main.qml)
+                MenuActionItem {
+                    width: 220
+                    text: "Clear Filename Filter"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: {
+                        if (root.controllerRef) root.controllerRef.clear_filter()
+                        actionsMenu.close()
                     }
-                    actionsMenu.close()
                 }
-            }
+                MenuActionItem {
+                    width: 220
+                    text: "Add Favorites to Batch"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: {
+                        if (root.uiStateRef) root.uiStateRef.addFavoritesToBatch()
+                        actionsMenu.close()
+                    }
+                }
+                MenuActionItem {
+                    width: 220
+                    text: "Add Uploaded to Batch"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: {
+                        if (root.uiStateRef) root.uiStateRef.addUploadedToBatch()
+                        actionsMenu.close()
+                    }
+                }
+                MenuActionItem {
+                    width: 220
+                    text: "Add Edited to Batch"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: {
+                        if (root.uiStateRef) root.uiStateRef.addEditedToBatch()
+                        actionsMenu.close()
+                    }
+                }
+                MenuActionItem {
+                    width: 220
+                    text: "Clear Batches..."
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: {
+                        root.openDialogSafely(clearBatchesDialog)
+                        actionsMenu.close()
+                    }
+                }
 
-            MenuActionItem {
-                width: 220
-                text: "Jump to Last Uploaded"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: {
-                    sortSubMenu.close()
-                    actionsMenu.close()
-                    Qt.callLater(function() {
-                        if (root.uiStateRef) root.uiStateRef.jumpToLastUploaded()
-                    })
+                MenuActionItem {
+                    width: 220
+                    text: "Automatically add edited photos to batch"
+                    showCheckbox: true
+                    checkboxChecked: root.uiStateRef ? root.uiStateRef.autoAddEditedToBatch : true
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: {
+                        if (root.uiStateRef) {
+                            root.uiStateRef.autoAddEditedToBatch = !root.uiStateRef.autoAddEditedToBatch
+                        }
+                        actionsMenu.close()
+                    }
                 }
-            }
-            MenuActionItem {
-                width: 220
-                visible: root.uiStateRef ? root.uiStateRef.stackDirectorySwitchVisible : false
-                text: (root.uiStateRef && root.uiStateRef.isInStackInputDirectory)
-                    ? "Switch to Main Photo Directory"
-                    : "Switch to Stack Input Directory"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: {
-                    sortSubMenu.close()
-                    actionsMenu.close()
-                    Qt.callLater(function() {
-                        if (root.uiStateRef) root.uiStateRef.switchStackInputDirectory()
-                    })
-                }
-            }
-            MenuActionItem {
-                width: 220
-                text: "Auto-Level Batch"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: {
-                    if (root.uiStateRef) root.uiStateRef.batchAutoLevels()
-                    actionsMenu.close()
-                }
-            }
-            MenuActionItem {
-                width: 220
-                text: "Restack Source RAWs"
-                enabled: root.uiStateRef ? root.uiStateRef.isStackedJpg : false
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
-                onClicked: {
-                    if (root.uiStateRef) root.uiStateRef.stack_source_raws();
-                    actionsMenu.close()
-                }
-            }
-            // Stack the current in-camera stack, or those in the batch, again
-            MenuActionItem {
-                width: 220
-                text: "Improve Stack"
-                enabled: root.uiStateRef ? (root.uiStateRef.isStackedJpg || root.uiStateRef.hasBatch) : false
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
-                onClicked: {
-                    if (root.controllerRef) root.controllerRef.improve_stacks()
-                    actionsMenu.close()
-                }
-            }
-            MenuActionItem {
-                width: 220
-                visible: root.uiStateRef ? root.uiStateRef.stackVersionsWaiting > 0 : false
-                text: root.uiStateRef ? `Next Improved Stack (${root.uiStateRef.stackVersionsWaiting})` : ""
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: {
-                    actionsMenu.close()
-                    if (root.controllerRef) root.controllerRef.next_improved_stack()
-                }
-            }
 
-            // Separator before grid view toggle
-            Rectangle {
-                width: 220
-                height: 1
-                color: root.isDarkTheme ? "#666666" : "#cccccc"
-            }
+                MenuActionItem {
+                    width: 220
+                    text: "Jump to Last Uploaded"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: {
+                        sortSubMenu.close()
+                        actionsMenu.close()
+                        Qt.callLater(function() {
+                            if (root.uiStateRef) root.uiStateRef.jumpToLastUploaded()
+                        })
+                    }
+                }
+                MenuActionItem {
+                    width: 220
+                    visible: root.uiStateRef ? root.uiStateRef.stackDirectorySwitchVisible : false
+                    text: (root.uiStateRef && root.uiStateRef.isInStackInputDirectory)
+                        ? "Switch to Main Photo Directory"
+                        : "Switch to Stack Input Directory"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: {
+                        sortSubMenu.close()
+                        actionsMenu.close()
+                        Qt.callLater(function() {
+                            if (root.uiStateRef) root.uiStateRef.switchStackInputDirectory()
+                        })
+                    }
+                }
+                MenuActionItem {
+                    width: 220
+                    text: "Auto-Level Batch"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: {
+                        if (root.uiStateRef) root.uiStateRef.batchAutoLevels()
+                        actionsMenu.close()
+                    }
+                }
+                MenuActionItem {
+                    width: 220
+                    text: "Restack Source RAWs"
+                    enabled: root.uiStateRef ? root.uiStateRef.isStackedJpg : false
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
+                    onClicked: {
+                        if (root.uiStateRef) root.uiStateRef.stack_source_raws();
+                        actionsMenu.close()
+                    }
+                }
+                // Stack the current in-camera stack, or those in the batch, again
+                MenuActionItem {
+                    width: 220
+                    text: "Improve Stack"
+                    enabled: root.uiStateRef ? (root.uiStateRef.isStackedJpg || root.uiStateRef.hasBatch) : false
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
+                    onClicked: {
+                        if (root.controllerRef) root.controllerRef.improve_stacks()
+                        actionsMenu.close()
+                    }
+                }
+                MenuActionItem {
+                    width: 220
+                    visible: root.uiStateRef ? root.uiStateRef.stackVersionsWaiting > 0 : false
+                    text: root.uiStateRef ? `Next Improved Stack (${root.uiStateRef.stackVersionsWaiting})` : ""
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: {
+                        actionsMenu.close()
+                        if (root.controllerRef) root.controllerRef.next_improved_stack()
+                    }
+                }
 
-            // Toggle Grid/Loupe View
-            MenuActionItem {
-                width: 220
-                text: root.uiStateRef && root.uiStateRef.isGridViewActive ? "Single Image View" : "Thumbnail View"
-                hoverFillColor: root.menuHoverColor
-                defaultTextColor: root.currentTextColor
-                onClicked: {
-                    if (root.uiStateRef) root.uiStateRef.toggleGridView();
-                    actionsMenu.close()
+                // Separator before grid view toggle
+                Rectangle {
+                    width: 220
+                    height: 1
+                    color: root.isDarkTheme ? "#666666" : "#cccccc"
+                }
+
+                // Toggle Grid/Loupe View
+                MenuActionItem {
+                    width: 220
+                    text: root.uiStateRef && root.uiStateRef.isGridViewActive ? "Single Image View" : "Thumbnail View"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: {
+                        if (root.uiStateRef) root.uiStateRef.toggleGridView();
+                        actionsMenu.close()
+                    }
                 }
             }
         }
@@ -1407,6 +1445,7 @@ ApplicationWindow {
         parent: Overlay.overlay
         implicitWidth: 180
         padding: 0
+        margins: 0  // Stay inside the window
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
         // Position relative to a source item, mapped into the overlay.
@@ -1491,6 +1530,7 @@ ApplicationWindow {
         parent: Overlay.overlay
         implicitWidth: 180
         padding: 0
+        margins: 0  // Stay inside the window
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
         // Position relative to a source item, mapped into the overlay.
