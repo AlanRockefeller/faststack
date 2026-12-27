@@ -415,6 +415,28 @@ def test_metadata_key_for_path_normalizes_case_on_windows(mock_sidecar_dir):
         assert key_upper != key_lower
 
 
+def test_one_jpeg_is_not_ambiguous_where_names_ignore_case(tmp_path, monkeypatch):
+    """On macOS "a.jpg" also finds "a.JPG": one photo, not two of that name."""
+    (tmp_path / "IMG_1234.JPG").write_bytes(b"x")
+    (tmp_path / "faststack.json").write_text(
+        '{"version":2,"entries":{"IMG_1234":{"favorite":true}}}'
+    )
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda self: self.name.lower() in [n.lower() for n in os.listdir(self.parent)],
+    )
+
+    sm = SidecarManager(tmp_path, None)
+
+    assert sm.data.ambiguous_legacy_keys == []
+    meta = sm.get_metadata(tmp_path / "IMG_1234.JPG", create=False)
+    assert meta is not None and meta.favorite
+
+
+# Lowercase names below: FastStack for Windows writes its keys that way.
+
+
 def test_invalid_byte_opens_the_folder_and_keeps_the_damaged_file(tmp_path):
     """Bytes that are not UTF-8 are handled like any other damaged sidecar."""
     path = tmp_path / "faststack.json"
@@ -425,23 +447,23 @@ def test_invalid_byte_opens_the_folder_and_keeps_the_damaged_file(tmp_path):
 
     assert sm.data.entries == {}
     assert path.read_bytes() == damaged
-    sm.get_metadata(tmp_path / "IMG_2.JPG").favorite = True
+    sm.get_metadata(tmp_path / "img_2.jpg").favorite = True
     assert sm.save() is True
     backups = list(tmp_path.glob("faststack.json.unreadable-*.bak"))
     assert [b.read_bytes() for b in backups] == [damaged]
-    assert SidecarManager(tmp_path, None).data.entries["IMG_2.JPG"].favorite
+    assert SidecarManager(tmp_path, None).data.entries["img_2.jpg"].favorite
 
 
 def test_invalid_byte_written_while_open_does_not_block_saving(tmp_path):
     sm = SidecarManager(tmp_path, None)
-    sm.get_metadata(tmp_path / "IMG_1.JPG").todo = True
+    sm.get_metadata(tmp_path / "img_1.jpg").todo = True
     assert sm.save() is True
     (tmp_path / "faststack.json").write_bytes(b'{"version":2,"x":"\xff"}')
-    sm.get_metadata(tmp_path / "IMG_1.JPG").favorite = True
+    sm.get_metadata(tmp_path / "img_1.jpg").favorite = True
 
     assert sm.save() is True
 
-    meta = SidecarManager(tmp_path, None).data.entries["IMG_1.JPG"]
+    meta = SidecarManager(tmp_path, None).data.entries["img_1.jpg"]
     assert meta.todo and meta.favorite
 
 
@@ -449,8 +471,8 @@ NEWER_SIDECAR = {
     "version": 2,
     "last_index": 0,
     "entries": {
-        "IMG_1.JPG": {"favorite": True, "stars": 4, "tags": {"a": [1]}},
-        "IMG_2.JPG": {"stars": 5, "flag": True, "reject": False},
+        "img_1.jpg": {"favorite": True, "stars": 4, "tags": {"a": [1]}},
+        "img_2.jpg": {"stars": 5, "flag": True, "reject": False},
     },
     "stacks": [],
     "album": {"name": "Ecuador"},
@@ -460,7 +482,7 @@ NEWER_SIDECAR = {
 def test_saving_keeps_fields_from_a_newer_version(mock_sidecar_dir):
     d = mock_sidecar_dir(NEWER_SIDECAR)
     sm = SidecarManager(d, None)
-    sm.get_metadata(d / "IMG_1.JPG").uploaded = True
+    sm.get_metadata(d / "img_1.jpg").uploaded = True
     assert sm.save() is True
     # A second write starts from what the first one left in memory.
     sm.set_last_index(3)
@@ -470,40 +492,40 @@ def test_saving_keeps_fields_from_a_newer_version(mock_sidecar_dir):
     data = json.loads((d / "faststack.json").read_text())
     assert data["album"] == {"name": "Ecuador"}
     assert data["last_index"] == 3
-    assert data["entries"]["IMG_1.JPG"] == {
+    assert data["entries"]["img_1.jpg"] == {
         "favorite": True,
         "uploaded": True,
         "stars": 4,
         "tags": {"a": [1]},
     }
     # flag and reject belong to old releases and are dropped on purpose.
-    assert data["entries"]["IMG_2.JPG"] == {"stars": 5}
+    assert data["entries"]["img_2.jpg"] == {"stars": 5}
 
 
 def test_unknown_fields_follow_changes_of_another_process(mock_sidecar_dir):
     d = mock_sidecar_dir(NEWER_SIDECAR)
     sm = SidecarManager(d, None)
     newer = json.loads(json.dumps(NEWER_SIDECAR))
-    newer["entries"]["IMG_1.JPG"]["stars"] = 1
-    newer["entries"]["IMG_3.JPG"] = {"stars": 2}
+    newer["entries"]["img_1.jpg"]["stars"] = 1
+    newer["entries"]["img_3.jpg"] = {"stars": 2}
     newer["album"] = {"name": "Peru"}
     (d / "faststack.json").write_text(json.dumps(newer))
 
-    sm.get_metadata(d / "IMG_1.JPG").todo = True
+    sm.get_metadata(d / "img_1.jpg").todo = True
     assert sm.save() is True
     sm.set_last_index(1)
     assert sm.save() is True
 
     data = json.loads((d / "faststack.json").read_text())
-    assert data["entries"]["IMG_1.JPG"]["stars"] == 1
-    assert data["entries"]["IMG_1.JPG"]["todo"] is True
-    assert data["entries"]["IMG_3.JPG"] == {"stars": 2}
+    assert data["entries"]["img_1.jpg"]["stars"] == 1
+    assert data["entries"]["img_1.jpg"]["todo"] is True
+    assert data["entries"]["img_3.jpg"] == {"stars": 2}
     assert data["album"] == {"name": "Peru"}
 
 
 def test_byte_order_mark_does_not_make_a_sidecar_unreadable(tmp_path):
     (tmp_path / "faststack.json").write_bytes(
-        b'\xef\xbb\xbf{"version":2,"entries":{"IMG_1.JPG":{"favorite":true}}}'
+        b'\xef\xbb\xbf{"version":2,"entries":{"img_1.jpg":{"favorite":true}}}'
     )
     sm = SidecarManager(tmp_path, None)
-    assert sm.data.entries["IMG_1.JPG"].favorite
+    assert sm.data.entries["img_1.jpg"].favorite

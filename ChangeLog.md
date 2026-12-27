@@ -22,6 +22,7 @@ Todo: More testing Linux / Mac. Create Windows .exe. Write better documentation 
 - Settings: on macOS, a cache size, prefetch radius, held-key speed or white balance limit typed just before clicking Save was ignored.
 - Shutter speeds longer than 30 seconds and shorter than 1/8000 are shown as they are. They read 30s and 1/8000s.
 - Dragging the Saturation slider is lighter: it no longer writes the settings file and drops all decoded photos at every step.
+- macOS: favorites, uploaded marks and other flags saved by an old FastStack version show again. One JPG was counted as two of the same name, so its old entry was set aside. Folders already opened on a Mac keep the old entry set aside.
 - Lightroom catalog import: photos with capital letters in their names are marked now. The marks were written under names FastStack does not look up on Linux and macOS; if you imported there before, run the import again.
 
 ## 1.7.2 (2026-12-26)

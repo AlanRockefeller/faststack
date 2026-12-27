@@ -8,6 +8,7 @@ import os
 import shutil
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Iterator, Literal, Optional, Union, overload
@@ -596,6 +597,24 @@ def _directory_has_images(directory: Path) -> bool:
     return False
 
 
+def _count_jpegs_by_stem(directory: Path) -> Counter[str]:
+    """How many JPEGs in ``directory`` have each (normalized) stem.
+
+    Counts the names in the folder. Asking for "a.jpg" and "a.JPG" finds one
+    file twice where names ignore case, as on macOS.
+    """
+    counts: Counter[str] = Counter()
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                stem, suffix = os.path.splitext(entry.name)
+                if suffix.lower() in JPG_EXTENSIONS and entry.is_file():
+                    counts[os.path.normcase(stem)] += 1
+    except OSError as e:
+        log.debug("Could not list %s: %s", directory, e)
+    return counts
+
+
 class SidecarManager:
     def __init__(self, directory: Path, watcher, debug: bool = False):
         self.directory = directory
@@ -654,6 +673,7 @@ class SidecarManager:
     def _record_ambiguous_legacy_keys(self) -> bool:
         """Persist stem-only entries that currently match multiple JPEGs."""
         recorded = set(self.data.ambiguous_legacy_keys)
+        jpeg_counts: dict[Path, Counter[str]] = {}
         changed = False
         for key in self.data.entries:
             if key in recorded or Path(key).suffix.lower() in KNOWN_IMAGE_EXTENSIONS:
@@ -661,16 +681,10 @@ class SidecarManager:
             candidate = Path(key)
             if not candidate.is_absolute():
                 candidate = self.directory / candidate
-            matches = {
-                os.path.normcase(os.path.abspath(str(path)))
-                for suffix in JPG_EXTENSIONS
-                for path in (
-                    candidate.with_suffix(suffix),
-                    candidate.with_suffix(suffix.upper()),
-                )
-                if path.is_file()
-            }
-            if len(matches) > 1:
+            parent = candidate.parent
+            if parent not in jpeg_counts:
+                jpeg_counts[parent] = _count_jpegs_by_stem(parent)
+            if jpeg_counts[parent][os.path.normcase(candidate.name)] > 1:
                 recorded.add(key)
                 changed = True
                 log.warning(
