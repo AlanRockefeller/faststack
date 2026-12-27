@@ -117,6 +117,22 @@ def symlinks_restorable() -> bool:
     return os.link in os.supports_follow_symlinks
 
 
+def _make_recovery_copy(source: Path, target: Path) -> None:
+    """Keep *source*'s contents reachable as *target* once *source* is unlinked.
+
+    A second hard link does that without the space a copy needs, which is what
+    a full disk lacks. Filesystems without hard links get a real copy.
+    """
+    try:
+        _atomic_no_replace_link(source, target)
+    except (OSError, NotImplementedError):
+        try:
+            shutil.copy2(source, target, follow_symlinks=False)
+        except BaseException:
+            target.unlink(missing_ok=True)  # half a copy is only in the way
+            raise
+
+
 RESTORE_LINK = "link"
 RESTORE_EXCLUSIVE_COPY = "copy"
 
@@ -600,14 +616,15 @@ def permanently_delete_image_files(
             _restore_all(list(reversed(staged)))
             raise
 
-        # Copies make unlink failure compensatable: no irreversible unlink is
-        # attempted until every member has a complete recovery copy.
+        # Recovery copies make unlink failure compensatable (a JPG is not lost
+        # when its RAW cannot be deleted): no irreversible unlink is attempted
+        # until every member has one.
         try:
             for number, (staged_path, original_path) in enumerate(staged):
                 recovery_path = (
                     transaction_dir / f"rollback-{number}-{original_path.name}"
                 )
-                shutil.copy2(staged_path, recovery_path, follow_symlinks=False)
+                _make_recovery_copy(staged_path, recovery_path)
                 compensation.append((recovery_path, original_path))
         except BaseException:
             _restore_all(list(reversed(staged)))

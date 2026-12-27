@@ -176,6 +176,55 @@ class TestRollbackOnSupportedFilesystem:
         assert list(tmp_path.iterdir()) == []
 
 
+class TestFullDisk:
+    """Deleting is how space is made, so it must not need room for a copy."""
+
+    @pytest.fixture(autouse=True)
+    def _no_room(self, tmp_path):
+        probe = tmp_path / ".link-probe"
+        probe.write_text("x")
+        try:
+            os.link(probe, tmp_path / ".link-probe2")
+        except OSError:
+            pytest.skip("Filesystem does not support hard links")
+        (tmp_path / ".link-probe2").unlink()
+        probe.unlink()
+        full = OSError(errno.ENOSPC, "No space left on device")
+        with (
+            patch("faststack.io.deletion.shutil.copy2", side_effect=full),
+            patch("faststack.io.deletion.shutil.copyfileobj", side_effect=full),
+        ):
+            yield
+
+    def test_deletes_a_pair(self, tmp_path):
+        jpg = tmp_path / "img.jpg"
+        raw = tmp_path / "img.orf"
+        jpg.write_text("jpg-bytes")
+        raw.write_text("raw-bytes")
+
+        assert permanently_delete_image_files(MockImageFile(jpg, raw)) is True
+
+        assert list(tmp_path.iterdir()) == []
+
+    def test_jpg_comes_back_when_the_raw_cannot_be_deleted(self, tmp_path):
+        jpg = tmp_path / "img.jpg"
+        raw = tmp_path / "img.orf"
+        jpg.write_text("jpg-bytes")
+        raw.write_text("raw-bytes")
+
+        def fail_for_raw(path):
+            if path.name.endswith(".orf"):
+                raise OSError(errno.EACCES, "Protected")
+            path.unlink()
+
+        with patch("faststack.io.deletion._unlink", side_effect=fail_for_raw):
+            assert permanently_delete_image_files(MockImageFile(jpg, raw)) is False
+
+        assert jpg.read_text() == "jpg-bytes"
+        assert raw.read_text() == "raw-bytes"
+        assert sorted(tmp_path.iterdir()) == [jpg, raw]
+
+
 class TestReplacementIsNeverOverwritten:
     def test_rollback_refuses_to_clobber_a_new_file(self, tmp_path):
         """A file that appeared at the original pathname must survive."""
