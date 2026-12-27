@@ -13,6 +13,11 @@ number at release time (build-release.sh checks for it).
 The highlights of each version. Every change is listed in the
 [full changelog](ChangeLog.md).
 
+## Unreleased
+
+- Editing feels quicker on computers with many cores: sliders and auto adjust redraw much faster.
+- Ctrl+Z brings the photo back sharp, and out of the batch if editing put it there.
+
 ## 1.7.2 (2026-12-26)
 
 - Holding Shift+arrow now shows the photos flying past instead of a frozen picture.

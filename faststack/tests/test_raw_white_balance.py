@@ -113,6 +113,7 @@ def _controller(tmp_path: Path, cli: Path, *, image_size=(60, 40)):
     controller._suppress_watcher_paths = MagicMock()
     controller._refresh_after_raw_awb = MagicMock()
     controller._auto_add_edited_to_batch_if_enabled = MagicMock()
+    controller._auto_batched_keys = set()
     controller._configured_rawtherapee_executable = lambda: str(cli)
     # Editor plumbing W touches when the editor holds the photo.
     controller._clear_active_auto_adjust_state = MagicMock()

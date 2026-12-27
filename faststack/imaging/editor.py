@@ -10,6 +10,7 @@ import shutil
 import threading
 import time
 import uuid
+from concurrent.futures import wait as wait_for_futures
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -277,6 +278,64 @@ def _apply_in_parallel_bands(operation, source: np.ndarray) -> np.ndarray:
             future.result()
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
+    return output
+
+
+# Display renders at or above this many pixels run their per-pixel passes on
+# several threads (see _apply_in_preview_bands).
+_PREVIEW_PARALLEL_MIN_PIXELS = 500_000
+# Few enough rows that a band's temporaries stay in the CPU cache.
+_PREVIEW_BAND_ROWS = 64
+_PREVIEW_BAND_WORKERS = max(1, min(10, (os.cpu_count() or 1) // 2))
+
+_preview_band_pool = None
+_preview_band_pool_lock = threading.Lock()
+
+
+def _get_preview_band_pool():
+    """The shared daemon pool for display renders, created on first use.
+
+    Kept for the life of the process: a slider drag renders many frames, and
+    each one makes several passes.
+    """
+    global _preview_band_pool
+    with _preview_band_pool_lock:
+        if _preview_band_pool is None:
+            _preview_band_pool = create_daemon_threadpool_executor(
+                max_workers=_PREVIEW_BAND_WORKERS,
+                thread_name_prefix="PreviewPixels",
+            )
+        return _preview_band_pool
+
+
+def _apply_in_preview_bands(
+    operation, source: np.ndarray, check_cancelled: Callable[[], None]
+) -> np.ndarray:
+    """Run a per-pixel ``operation`` over thin row bands for a display render.
+
+    Same contract and same result as ``_apply_in_parallel_bands``.
+    ``check_cancelled`` runs before every band and raises to abandon the
+    render; no band is still running when this returns or raises.
+    ``operation`` must not use this pool itself.
+    """
+    rows = source.shape[0]
+    output = np.empty_like(source)
+
+    def _band(top: int) -> None:
+        check_cancelled()
+        bottom = min(rows, top + _PREVIEW_BAND_ROWS)
+        output[top:bottom] = operation(source[top:bottom])
+
+    pool = _get_preview_band_pool()
+    futures = [pool.submit(_band, top) for top in range(0, rows, _PREVIEW_BAND_ROWS)]
+    try:
+        for future in futures:
+            future.result()
+    except BaseException:
+        for future in futures:
+            future.cancel()
+        wait_for_futures(futures)
+        raise
     return output
 
 
@@ -2105,6 +2164,12 @@ class ImageEditor:
                 and source.shape[0] * source.shape[1] >= _EXPORT_PARALLEL_MIN_PIXELS
             ):
                 return _apply_in_parallel_bands(operation, source)
+            if (
+                not for_export
+                and _PREVIEW_BAND_WORKERS > 1
+                and source.shape[0] * source.shape[1] >= _PREVIEW_PARALLEL_MIN_PIXELS
+            ):
+                return _apply_in_preview_bands(operation, source, _check_cancelled)
             if cancel_check is None or source.shape[0] < 8:
                 return operation(source)
             output = np.empty_like(source)
@@ -2954,7 +3019,7 @@ class ImageEditor:
         basic_srgb_active = any(
             abs(value) > 0.001 for value in (b_val, c_val, sat_val, vibrance)
         )
-        if basic_srgb_active and cancel_check is not None:
+        if basic_srgb_active and (cancel_check is not None or not for_export):
             arr = _cancellable_rows(
                 lambda band: _apply_basic_srgb_adjustments(
                     band, b_val, c_val, sat_val, vibrance, tone_curve_version
@@ -3034,10 +3099,12 @@ class ImageEditor:
         # 19. Levels (Blacks/Whites)
         if levels_active:
             if not levels_before_tones:
-                arr = _apply_levels_ramp(arr, blacks, whites)
+                arr = _cancellable_rows(
+                    lambda band: _apply_levels_ramp(band, blacks, whites), arr
+                )
             if use_levels_soft_knee:
                 # Either ramp placement allocates, so in-place soft clip is safe.
-                arr = _apply_levels_soft_clip(arr)
+                arr = _cancellable_rows(_apply_levels_soft_clip, arr)
 
         _check_cancelled()
 

@@ -35,7 +35,7 @@ Window {
     property bool levelsSoftKnee: true
     property bool exportDither: true
     property int prefetchRadius: 20
-    property int navigationRateFps: 15
+    property int navigationRateFps: 30
     property string heldNavigationQuality: "balanced"
     // 0 = match the window; otherwise a long-edge pixel count.
     property int editorPreviewLongEdge: 0
@@ -984,7 +984,7 @@ Window {
                                 }
 
                                 ToolTip.visible: navigationRateHover.containsMouse
-                                ToolTip.text: "How many photos per second are displayed after the initial keyboard repeat delay. Lower values are easier to follow; higher values browse faster. Recommended: 12-15 FPS."
+                                ToolTip.text: "How many photos per second are displayed after the initial keyboard repeat delay. Lower values are easier to follow; higher values browse faster. FastStack slows down by itself when photos cannot be decoded in time. Default: 30."
                             }
                             Loader {
                                 id: navigationRateFpsLoader

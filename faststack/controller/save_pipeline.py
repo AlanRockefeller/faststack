@@ -1860,6 +1860,7 @@ class SavePipelineMixin:
                                 metadata_path=metadata_path,
                                 metadata_before=metadata_before,
                                 sidecar=save_sidecar,
+                                photo_path=save_image_path,
                             ),
                             time.time(),
                         )

@@ -635,7 +635,8 @@ DEFAULT_CONFIG = {
         # _suggested_cache_size_gb().
         "cache_size_gb": "1.5",
         "prefetch_radius": "20",
-        "navigation_rate_fps": "15.0",
+        # Photos per second while an arrow key is held (1 to 30).
+        "navigation_rate_fps": "30.0",
         # Stretch the held-key cadence when decoding falls behind (and relax
         # back to navigation_rate_fps once the look-ahead buffer refills) so
         # motion slows smoothly instead of hitching on decode waits.

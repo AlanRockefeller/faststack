@@ -296,6 +296,7 @@ class ImageEditorHandoffMixin:
             meta = self.sidecar.get_metadata(path)
             if not meta.batch:
                 meta.batch = True
+                self._auto_batched_keys.add(self._batch_metadata_key(path))
                 added += 1
         if added:
             if not self._persist_sidecar():
@@ -412,6 +413,8 @@ class ImageEditorHandoffMixin:
             self._invalidate_decoded_path(current_path, force=True)
         self.prefetcher.update_prefetch(self.current_index)
         self.sync_ui_state()
+        # The cover frame was dropped with the rest; decode it again.
+        self._restart_quality_decode_timer()
         if self.ui_state.isHistogramVisible:
             self.update_histogram()
 
