@@ -188,6 +188,14 @@ def test_the_orientation_is_found_under_another_prefix():
     assert _upright_xmp(packet) == packet.replace(b" t:Orientation='6'", b" t:Orientation='1'")
 
 
+def test_the_orientation_is_found_in_the_default_namespace():
+    packet = (
+        b'<d Orientation="6"><Orientation '
+        b'xmlns="http://ns.adobe.com/tiff/1.0/">6</Orientation></d>'
+    )
+    assert _upright_xmp(packet) == packet.replace(b">6<", b">1<")
+
+
 def test_orientation_split_between_extended_xmp_parts(tmp_path):
     digest = hashlib.md5(PACKET).hexdigest().upper().encode()
     cut = PACKET.index(b"Orientation") + 4
@@ -196,7 +204,7 @@ def test_orientation_split_between_extended_xmp_parts(tmp_path):
         EXTENDED + digest + size + start.to_bytes(4, "big") + data
         for start, data in ((0, PACKET[:cut]), (cut, PACKET[cut:]))
     ]
-    main = MAIN + b'<d xmpNote:HasExtendedXMP="' + digest + b'"/>'
+    main = MAIN + b'<d xmpNote:HasExtendedXMP="' + digest + b'"/><c>' + digest + b"</c>"
     path = tmp_path / "a.jpg"
     _write_jpg(path, xmp=(main, parts[1], parts[0]))
 
@@ -207,13 +215,15 @@ def test_orientation_split_between_extended_xmp_parts(tmp_path):
     assert packet == PACKET.replace(b'Orientation="6"', b'Orientation="1"')
     new_digest = hashlib.md5(packet).hexdigest().upper().encode()
     assert first[35:67] == second[35:67] == new_digest
-    assert new_digest in main
+    assert b'HasExtendedXMP="' + new_digest in main
+    assert b"<c>" + digest in main
 
 
 def test_long_names_in_the_xmp_do_not_stall_the_save():
     long = b"n" * 60_000
     tiff = TIFF_NS % b"tiff"
     packet = b"<" + long + b" " + long + b" " + tiff + b' tiff:Orientation="6"/>'
+    packet += b"xmlns:" * 10_000
     start = time.perf_counter()
     assert b'tiff:Orientation="1"' in _upright_xmp(packet)
     assert time.perf_counter() - start < 10  # it took minutes

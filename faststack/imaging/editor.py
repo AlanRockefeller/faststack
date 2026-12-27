@@ -790,7 +790,7 @@ _XML_MARKUP = re.compile(
 _XML_ELEMENT = re.compile(rb"<([^\s/>!?]+)")
 _XML_ATTRIBUTE = re.compile(rb"""\s([^\s=<]+)\s*=\s*(["'])(.*?)\2""", re.DOTALL)
 _XMP_TIFF_PREFIX = re.compile(
-    rb"""xmlns:([^\s=]+)\s*=\s*["']http://ns\.adobe\.com/tiff/1\.0/["']"""
+    rb"""xmlns(:[^\s=:]+)?\s*=\s*["']http://ns\.adobe\.com/tiff/1\.0/["']"""
 )
 _XMP_TURNED = re.compile(rb"\s*([2-8])\s*(?:<|$)")
 
@@ -800,7 +800,10 @@ def _upright_xmp(packet: bytes) -> bytes:
 
     Only the property itself changes, not a caption that quotes it.
     """
-    names = {prefix + b":Orientation" for prefix in _XMP_TIFF_PREFIX.findall(packet)}
+    names = {
+        prefix[1:] + b":Orientation" if prefix else b"Orientation"
+        for prefix in _XMP_TIFF_PREFIX.findall(packet)
+    }
     if not any(name in packet for name in names):
         return packet
     result = bytearray(packet)
@@ -813,7 +816,9 @@ def _upright_xmp(packet: bytes) -> bytes:
             if value:
                 result[value.start(1)] = ord("1")
         for attribute in _XML_ATTRIBUTE.finditer(packet, tag.start(), tag.end()):
-            value = attribute[1] in names and _XMP_TURNED.match(attribute[3])
+            # A default namespace is for elements only.
+            in_tiff = b":" in attribute[1] and attribute[1] in names
+            value = in_tiff and _XMP_TURNED.match(attribute[3])
             if value:
                 result[attribute.start(3) + value.start(1)] = ord("1")
     return bytes(result)
@@ -838,6 +843,7 @@ def _upright_xmp_segments(segments: List[bytes]) -> List[bytes]:
             continue
         # The main packet names the extended one by its MD5.
         new_digest = hashlib.md5(upright, usedforsecurity=False).hexdigest().upper()
+        reference = rb"""(HasExtendedXMP\s*(?:=\s*["']|>\s*))""" + re.escape(digest)
         start = 0
         for i in indices:
             end = start + len(segments[i]) - _XMP_PART_HEAD
@@ -846,7 +852,7 @@ def _upright_xmp_segments(segments: List[bytes]) -> List[bytes]:
             start = end
         for i, data in enumerate(result):
             if data.startswith(main_header):
-                result[i] = data.replace(digest, new_digest.encode())
+                result[i] = re.sub(reference, rb"\g<1>" + new_digest.encode(), data)
     return result
 
 

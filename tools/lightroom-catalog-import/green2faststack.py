@@ -691,23 +691,37 @@ class EntryKeys:
         self._entries = data["entries"]
         self.moved = False  # an entry got today's name, see _key_for
         recorded = data.get("ambiguous_legacy_keys")
-        self._ambiguous = set(recorded) if isinstance(recorded, list) else set()
         self._rules = _AppKeyRules(folder, None)
+        # As the app does on opening the folder: find entries that could belong
+        # to either of two JPGs. Those stay where they are.
+        self._rules.data.entries = dict.fromkeys(self._entries)
+        if isinstance(recorded, list):
+            self._rules.data.ambiguous_legacy_keys = [
+                key for key in recorded if isinstance(key, str)
+            ]
+        self._rules._record_ambiguous_legacy_keys()
+        self._ambiguous = set(self._rules.data.ambiguous_legacy_keys)
         # FastStack for Windows names entries in lowercase. Its folders are
         # often updated from WSL, where names keep their case; follow Windows
         # there unless the file already shows that a Linux FastStack writes it.
+        # Capitals without .jpg prove nothing: old Windows versions wrote those.
         self._windows_names = (
             _RUNNING_IN_WSL
             and _WSL_MOUNT_RE.match(f"{folder}/") is not None
-            and all(key == key.lower() for key in self._entries)
+            and all(
+                key == key.lower()
+                for key in self._entries
+                if Path(key).suffix.lower() in JPG_EXTENSIONS
+            )
         )
         # Entries under any other name the app still understands, such as a
         # full path; as in the app, the first one counts.
         self._older_names: dict[str, str] = {}
-        for key in self._entries:
-            if key not in self._ambiguous:
+        for key, entry in self._entries.items():
+            if key not in self._ambiguous and isinstance(entry, dict):
+                today = self._rules._stable_key_from_key(key, check_fs=True)
                 self._older_names.setdefault(
-                    self._rules._stable_key_from_key(key, check_fs=True), key
+                    today.lower() if self._windows_names else today, key
                 )
         # Every file of a photo leads to the file the app shows it by.
         self._by_name: dict[str, list[Path]] = {}
@@ -736,13 +750,16 @@ class EntryKeys:
         An entry under an older name moves to today's, as it does when the app
         opens the photo; some of its features look only there.
         """
-        if self._windows_names:
-            photo = photo.with_name(photo.name.lower())
         stable, older, need_probe = self._rules._lookup_keys(photo)
+        if self._windows_names:
+            stable, lower, probe = self._rules._lookup_keys(
+                photo.with_name(photo.name.lower())
+            )
+            older, need_probe = [*lower, *older], need_probe | probe
         if stable in self._entries:
             return stable
         for key in [*older, self._older_names.get(stable)]:
-            if key not in self._entries or key in self._ambiguous:
+            if not isinstance(self._entries.get(key), dict) or key in self._ambiguous:
                 continue
             if key in need_probe and self._rules._jpeg_stem_is_ambiguous(photo):
                 continue
@@ -949,9 +966,11 @@ def update_faststack_json(
             # Already handled directly as a green stem.
             continue
 
-        keys = dict.fromkeys(
-            entry_keys.for_file(name) for name in dir_file_stems[file_stem]
-        )
+        names = dir_file_stems[file_stem]
+        if sum(Path(name).suffix.lower() in JPG_EXTENSIONS for name in names) > 1:
+            logger.verbose(f"Two JPGs could be the original, marking none: {names}")
+            continue
+        keys = dict.fromkeys(entry_keys.for_file(name) for name in names)
         for key in keys:
             if key in entries:
                 entry = entries[key]

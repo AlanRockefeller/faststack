@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -230,3 +231,56 @@ def test_a_windows_folder_seen_from_wsl_keeps_the_windows_names(monkeypatch):
 
     assert windows.for_file("IMG_1.JPG") == "img_1.jpg"
     assert linux.for_file("IMG_1.JPG") == "IMG_1.JPG"
+
+
+def test_an_old_windows_entry_seen_from_wsl_moves_to_the_windows_name(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(green2faststack, "_RUNNING_IN_WSL", True)
+    monkeypatch.setattr(green2faststack, "_WSL_MOUNT_RE", re.compile(""))
+    folder = _photo_dir(tmp_path, "IMG_1.JPG", "IMG_2.JPG")
+
+    data = {"entries": {"IMG_2": {"favorite": True}}}
+    keys = green2faststack.EntryKeys(folder, data)
+
+    assert keys.for_file("IMG_1.JPG") == "img_1.jpg"
+    assert keys.for_file("IMG_2.JPG") == "img_2.jpg"
+    assert data["entries"] == {"img_2.jpg": {"favorite": True}}
+
+
+@pytest.mark.skipif(os.path.normcase("A") == "a", reason="names ignore case")
+def test_an_entry_that_could_be_either_jpg_stays_where_it_is(tmp_path):
+    folder = _photo_dir(tmp_path, "IMG_1.jpg", "IMG_1.JPG")
+    if len(list(folder.iterdir())) == 1:
+        pytest.skip("names ignore case")
+    entries = {"IMG_1": {"favorite": True}}
+
+    _summary, app = _import_green(folder, ["IMG_1.JPG"], _sidecar(entries))
+
+    meta = app.get_metadata(folder / "IMG_1.JPG", create=False)
+    assert meta.uploaded and not meta.favorite
+    assert app.data.entries["IMG_1"].favorite
+    assert app.data.ambiguous_legacy_keys == ["IMG_1"]
+
+
+def test_two_possible_originals_of_an_export_are_not_marked(tmp_path):
+    folder = _photo_dir(tmp_path, "img_7.jpg", "img_7.jpeg", "img_7 Ecuador.jpg")
+
+    summary, app = _import_green(folder, ["img_7 Ecuador.jpg"])
+
+    assert [key.lower() for key in app.data.entries] == ["img_7 ecuador.jpg"]
+    assert summary.sibling_originals_marked == 0
+
+
+def test_a_damaged_old_entry_does_not_hide_a_good_one(tmp_path):
+    folder = _photo_dir(tmp_path, "img_1.jpg")
+    parent = str(folder)
+    entries = {
+        f"{parent}/x/../img_1.jpg": 5,
+        f"{parent}/img_1.jpg": {"favorite": True},
+    }
+
+    _summary, app = _import_green(folder, ["img_1.jpg"], _sidecar(entries))
+
+    meta = app.get_metadata(folder / "img_1.jpg", create=False)
+    assert meta.favorite and meta.uploaded
