@@ -3514,8 +3514,13 @@ class INatUploadController(QObject):
                 if cancel.is_set():
                     self._identifyDone.emit(card.id, token, run, None, "Cancelled")
                     return
+                # The life buttons say that no location is sent, and the photo
+                # files carry one.
+                prepare = (
+                    images.prepare_jpeg_pixels_only if life else images.prepare_jpeg
+                )
                 payload = [
-                    (p.path.name, images.prepare_jpeg(p.path, images.VISION_LONG_EDGE))
+                    (p.path.name, prepare(p.path, images.VISION_LONG_EDGE))
                     for p in sent
                 ]
                 client = MycoMapVisionClient(key, self._http)
