@@ -10,7 +10,7 @@ import shlex
 import time
 import argparse
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Tuple, Set, NamedTuple
+from typing import Optional, List, Dict, Any, Tuple, Set, Iterable, NamedTuple
 from datetime import date, datetime, timezone
 import os
 import re
@@ -1236,6 +1236,11 @@ class AppController(
         # every consumer. Flag toggles (F, D, uploaded, ...) are deliberately
         # NOT batch-aware: they only change the current image.
         self.batches: List[List[int]] = []
+        # Path keys of the photos that editing put in the batch, so that
+        # undoing the edit takes them out again. A photo the user also batched
+        # is not in here. Kept as long as undo_history: opening a subfolder and
+        # coming back leaves both alone.
+        self._auto_batched_keys: Set[str] = set()
 
         self._filter_string: str = ""  # Default filter
         self._filter_flags: list = (
@@ -1311,7 +1316,7 @@ class AppController(
         navigation_fps = config.getfloat(
             "core",
             "navigation_rate_fps",
-            fallback=15.0,
+            fallback=30.0,
         )
         navigation_fps = max(1.0, min(navigation_fps, 30.0))
         self._navigation_rate_fps = navigation_fps
@@ -7075,6 +7080,7 @@ class AppController(
             start = min(self.batch_start_index, self.current_index)
             end = max(self.batch_start_index, self.current_index)
             self.batches.append([start, end])
+            self._claim_batch_photos(range(start, end + 1))
             log.info("Defined new batch: [%d, %d]", start, end)
             self.batch_start_index = None
             if not self._finalize_batch_state(reapply_filter=True):
@@ -7116,6 +7122,7 @@ class AppController(
 
         # Sort indices and create batch ranges (merge consecutive)
         indices_to_add.sort()
+        self._claim_batch_photos(indices_to_add)
         added_count = 0
 
         for idx in indices_to_add:
@@ -7157,6 +7164,7 @@ class AppController(
             return
 
         # Add each to batch (skip if already in a batch)
+        self._claim_batch_photos(indices_to_add)
         added_count = 0
         for idx in indices_to_add:
             in_batch = any(start <= idx <= end for start, end in self.batches)
@@ -7194,6 +7202,7 @@ class AppController(
             return
 
         # Add each to batch (skip if already in a batch)
+        self._claim_batch_photos(indices_to_add)
         added_count = 0
         for idx in indices_to_add:
             in_batch = any(start <= idx <= end for start, end in self.batches)
@@ -7229,6 +7238,7 @@ class AppController(
             self.update_status_message("No edited images found.")
             return
 
+        self._claim_batch_photos(indices_to_add)
         added_count = 0
         for idx in indices_to_add:
             in_batch = any(start <= idx <= end for start, end in self.batches)
@@ -7281,6 +7291,7 @@ class AppController(
                 in_batch = any(start <= i <= end for start, end in self.batches)
                 if not in_batch:
                     self.batches.append([i, i])
+                    self._auto_batched_keys.add(self._key(img.path))
                     # This runs inside the first slider move or auto-adjust
                     # keystroke on an image, so the sidecar write goes to the
                     # background worker instead of stalling that interaction.
@@ -7291,6 +7302,77 @@ class AppController(
                     log.info("Auto-added edited image to batch: %s", image_path.name)
                 return True
         return True
+
+    def _claim_batch_photos(self, indices: Iterable[int]) -> None:
+        """The user batched these photos, so undoing an edit leaves them there."""
+        if self._auto_batched_keys:
+            self._auto_batched_keys.difference_update(
+                self._key(self.image_files[i].path) for i in indices
+            )
+
+    def _has_undoable_saved_edit(self, key: str) -> bool:
+        """Whether Ctrl+Z can still undo a saved edit of the photo with this key."""
+        return any(
+            isinstance(data, dict)
+            and data.get("saved_path")
+            and self._key(self._edit_undo_photo(data)) == key
+            for _action, data, _when in self.undo_history
+        )
+
+    def _keep_batched_if_not_undoable(self, photo: Path, written: Path) -> None:
+        """After an edit of ``photo`` was written to the file ``written``.
+
+        With no undo entry that puts that file back, the photo stays edited, so
+        undoing another edit leaves it in the batch. A RAW mode save has a file
+        of its own, which undoing a JPEG edit does not touch.
+        """
+        written_key = self._key(written)
+        if not any(
+            isinstance(data, dict)
+            and data.get("saved_path")
+            and self._key(Path(data["saved_path"])) == written_key
+            for _action, data, _when in self.undo_history
+        ):
+            self._auto_batched_keys.discard(self._key(photo))
+
+    def _unbatch_after_edit_undo(
+        self, photo: Path, sidecar: Optional[SidecarManager] = None
+    ) -> bool:
+        """Take a photo out of the batch once the edit that put it there is undone.
+
+        It stays when the user batched it, or while it still has a saved edit.
+        A filter may be hiding the photo. ``sidecar`` is the photo's own, for
+        an edit undone from another folder. Returns False when the change
+        could not be written.
+        """
+        key = self._key(photo)
+        if key not in self._auto_batched_keys or self._has_undoable_saved_edit(key):
+            return True
+        self._auto_batched_keys.discard(key)
+        in_this_folder = self._key(photo.parent) == self._key(self.image_dir)
+        if in_this_folder or sidecar is None:
+            sidecar = self.sidecar
+        meta = sidecar.get_metadata(photo, create=False)
+        if meta is None or not meta.batch:
+            return True
+
+        meta.batch = False
+        log.info("Undo takes %s back out of the batch", photo.name)
+        if not in_this_folder:
+            return self._persist_sidecar(sidecar)
+        snapshot = self._filter_identity_snapshot
+        if snapshot is not None:
+            members = {
+                self._key(path) for group in snapshot["batch_groups"] for path in group
+            }
+            snapshot["batch_groups"] = self._path_groups_in_folder_order(
+                members - {key}
+            )
+        index = self._visible_index_for_path(photo)
+        self.batches = self._ranges_from_indices(
+            [i for i in self._get_batch_indices() if i != index]
+        )
+        return self._finalize_batch_state(reapply_filter=True, force_persist=True)
 
     def remove_from_batch_or_stack(self):
         """Remove current image from any batch or stack it's in."""
@@ -7421,6 +7503,7 @@ class AppController(
         else:
             had_batches = bool(self.batches)
             self.batches.append([index_to_toggle, index_to_toggle])
+            self._claim_batch_photos([index_to_toggle])
             if not had_batches:
                 success_message = "Created new batch with current image."
                 log.info(
@@ -8460,7 +8543,7 @@ class AppController(
 
     def get_navigation_rate_fps(self) -> int:
         """Return the configured steady held-key navigation rate."""
-        fps = config.getfloat("core", "navigation_rate_fps", fallback=15.0)
+        fps = config.getfloat("core", "navigation_rate_fps", fallback=30.0)
         return round(max(1.0, min(fps, 30.0)))
 
     def set_navigation_rate_fps(self, fps: int) -> None:
@@ -8924,6 +9007,7 @@ class AppController(
         self._bump_display_generation()
         self.prefetcher.update_prefetch(self.current_index)
         self.sync_ui_state()
+        self._restart_quality_decode_timer()
 
         # Notify QML that color mode changed
         self.ui_state.colorModeChanged.emit()
@@ -8956,6 +9040,7 @@ class AppController(
             self._bump_display_generation()
             self.prefetcher.update_prefetch(self.current_index)
             self.sync_ui_state()
+            self._restart_quality_decode_timer()
 
         # Notify QML
         self.ui_state.saturationFactorChanged.emit()
@@ -9350,6 +9435,7 @@ class AppController(
             if 0 <= self.current_index < len(self.image_files):
                 self.prefetcher.update_prefetch(self.current_index)
                 self.sync_ui_state()
+                self._restart_quality_decode_timer()
 
     @Slot(result=float)
     def get_auto_level_clipping_threshold(self):
@@ -9632,6 +9718,7 @@ class AppController(
             # Only clear history when switching base directories
             self.delete_history = []
             self.undo_history = []
+            self._auto_batched_keys.clear()
             # Clear grid navigation history (don't allow "back" to previous base folder)
             self._grid_nav_history.clear()
             self.ui_state.gridCanGoBackChanged.emit()
@@ -11668,9 +11755,18 @@ class AppController(
                 )
             self.prefetcher.update_prefetch(self.current_index)
             self.sync_ui_state()
+            # The invalidation dropped the cover frame too; without this the
+            # photo stays on the small browsing frame until the next navigation.
+            self._restart_quality_decode_timer()
+            batch_saved = True
+            if 0 <= self.current_index < len(self.image_files):
+                batch_saved = self._unbatch_after_edit_undo(
+                    self.image_files[self.current_index].path
+                )
             if self.ui_state.isHistogramVisible:
                 self.update_histogram()
-            self.update_status_message("Undid unsaved edits")
+            if batch_saved:
+                self.update_status_message("Undid unsaved edits")
             return
 
         if not self.undo_history:
@@ -11926,11 +12022,16 @@ class AppController(
                     )
                     if action_type == "stack_version":
                         stack_undo_message = self._undo_stack_version_pick(action_data)
+                    batch_saved = True
+                    if isinstance(action_data, dict):
+                        batch_saved = self._unbatch_after_edit_undo(
+                            self._edit_undo_photo(action_data), restore_sidecar
+                        )
                     self._post_undo_refresh_and_select(
                         Path(saved_path),
                         update_hist=action_type != "crop",
                     )
-                    if not metadata_restored:
+                    if not metadata_restored or not batch_saved:
                         return False
                     if action_type == "save_edit":
                         self.update_status_message("Undid saved edit")
@@ -12812,6 +12913,11 @@ class AppController(
             "metadata_before": metadata_before,
             "sidecar": sidecar,
         }
+
+    @staticmethod
+    def _edit_undo_photo(data: dict) -> Path:
+        """The photo in the list that a saved edit's undo entry belongs to."""
+        return Path(data.get("metadata_path") or data["saved_path"])
 
     @staticmethod
     def _parse_edit_undo_data(
@@ -15613,6 +15719,10 @@ class AppController(
             self.image_editor.touch_local_masks()
             self._after_local_edit("local brush stroke undone")
             self._update_local_overlay()
+        if not self._current_live_session_has_meaningful_edits() and (
+            0 <= self.current_index < len(self.image_files)
+        ):
+            self._unbatch_after_edit_undo(self.image_files[self.current_index].path)
 
     @Slot(int)
     def adjust_brush_size(self, direction: int):
@@ -18876,6 +18986,7 @@ class AppController(
             self._metadata_cache_index = (-1, -1)
             self.dataChanged.emit()
             self.sync_ui_state()
+            self._restart_quality_decode_timer()
             if hasattr(self, "_thumbnail_model") and self._thumbnail_model:
                 self._thumbnail_model.refresh()
         finally:

@@ -1914,6 +1914,7 @@ class SavePipelineMixin:
                     else Path(saved_path)
                 )
                 self._auto_add_edited_to_batch_if_enabled(auto_add_path)
+                self._keep_batched_if_not_undoable(auto_add_path, Path(saved_path))
 
             if self.ui_state:
                 self.ui_state.variantBadgesChanged.emit()

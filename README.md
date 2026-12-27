@@ -225,7 +225,7 @@ faststack "C:\path\to\photos"
 - `R`: Open the paired RAW file in RawTherapee (uses the RawTherapee path from Settings, or `rawtherapee` on your PATH)
 - `O` (or Right-Click): Toggle crop mode (Enter to apply crop to the live session, Esc to cancel)
 - `Delete` / `Backspace`: Move image to recycle bin
-- `Ctrl+Z`: Undo. If the current image has unsaved live edits (quick auto adjust, crop, editor sliders), the first press discards those; otherwise it undoes the last saved action (delete, saved edit, or clearing stacks/batches)
+- `Ctrl+Z`: Undo. If the current image has unsaved live edits (quick auto adjust, crop, editor sliders), the first press discards those; otherwise it undoes the last saved action (delete, saved edit, or clearing stacks/batches). A photo that was added to the batch because you edited it leaves the batch when its edits are undone, unless you also put it in the batch yourself
 - `A`: Quick auto white balance (live session; saved on navigation, drag, or Ctrl+S)
 - `Ctrl+Shift+B`: Quick auto white balance (alternate)
 - `W`: RAW white balance. Develops the paired RAW with `rawtherapee-cli` using automatic white balance and saves it over the JPG (the camera JPG is kept as `-backup.jpg`; `Ctrl+Z` puts it back). For casts too strong for `A`, such as flash shots. Unsaved edits are saved first; edits made while it runs are applied to the new JPG. Blown highlights get a second render with highlight compression. A green meter on the right of the status bar shows its progress

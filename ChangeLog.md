@@ -2,6 +2,13 @@
 
 Todo: More testing Linux / Mac. Create Windows .exe. Write better documentation / help. Add splash screen / icon. Fix raw image support.
 
+## Unreleased
+
+- Ctrl+Z on unsaved edits brings the photo back sharp. It came back as the small, soft picture used while browsing, and stayed that way until you moved to another photo. The same happened after discarding unsaved edits to open the photo in the image editor (P), after changing the color mode, the saturation or the decoder preference, and after batch auto levels.
+- Ctrl+Z takes a photo back out of the batch when it was only there because you edited it. A photo you put in the batch yourself stays, and so does one that still has a saved edit.
+- Editing previews are drawn faster on computers with many cores: most of the work now runs on up to 10 cores instead of one. Quick auto adjust on a 20 MP photo filling a 3800-pixel-wide window took about 490 ms to draw on a 20-core machine and now takes about 130. Edits that were already quick gain less. The pictures are identical.
+- Holding an arrow key shows up to 30 photos per second on new installs (was 15), and still slows down by itself when photos cannot be decoded that fast. An existing install keeps its own setting: Held-key Speed (FPS) in Settings.
+
 ## 1.7.2 (2026-12-26)
 
 - Holding Shift+Left or Shift+Right shows photos all the way. The picture used to stand still while the keys were held, and only the last photo appeared: every step asked for a photo 10 further on, 30 times per second, and replaced the request before it was decoded, so none ever got to the screen. FastStack still moves at the same speed, but now decodes only as many photos as the computer can keep up with, a little ahead of where you are, and shows each one that is ready. Letting go stops on the photo you see, which then sharpens to full quality first. This also works in the compact editor and the histogram window.
