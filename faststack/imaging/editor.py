@@ -843,7 +843,10 @@ def _upright_xmp_segments(segments: List[bytes]) -> List[bytes]:
             continue
         # The main packet names the extended one by its MD5.
         new_digest = hashlib.md5(upright, usedforsecurity=False).hexdigest().upper()
-        reference = rb"""(HasExtendedXMP\s*(?:=\s*["']|>\s*))""" + re.escape(digest)
+        reference = (
+            rb"""(HasExtendedXMP(?:\s*=\s*["']|(?:\s[^<>]{0,500})?>\s*))"""
+            + re.escape(digest)
+        )
         start = 0
         for i in indices:
             end = start + len(segments[i]) - _XMP_PART_HEAD

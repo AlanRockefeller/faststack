@@ -196,7 +196,16 @@ def test_the_orientation_is_found_in_the_default_namespace():
     assert _upright_xmp(packet) == packet.replace(b">6<", b">1<")
 
 
-def test_orientation_split_between_extended_xmp_parts(tmp_path):
+@pytest.mark.parametrize(
+    "reference",
+    [
+        b'<d xmpNote:HasExtendedXMP="%s"/>',
+        b"<d><xmpNote:HasExtendedXMP>%s</xmpNote:HasExtendedXMP></d>",
+        b'<n:HasExtendedXMP xmlns:n="http://ns.adobe.com/xmp/note/">%s</n:HasExtendedXMP>',
+    ],
+    ids=["attribute", "element", "element-with-attributes"],
+)
+def test_orientation_split_between_extended_xmp_parts(tmp_path, reference):
     digest = hashlib.md5(PACKET).hexdigest().upper().encode()
     cut = PACKET.index(b"Orientation") + 4
     size = len(PACKET).to_bytes(4, "big")
@@ -204,7 +213,7 @@ def test_orientation_split_between_extended_xmp_parts(tmp_path):
         EXTENDED + digest + size + start.to_bytes(4, "big") + data
         for start, data in ((0, PACKET[:cut]), (cut, PACKET[cut:]))
     ]
-    main = MAIN + b'<d xmpNote:HasExtendedXMP="' + digest + b'"/><c>' + digest + b"</c>"
+    main = MAIN + reference % digest + b"<c>" + digest + b"</c>"
     path = tmp_path / "a.jpg"
     _write_jpg(path, xmp=(main, parts[1], parts[0]))
 
@@ -215,8 +224,7 @@ def test_orientation_split_between_extended_xmp_parts(tmp_path):
     assert packet == PACKET.replace(b'Orientation="6"', b'Orientation="1"')
     new_digest = hashlib.md5(packet).hexdigest().upper().encode()
     assert first[35:67] == second[35:67] == new_digest
-    assert b'HasExtendedXMP="' + new_digest in main
-    assert b"<c>" + digest in main
+    assert main == MAIN + reference % new_digest + b"<c>" + digest + b"</c>"
 
 
 def test_long_names_in_the_xmp_do_not_stall_the_save():

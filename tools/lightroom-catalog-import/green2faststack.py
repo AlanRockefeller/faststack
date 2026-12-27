@@ -949,7 +949,8 @@ def update_faststack_json(
     dir_file_stems: dict[str, list[str]] = {}
     if target_dir.is_dir():
         for child in sorted(target_dir.iterdir()):
-            if child.is_file() and child.suffix.lower() in IMAGE_EXTENSIONS:
+            suffix = child.suffix.lower()
+            if child.is_file() and suffix in IMAGE_EXTENSIONS | JPG_EXTENSIONS:
                 dir_file_stems.setdefault(child.stem.lower(), []).append(child.name)
 
     green_stem_set = set(dir_stems.keys())

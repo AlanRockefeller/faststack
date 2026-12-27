@@ -260,11 +260,13 @@ def test_an_entry_that_could_be_either_jpg_stays_where_it_is(tmp_path):
     meta = app.get_metadata(folder / "IMG_1.JPG", create=False)
     assert meta.uploaded and not meta.favorite
     assert app.data.entries["IMG_1"].favorite
+    # Recorded by the app on opening the folder: the import left it in place.
     assert app.data.ambiguous_legacy_keys == ["IMG_1"]
 
 
-def test_two_possible_originals_of_an_export_are_not_marked(tmp_path):
-    folder = _photo_dir(tmp_path, "img_7.jpg", "img_7.jpeg", "img_7 Ecuador.jpg")
+@pytest.mark.parametrize("other", ["img_7.jpeg", "img_7.jpe"])
+def test_two_possible_originals_of_an_export_are_not_marked(tmp_path, other):
+    folder = _photo_dir(tmp_path, "img_7.jpg", other, "img_7 Ecuador.jpg")
 
     summary, app = _import_green(folder, ["img_7 Ecuador.jpg"])
 
