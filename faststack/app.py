@@ -4528,19 +4528,20 @@ class AppController(
 
     @staticmethod
     def _duplicate_path_for(source: Path) -> Path:
-        """Return an unused duplicate filename next to source."""
-        first = source.with_name(f"{source.stem}_duplicate{source.suffix}")
-        if not first.exists():
-            return first
+        """Return an unused duplicate filename next to source.
 
+        A duplicate of a duplicate is numbered from the original's name
+        (``x_duplicate``, ``x_duplicate-2``, ``x_duplicate-3``). The names
+        older versions wrote (``x_duplicate2``, ``x_duplicate_duplicate``)
+        count as duplicates too.
+        """
+        stem = re.sub(r"(?<=.)(?:_duplicate(?:-?\d+)?)+$", "", source.stem)
+        candidate = source.with_name(f"{stem}_duplicate{source.suffix}")
         counter = 2
-        while True:
-            candidate = source.with_name(
-                f"{source.stem}_duplicate{counter}{source.suffix}"
-            )
-            if not candidate.exists():
-                return candidate
+        while candidate.exists():
+            candidate = source.with_name(f"{stem}_duplicate-{counter}{source.suffix}")
             counter += 1
+        return candidate
 
     def _reindex_after_save(self, saved_path: str) -> bool:
         """Re-derive current_index to point at *saved_path* after a save.
