@@ -32,6 +32,7 @@ Todo: More testing Linux / Mac. Create Windows .exe. Write better documentation 
 - Dragging the Saturation slider is lighter: it no longer writes the settings file and drops all decoded photos at every step.
 - macOS: favorites, uploaded marks and other flags saved by an old FastStack version show again. One JPG was counted as two of the same name, so its old entry was set aside. Folders already opened on a Mac keep the old entry set aside.
 - Lightroom catalog import: photos with capital letters in their names are marked now. The marks were written under names FastStack does not look up on Linux and macOS; if you imported there before, run the import again.
+- Quitting with Ctrl+C in the terminal no longer hangs or crashes now and then. It closed the window in the middle of whatever FastStack was doing at that moment: if a frame was just being drawn, the two waited for each other forever, and during a resize it crashed. It now closes the window the way clicking X does.
 
 ## 1.7.2 (2026-12-26)
 

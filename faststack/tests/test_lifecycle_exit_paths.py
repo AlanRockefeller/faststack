@@ -298,57 +298,88 @@ def test_no_lifecycle_exit_calls_qt_quit(qml_source):
 # --------------------------------------------------------------------------
 
 
-def test_sigint_closes_the_window_instead_of_quitting():
-    """Ctrl-C must go through onClosing so a dirty session can veto it."""
-    from unittest.mock import MagicMock
+@pytest.fixture
+def slots():
+    """Make QObjects that record the slots the event loop calls on them."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QObject, Slot
+    from PySide6.QtGui import QGuiApplication
 
+    app = QGuiApplication.instance() or QGuiApplication([])
+    assert app is not None
+
+    class Recorder(QObject):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        @Slot()
+        def close(self):
+            self.calls.append("close")
+
+        @Slot()
+        def quit(self):
+            self.calls.append("quit")
+
+    return Recorder
+
+
+def _run_posted_events() -> None:
+    from PySide6.QtCore import QCoreApplication
+
+    QCoreApplication.processEvents()
+
+
+def test_sigint_closes_the_window_instead_of_quitting(slots):
+    """Ctrl-C must go through onClosing so a dirty session can veto it."""
     from faststack.app import _make_sigint_close_handler
 
-    app = MagicMock()
-    window = MagicMock()
+    app, window = slots(), slots()
     handler = _make_sigint_close_handler(app, [window])
 
     handler(2, None)
+    # Not on the spot: the signal may have interrupted a call Qt is in.
+    assert window.calls == []
 
-    window.close.assert_called_once_with()
-    app.quit.assert_not_called()
+    _run_posted_events()
+    assert window.calls == ["close"]
+    assert app.calls == []
 
 
-def test_sigint_before_the_window_exists_still_quits():
+def test_sigint_before_the_window_exists_still_quits(slots):
     """A Ctrl-C during startup must terminate, not be swallowed."""
-    from unittest.mock import MagicMock
-
     from faststack.app import _make_sigint_close_handler
 
-    app = MagicMock()
+    app = slots()
     holder: list = []
     handler = _make_sigint_close_handler(app, holder)
 
     handler(2, None)  # must not raise
-    app.quit.assert_called_once_with()
+    _run_posted_events()
+    assert app.calls == ["quit"]
 
     # Once QML has loaded, the same handler switches to the close path.
-    window = MagicMock()
+    window = slots()
     holder.append(window)
     handler(2, None)
-    window.close.assert_called_once_with()
-    assert app.quit.call_count == 1
+    _run_posted_events()
+    assert window.calls == ["close"]
+    assert app.calls == ["quit"]
 
 
-def test_sigint_falls_back_to_quit_if_closing_raises():
-    from unittest.mock import MagicMock
+def test_sigint_falls_back_to_quit_if_closing_raises(slots):
+    import shiboken6
 
     from faststack.app import _make_sigint_close_handler
 
-    app = MagicMock()
-    window = MagicMock()
-    window.close.side_effect = RuntimeError("window already destroyed")
+    app, window = slots(), slots()
     handler = _make_sigint_close_handler(app, [window])
+    shiboken6.delete(window)
 
     handler(2, None)
+    _run_posted_events()
 
-    window.close.assert_called_once_with()
-    app.quit.assert_called_once_with()
+    assert app.calls == ["quit"]
 
 
 def test_main_installs_the_close_safe_sigint_handler():
@@ -363,21 +394,21 @@ def test_main_installs_the_close_safe_sigint_handler():
     assert "lambda *args: app.quit()" not in source
 
 
-def test_sigint_veto_is_observable_end_to_end(window):
+def test_sigint_veto_is_observable_end_to_end(window, slots):
     """The handler's close() genuinely re-enters Main.qml's onClosing."""
-    from unittest.mock import MagicMock
-
     from faststack.app import _make_sigint_close_handler
 
-    app = MagicMock()
+    app = slots()
     handler = _make_sigint_close_handler(app, [window])
 
     window.setProperty("prepareResult", False)
     handler(2, None)
+    _run_posted_events()
     assert window.property("prepareCalls") == 1
     assert not _closed(window), "Ctrl-C must not exit past a failed flush"
-    app.quit.assert_not_called()
+    assert app.calls == []
 
     window.setProperty("prepareResult", True)
     handler(2, None)
+    _run_posted_events()
     assert _closed(window)

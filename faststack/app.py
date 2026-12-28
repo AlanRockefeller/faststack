@@ -20468,7 +20468,20 @@ def _make_sigint_close_handler(app, window_holder):
     QML has loaded. Until then there is nothing to veto and nothing to save,
     so an early Ctrl-C still terminates immediately instead of being
     swallowed.
+
+    The handler interrupts whatever Python code the main thread is in, such as
+    a property QML is reading or a resize Qt is halfway through, so it only
+    posts the close, which the event loop then runs without holding the GIL.
+    Closing on the spot could deadlock with the render thread (close() waits
+    for it, and it waits for the GIL to report a frame) or destroy the window
+    under the interrupted Qt call.
     """
+
+    def _post(target, slot: str) -> None:
+        if not QMetaObject.invokeMethod(
+            target, slot, Qt.ConnectionType.QueuedConnection
+        ):
+            raise RuntimeError(f"could not post {slot}()")
 
     def _handle_sigint(*_args):
         window = window_holder[0] if window_holder else None
@@ -20476,11 +20489,11 @@ def _make_sigint_close_handler(app, window_holder):
             try:
                 # Runs onClosing -> prepare_for_app_close(); a rejected close
                 # leaves the app running, exactly like clicking the X.
-                window.close()
+                _post(window, "close")
                 return
             except Exception:
                 log.exception("SIGINT: window close failed; quitting directly")
-        app.quit()
+        _post(app, "quit")
 
     return _handle_sigint
 
