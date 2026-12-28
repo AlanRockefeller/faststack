@@ -616,10 +616,10 @@ def _file_identity(path: Path) -> object:
     return os.path.normcase(os.path.abspath(str(path)))
 
 
-# How often this process has written each sidecar. A manager can be loaded on a
-# worker while another one still saves to the same file: a count that moved since
-# says so without asking the disk.
-_write_counts: dict[str, int] = {}
+# How many writes of each sidecar this process has (started, finished). A manager
+# can be loaded on a worker while another one still saves to the same file: these
+# say so without asking the disk.
+_write_counts: dict[str, tuple[int, int]] = {}
 _write_counts_lock = threading.Lock()
 
 
@@ -627,10 +627,26 @@ def _write_count_key(directory: Path) -> str:
     return os.path.normcase(os.path.abspath(directory))
 
 
-def own_write_count(directory: Path) -> int:
-    """How many times this process has written *directory*'s sidecar."""
+def _count_write(directory: Path, started: int = 0, finished: int = 0) -> None:
+    key = _write_count_key(directory)
     with _write_counts_lock:
-        return _write_counts.get(_write_count_key(directory), 0)
+        before = _write_counts.get(key, (0, 0))
+        _write_counts[key] = (before[0] + started, before[1] + finished)
+
+
+def own_writes(directory: Path) -> tuple[int, int]:
+    """This process's writes of *directory*'s sidecar: (started, finished)."""
+    with _write_counts_lock:
+        return _write_counts.get(_write_count_key(directory), (0, 0))
+
+
+def written_since(directory: Path, before: tuple[int, int]) -> bool:
+    """Whether the sidecar may differ from one loaded after *before* was read.
+
+    True during a write as well: the new file is in place before it finishes.
+    """
+    started, finished = own_writes(directory)
+    return started != finished or (started, finished) != before
 
 
 class SidecarManager:
@@ -724,10 +740,12 @@ class SidecarManager:
             self.watcher.start()
 
     def _write_file(self, payload: dict) -> None:
-        atomic_write_text(self.path, _sidecar_file_text(payload))
-        key = _write_count_key(self.directory)
-        with _write_counts_lock:
-            _write_counts[key] = _write_counts.get(key, 0) + 1
+        text = _sidecar_file_text(payload)
+        _count_write(self.directory, started=1)
+        try:
+            atomic_write_text(self.path, text)
+        finally:
+            _count_write(self.directory, finished=1)
 
     def _disk_stamp(self) -> Optional[tuple[int, int, int]]:
         """Return a cheap identity for the on-disk sidecar, or None if absent.

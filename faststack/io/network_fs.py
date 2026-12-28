@@ -83,9 +83,10 @@ def drive_of(path: Union[str, Path]) -> Tuple[str, bool]:
     text = os.path.abspath(str(path))
     if sys.platform == "win32":
         root = os.path.splitdrive(text)[0].casefold() + "\\"
+        if root.startswith("\\\\?\\unc\\"):
+            root = "\\\\" + root[8:]  # the long spelling of \\server\share
         if root.startswith("\\\\"):
-            is_device = root.startswith(("\\\\?\\", "\\\\.\\"))
-            return root, not is_device or root.startswith("\\\\?\\unc\\")
+            return root, not root.startswith(("\\\\?\\", "\\\\.\\"))
         try:
             import ctypes
 
