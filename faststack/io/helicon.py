@@ -6,17 +6,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 from faststack.config import config
 from faststack.io.arguments import parse_external_arguments
-from faststack.io.child_process import launch_with_relayed_output
+from faststack.io.child_process import ExitCallback, launch_with_relayed_output
 from faststack.io.executable_validator import (
     resolve_app_bundle,
     validate_executable_path,
 )
+from faststack.util.executors import create_daemon_threadpool_executor
 
 log = logging.getLogger(__name__)
 
@@ -136,8 +138,43 @@ def validate_focus_stacker_path(path: str) -> Tuple[bool, str]:
     )
 
 
+def _readable_input(input_path: Path) -> Optional[Path]:
+    """The resolved path of a readable file, or None (logged)."""
+    try:
+        resolved = input_path.resolve(strict=True)
+        if not resolved.is_file():
+            raise OSError("not a regular file")
+        with resolved.open("rb") as input_file:
+            input_file.read(1)
+        return resolved
+    except OSError as exc:
+        log.warning("Focus stacker input is unavailable (%s): %s", input_path, exc)
+        return None
+
+
+def _readable_inputs(input_files: List[Path]) -> Optional[List[Path]]:
+    """The resolved paths of all files, or None as soon as one is unreadable.
+
+    All at once: on a network drive each file takes several round trips, and
+    the caller is the UI thread. Daemon workers, so that a read still under way
+    after a failure is left behind.
+    """
+    pool = create_daemon_threadpool_executor(
+        min(32, len(input_files)), thread_name_prefix="StackInput"
+    )
+    try:
+        futures = [pool.submit(_readable_input, path) for path in input_files]
+        for future in as_completed(futures):
+            if future.result() is None:
+                return None
+        return [future.result() for future in futures]
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def launch_focus_stacker(
     input_files: List[Path],
+    on_exit: Optional[ExitCallback] = None,
 ) -> Tuple[bool, Optional[FocusStackerLaunch]]:
     """Launch OpenFocus or Helicon Focus with the provided source images."""
     configured = config.get("helicon", "exe")
@@ -155,18 +192,9 @@ def launch_focus_stacker(
         log.warning("No files selected to open in the focus stacker.")
         return False, None
 
-    validated_files = []
-    for input_path in input_files:
-        try:
-            resolved = input_path.resolve(strict=True)
-            if not resolved.is_file() or not os.access(resolved, os.R_OK):
-                raise OSError("not a readable regular file")
-            with resolved.open("rb") as input_file:
-                input_file.read(1)
-            validated_files.append(resolved)
-        except OSError as exc:
-            log.warning("Focus stacker input is unavailable (%s): %s", input_path, exc)
-            return False, None
+    validated_files = _readable_inputs(input_files)
+    if validated_files is None:
+        return False, None
 
     if _is_openfocus_target(target):
         if target.is_dir() or target.name.casefold() == "main.py":
@@ -197,6 +225,7 @@ def launch_focus_stacker(
             process = launch_with_relayed_output(
                 args,
                 name="OpenFocus",
+                on_exit=on_exit,
                 cwd=str(working_directory),
                 stdin=subprocess.DEVNULL,
                 close_fds=True,
@@ -248,6 +277,7 @@ def launch_focus_stacker(
         process = launch_with_relayed_output(
             args,
             name="Helicon Focus",
+            on_exit=on_exit,
             stdin=subprocess.DEVNULL,
             close_fds=True,  # Close unused file descriptors
         )

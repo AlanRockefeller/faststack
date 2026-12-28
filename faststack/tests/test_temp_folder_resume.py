@@ -49,7 +49,7 @@ def test_other_folders_are_not_temporary(tmp_path):
 
 
 def _remember(image_dir):
-    fake = SimpleNamespace(image_dir=image_dir, _last_persisted_dir=None)
+    fake = SimpleNamespace(image_dir=image_dir, _last_persisted_dir=None, _remembered_image_dir=None)
     with patch("faststack.app.config") as config:
         AppController._remember_last_directory(fake)
     return config

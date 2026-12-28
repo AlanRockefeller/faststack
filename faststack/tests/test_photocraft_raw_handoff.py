@@ -68,7 +68,7 @@ def launches():
         yield launched
 
 
-def _photo(tmp_path: Path, raw_ext=".ORF"):
+def _photo(tmp_path: Path, raw_ext=".CR3"):
     jpg = tmp_path / "P1.JPG"
     raw = tmp_path / f"P1{raw_ext}"
     jpg.write_bytes(b"jpg")
@@ -257,7 +257,7 @@ def test_develop_already_running_is_not_taken_over(qt_app, tmp_path, launches):
 
 
 def test_raw_only_entry_gets_developed_tif(qt_app, tmp_path, launches):
-    raw = tmp_path / "P1.ORF"
+    raw = tmp_path / "P1.CR3"
     raw.write_bytes(b"raw")
     image = ImageFile(raw, raw)  # how the indexer lists a RAW with no JPG
     image.working_tif_path.write_bytes(b"tif")
@@ -314,7 +314,12 @@ def test_edits_made_during_develop_are_asked_about_again(qt_app, tmp_path, launc
 
 @pytest.mark.parametrize(
     ("editor_name", "raw_ext"),
-    [("Photoshop.exe", ".ORF"), ("photocraft", ".NEF"), ("photocraft", ".dng")],
+    [
+        ("Photoshop.exe", ".CR3"),
+        ("photocraft", ".ORF"),
+        ("photocraft", ".NEF"),
+        ("photocraft", ".dng"),
+    ],
 )
 def test_other_cases_still_get_the_raw(
     qt_app, tmp_path, launches, editor_name, raw_ext

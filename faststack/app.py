@@ -10,7 +10,7 @@ import shlex
 import time
 import argparse
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Tuple, Set, Iterable, NamedTuple
+from typing import Optional, List, Dict, Any, Tuple, Set, Callable, Iterable, NamedTuple
 from datetime import date, datetime, timezone
 import os
 import re
@@ -31,6 +31,7 @@ os.environ["QT_LOGGING_RULES"] = (
 import concurrent.futures
 import threading
 import subprocess
+from faststack.ui.file_icons import name_only_icon_provider
 from faststack.ui.provider import ImageProvider, UIState
 import PySide6
 from PySide6.QtGui import (
@@ -106,8 +107,9 @@ from faststack.io.variants import (
     norm_path,
 )
 from faststack.io.sidecar import SidecarManager
+from faststack.io.network_fs import drive_of
 from faststack.io.session import SessionRegistry, respawn_for_directory
-from faststack.io.watcher import Watcher
+from faststack.io.watcher import HeldCallback, Watcher
 from faststack.io.helicon import (
     FocusStackerLaunch,
     launch_focus_stacker,
@@ -208,6 +210,7 @@ from faststack.thumbnail_view.folder_stats import (
     clear_raw_count_cache,
     get_file_counts_by_extension,
 )
+from faststack.thumbnail_view.model import list_subfolders
 from faststack.util.win_dpi import start_dpi_watchdog
 import numpy as np
 from faststack.io.indexer import RAW_EXTENSIONS, JPG_EXTENSIONS
@@ -368,6 +371,24 @@ def _awb_direction(value: float, pos_label: str, neg_label: str) -> str:
     if abs(value) < _AWB_LABEL_EPS:
         return "neutral"
     return pos_label if value > 0 else neg_label
+
+
+# How long opening a folder waits for a save of its sidecar that is under way.
+_SIDECAR_WRITE_WAIT_SECONDS = 2.0
+
+
+@dataclass
+class PreparedDirectory:
+    """What opening a folder needs from the disk, read before the switch."""
+
+    directory: Path
+    watcher: Watcher
+    watcher_events: HeldCallback
+    snapshot: tuple
+    # None for the folder already open: its sidecar has to be saved first.
+    sidecar: Optional[SidecarManager]
+    subfolders: Optional[List[Tuple[Path, str]]]
+    originals_settled: bool
 
 
 @dataclass
@@ -535,7 +556,7 @@ WAYLAND_DRAG_CANCEL_DELAY_MS = 500
 SUPPORTED_SORT_MODES = ("default", "filename", "date", "date_reverse")
 
 
-from faststack.util.executors import create_daemon_threadpool_executor
+from faststack.util.executors import DrivePools, create_daemon_threadpool_executor
 from faststack.controller.image_editor_handoff import (
     ImageEditorHandoffMixin,
     PhotoshopHandoffState,
@@ -636,7 +657,10 @@ class AppController(
     _loupeSourceDecodeReady = Signal(object)  # Held loupe source finished decoding
     _frameSwapObserved = Signal(float)  # render-thread timestamp -> GUI thread
     _cacheWarningRaised = Signal(str)  # cache workers -> GUI status message
+    _rawDevelopChecked = Signal(object, bool)  # photo, has a RAW develop
+    _focusStackerFailed = Signal(str)  # stacker died at startup: its last output line
     _preloadProgressReady = Signal(object)  # Worker counters -> GUI thread
+    _directoryPrepared = Signal(object)  # folder read by a worker -> GUI thread
     _indexScanReady = Signal(object)  # {"epoch", "result"} payload -> GUI thread
     _editorLoadReady = Signal(object)
     editorPreviewLoaded = Signal(int, bool)
@@ -761,6 +785,21 @@ class AppController(
         # bounds how often this actually runs under sustained file churn.
         self._index_executor = create_daemon_threadpool_executor(
             max_workers=1, thread_name_prefix="IndexScan"
+        )
+        # Reads a folder before it is opened. Reads can hang on a drive that
+        # stopped answering; folders on other drives still open.
+        self._directory_pools = DrivePools(
+            lambda: create_daemon_threadpool_executor(
+                max_workers=4, thread_name_prefix="OpenFolder"
+            )
+        )
+        # Bumped by every request to open a folder: only the last one counts.
+        self._directory_switch_token = 0
+        self._directory_switch_waiting: Optional[int] = None
+        self._directory_switch_message: Optional[str] = None
+        self._originals_settled_for: Optional[Path] = None
+        self._directoryPrepared.connect(
+            self._on_directory_prepared, Qt.ConnectionType.QueuedConnection
         )
         self._index_scan_inflight = False
         self._index_rescan_needed = False
@@ -992,6 +1031,24 @@ class AppController(
         self._eviction_counts: Counter[str] = Counter()
         self._cacheWarningRaised.connect(
             self.update_status_message, Qt.ConnectionType.QueuedConnection
+        )
+        self._rawDevelopChecked.connect(
+            self._on_raw_develop_checked, Qt.ConnectionType.QueuedConnection
+        )
+        self._raw_develop_known: Dict[str, bool] = {}
+        self._remembered_image_dir: Optional[Path] = None
+        # Photos being checked -> their drive. One pool per drive, so that checks
+        # stuck on a drive that stopped answering hold up no others.
+        self._raw_develop_checks: Dict[str, str] = {}
+        self._raw_develop_check_pending: Optional[ImageFile] = None
+        self._raw_develop_pools = DrivePools(
+            lambda: create_daemon_threadpool_executor(
+                max_workers=self._MAX_RAW_DEVELOP_CHECKS,
+                thread_name_prefix="RawCheck",
+            )
+        )
+        self._focusStackerFailed.connect(
+            self._on_focus_stacker_failed, Qt.ConnectionType.QueuedConnection
         )
         self.display_ready = False  # Track if display size has been reported
         self.pending_prefetch_index: Optional[int] = None  # Deferred prefetch index
@@ -1253,7 +1310,8 @@ class AppController(
         self._metadata_cache = {}
         self._metadata_cache_index = (-1, -1)
         self._exif_brief_cache: dict = {}  # EXIF context key → formatted EXIF string
-        self._native_image_size_cache: Dict[str, tuple[float, int, int]] = {}
+        # path key -> (mtime_ns, width, height)
+        self._native_image_size_cache: Dict[str, tuple[int, int, int]] = {}
         self._native_image_size_lock = threading.Lock()
         # Per-navigation memo for get_current_display_native_size(): keyed by
         # (current_index, ui_refresh_generation) so the two QML property reads
@@ -1588,6 +1646,68 @@ class AppController(
         except OSError:
             return True  # RAW not readable now: no reason to drop the develop
 
+    def raw_develop_known(self, image_file: ImageFile) -> bool:
+        """is_valid_raw_scene() for display: the last known answer, at once.
+
+        QML asks several times per photo, and on a network drive each look at
+        the disk can block for a large part of a second. So every call starts
+        (or queues) a check on a worker, and a changed answer is announced.
+        Code that acts on the develop uses is_valid_raw_scene().
+        """
+        self._request_raw_develop_check(image_file)
+        return self._raw_develop_known.get(str(image_file.raw_scene_path), False)
+
+    def _request_raw_develop_check(self, image_file: ImageFile) -> None:
+        drive = drive_of(image_file.raw_scene_path)[0]
+        busy = list(self._raw_develop_checks.values()).count(drive)
+        if (
+            str(image_file.raw_scene_path) in self._raw_develop_checks
+            or busy >= self._MAX_RAW_DEVELOP_CHECKS
+        ):
+            self._raw_develop_check_pending = image_file
+        else:
+            self._start_raw_develop_check(image_file, drive)
+
+    def _start_raw_develop_check(self, image_file: ImageFile, drive: str) -> None:
+        def _worker() -> None:
+            exists = False
+            try:
+                exists = self.is_valid_raw_scene(image_file)
+            except Exception:
+                log.debug("RAW develop check failed", exc_info=True)
+            finally:
+                self._rawDevelopChecked.emit(image_file, exists)
+
+        key = str(image_file.raw_scene_path)
+        self._raw_develop_checks[key] = drive
+        try:
+            self._raw_develop_pools.get(drive).submit(_worker)
+        except RuntimeError:  # shut down
+            self._raw_develop_checks.pop(key, None)
+
+    @Slot(object, bool)
+    def _on_raw_develop_checked(self, image_file: ImageFile, exists: bool) -> None:
+        key = str(image_file.raw_scene_path)
+        self._raw_develop_checks.pop(key, None)
+        if self._shutting_down:
+            return
+        pending, self._raw_develop_check_pending = (
+            self._raw_develop_check_pending,
+            None,
+        )
+        changed = self._raw_develop_known.get(key, False) != exists
+        self._raw_develop_known[key] = exists
+        if pending is not None:
+            self._request_raw_develop_check(pending)
+        if (
+            changed
+            and self.ui_state
+            and 0 <= self.current_index < len(self.image_files)
+            and self.image_files[self.current_index].path == image_file.path
+        ):
+            self.ui_state.metadataChanged.emit()
+            self.ui_state.saveBehaviorMessageChanged.emit()
+
     def get_active_edit_path(self, index: int) -> Path:
         """
         Determines the correct file path to use for editing/exporting based on current mode.
@@ -1721,8 +1841,13 @@ class AppController(
             elif old_is_visible:
                 snapshot[marker_name] = None
 
-    def _persist_stack_state(self, *, clear_all: bool = False) -> bool:
-        """Persist stack identity correctly even when the view is filtered."""
+    def _persist_stack_state(
+        self, *, clear_all: bool = False, background: bool = False
+    ) -> bool:
+        """Persist stack identity correctly even when the view is filtered.
+
+        ``background`` writes on a worker, which reports a failure itself.
+        """
         if self._stack_identity_projection_blocked and not clear_all:
             # Runtime ranges are deliberately empty when even one persisted
             # logical group cannot be represented by the current image list.
@@ -1766,6 +1891,9 @@ class AppController(
             self.sidecar.data.stacks = persisted_stacks
             self.sidecar.data.stack_paths = stack_paths
             self.sidecar.data.stack_order = stack_order
+        if background:
+            self._queue_sidecar_write()
+            return True
         return self._persist_sidecar()
 
     def _restore_stacks_from_sidecar_identity(self) -> list[list[int]]:
@@ -2520,7 +2648,7 @@ class AppController(
             try:
                 native_path = Path(path)
                 native_key = self._key(native_path)
-                native_mtime = native_path.stat().st_mtime
+                native_mtime = native_path.stat().st_mtime_ns
                 if native_key is not None:
                     with self._native_image_size_lock:
                         self._native_image_size_cache[native_key] = (
@@ -3373,7 +3501,9 @@ class AppController(
         # Originals of photos the image editor saved over while this folder was
         # not open become backups before the scan lists them.
         in_use = self._originals_undo_needs()
-        editor_originals.settle(self.image_dir, skip=in_use)
+        if self._originals_settled_for != self.image_dir:
+            editor_originals.settle(self.image_dir, skip=in_use)
+        self._originals_settled_for = None
         if first_load:
             try:
                 self._exif_restore_executor.submit(editor_originals.settle, skip=in_use)
@@ -4711,15 +4841,17 @@ class AppController(
         it is the fallback when there is no crash to recover from. Only writes
         when the folder actually changes to avoid needless INI churn.
         """
+        if self.image_dir == self._remembered_image_dir:
+            return  # resolving asks the disk, which can be a slow network drive
         try:
             current = str(Path(self.image_dir).expanduser().resolve())
             # A temp folder is never resumed, so keep the real last folder.
-            if _is_temporary_directory(current):
-                return
-            if current and current != self._last_persisted_dir:
-                config.set("core", "last_directory", current)
-                config.save()
-                self._last_persisted_dir = current
+            if not _is_temporary_directory(current):
+                if current and current != self._last_persisted_dir:
+                    config.set("core", "last_directory", current)
+                    config.save()
+                    self._last_persisted_dir = current
+            self._remembered_image_dir = self.image_dir
         except Exception as e:
             log.warning("Error persisting last directory: %s", e)
 
@@ -4819,12 +4951,17 @@ class AppController(
             return (0, 0)
 
         try:
-            path = (
-                Path(self.view_override_path)
-                if self.view_override_path
-                else self.image_files[self.current_index].path
-            )
-            mtime = path.stat().st_mtime
+            # The scan's file time saves a stat, which can block the UI thread
+            # on a network drive. It is None once the file is known to change.
+            mtime = None
+            if self.view_override_path:
+                path = Path(self.view_override_path)
+            else:
+                image_file = self.image_files[self.current_index]
+                path = image_file.path
+                mtime = image_file.mtime_ns
+            if mtime is None:
+                mtime = path.stat().st_mtime_ns
             key = self._key(path)
             if key is None:
                 return (0, 0)
@@ -5802,6 +5939,7 @@ class AppController(
 
     _NAV_RECORDS_MAX = 96
     _NAV_SETTLE_MS = 400
+    _MAX_RAW_DEVELOP_CHECKS = 4
     _NAV_SUMMARY_DEADLINE_MS = 1800
     # Upper bound on how long --loupe startup may throttle speculative decodes.
     # The real release is the first Ready frame; this only guarantees that a
@@ -6283,59 +6421,45 @@ class AppController(
         if not self._is_grid_view_active:
             return
 
-        folder_path = Path(path).resolve()
-        if not folder_path.is_dir():
-            log.warning("Cannot navigate to non-directory: %s", path)
-            return
+        def commit(folder_path: Path) -> Optional[bool]:
+            if not self._is_grid_view_active:
+                return None  # a photo was opened meanwhile
+            # Push current directory to history before navigating
+            if self.image_dir != folder_path:
+                self._grid_nav_history.append(self.image_dir)
+                self.ui_state.gridCanGoBackChanged.emit()
+            log.info("Grid view navigating to: %s", folder_path)
+            return self._is_outside_grid_base(folder_path)
 
-        # Push current directory to history before navigating
-        current_dir = self.image_dir.resolve()
-        if current_dir != folder_path:
-            self._grid_nav_history.append(current_dir)
-            self.ui_state.gridCanGoBackChanged.emit()
+        self._request_directory_switch(Path(path), commit)
 
-        # Check if we're navigating above the current base directory
-        # This happens when user clicks ".." at the initial launch directory
-        update_base = False
-        if self._thumbnail_model:
-            base_dir = self._thumbnail_model.base_directory
-            try:
-                folder_path.relative_to(base_dir)
-            except ValueError:
-                # folder_path is outside base_directory - we're going up
-                update_base = True
-                log.info(
-                    "Navigating above base directory: %s -> %s", base_dir, folder_path
-                )
-
-        # Use canonical directory switch
-        self._switch_to_directory(folder_path, update_base_directory=update_base)
-        log.info("Grid view navigated to: %s", folder_path)
+    def _is_outside_grid_base(self, folder_path: Path) -> bool:
+        """Whether *folder_path* is above the grid's base directory, as when
+        the user clicks ".." at the initial launch directory."""
+        if not self._thumbnail_model:
+            return False
+        return not folder_path.is_relative_to(self._thumbnail_model.base_directory)
 
     def grid_go_back(self):
         """Navigate back to the previous directory in grid view history."""
         if not self._grid_nav_history:
             return
+        prev_dir = self._grid_nav_history[-1]
 
-        # Pop the previous directory from history
-        prev_dir = self._grid_nav_history.pop()
-        self.ui_state.gridCanGoBackChanged.emit()
+        def drop_from_history() -> None:
+            if self._grid_nav_history and self._grid_nav_history[-1] == prev_dir:
+                self._grid_nav_history.pop()
+                self.ui_state.gridCanGoBackChanged.emit()
 
-        if not prev_dir.is_dir():
-            log.warning("Previous directory no longer exists: %s", prev_dir)
-            return
+        def commit(folder_path: Path) -> Optional[bool]:
+            if not self._is_grid_view_active:
+                return None
+            # Without adding to history (this is going back, not forward)
+            drop_from_history()
+            log.info("Grid view going back to: %s", folder_path)
+            return self._is_outside_grid_base(folder_path)
 
-        # Navigate without adding to history (this is going back, not forward)
-        update_base = False
-        if self._thumbnail_model:
-            base_dir = self._thumbnail_model.base_directory
-            try:
-                prev_dir.relative_to(base_dir)
-            except ValueError:
-                update_base = True
-
-        self._switch_to_directory(prev_dir, update_base_directory=update_base)
-        log.info("Grid view went back to: %s", prev_dir)
+        self._request_directory_switch(prev_dir, commit, failed=drop_from_history)
 
     def grid_open_index(self, index: int):
         """Open an image from grid view in loupe view."""
@@ -7008,7 +7132,7 @@ class AppController(
         end = max(self.stack_start_index, self.stack_end_index)
         self.stacks.append([start, end])
         self.stacks = self._merge_stack_ranges(self.stacks)
-        if not self._persist_stack_state():
+        if not self._persist_stack_state(background=True):
             return False
         log.info("Defined new stack: [%d, %d]", start, end)
         self.stack_start_index = None
@@ -7909,7 +8033,7 @@ class AppController(
                     self.stacks = failed_stacks
                     self.stack_start_index = None
                     self.stack_end_index = None
-                    stack_state_saved = self._persist_stack_state()
+                    stack_state_saved = self._persist_stack_state(background=True)
                     self._metadata_cache_index = (-1, -1)
                     self.dataChanged.emit()
                     self.ui_state.stackSummaryChanged.emit()
@@ -7920,12 +8044,12 @@ class AppController(
                     self.stacks = []
                     self.stack_start_index = None
                     self.stack_end_index = None
-                    stack_state_saved = self._persist_stack_state()
+                    stack_state_saved = self._persist_stack_state(background=True)
                     self._metadata_cache_index = (-1, -1)
                     self.dataChanged.emit()
                     self.ui_state.stackSummaryChanged.emit()
                 else:
-                    stack_state_saved = self.clear_all_stacks()
+                    stack_state_saved = self.clear_all_stacks(background=True)
                 if not stack_state_saved:
                     return False
 
@@ -7975,7 +8099,18 @@ class AppController(
         """
         log.info("Launching focus stacker with %d files.", len(files))
         unique_files = list(dict.fromkeys(files))
-        success, launch = launch_focus_stacker(unique_files)
+
+        def report_early_failure(
+            returncode: int, last_line: str, ran_seconds: float
+        ) -> None:
+            # Worker thread. A successful start only means the process exists:
+            # a stacker with a missing library dies a moment later, unseen.
+            if returncode != 0 and ran_seconds < 30:
+                self._focusStackerFailed.emit(last_line or f"exit status {returncode}")
+
+        success, launch = launch_focus_stacker(
+            unique_files, on_exit=report_early_failure
+        )
         if success and launch:
             self._track_helicon_launch(launch)
 
@@ -7990,13 +8125,19 @@ class AppController(
                         meta.stacked = True
                         meta.stacked_date = today
                         break
-            if not self._persist_sidecar():
-                # _persist_sidecar() already surfaced the error and kept the
-                # in-memory flags dirty for the next save.
-                log.warning("Focus stacker launched but stacked metadata was not saved")
+            # In the background: a failure is reported and stays dirty for retry.
+            self._queue_sidecar_write()
             self._metadata_cache_index = (-1, -1)  # Invalidate cache
 
         return success
+
+    @Slot(str)
+    def _on_focus_stacker_failed(self, reason: str) -> None:
+        self.update_status_message(
+            f"The focus stacker closed with an error: {reason[:200]}",
+            timeout=15000,
+            color="#FFD54F",
+        )
 
     def _track_helicon_launch(self, launch: FocusStackerLaunch) -> None:
         """Track a stacker child and retain any Helicon manifest until exit."""
@@ -8217,7 +8358,7 @@ class AppController(
         self.update_status_message("Restored cleared batches")
         return True
 
-    def clear_all_stacks(self):
+    def clear_all_stacks(self, *, background: bool = False):
         log.info("Clearing all defined stacks.")
         undo_data = self._snapshot_stacks_for_undo()
         if undo_data is not None:
@@ -8232,7 +8373,7 @@ class AppController(
             undo_data["delete_groups"] = delete_groups
         # Do NOT clear batches here
 
-        persisted = self._persist_stack_state(clear_all=True)
+        persisted = self._persist_stack_state(clear_all=True, background=background)
 
         self._metadata_cache_index = (-1, -1)
         self.dataChanged.emit()
@@ -8488,9 +8629,14 @@ class AppController(
             self.image_dir,
             target_directory,
         )
-        self._switch_to_directory(target_directory, update_base_directory=True)
         destination_label = "main photo" if switching_to_main else "stack input"
-        self.update_status_message(f"Switched to {destination_label} directory")
+        self._request_directory_switch(
+            target_directory,
+            lambda _folder: True,
+            opened=lambda: self.update_status_message(
+                f"Switched to {destination_label} directory"
+            ),
+        )
 
     def _dialog_start_directory(self, current_path: str) -> str:
         cleaned = current_path.strip().strip('"') if current_path else ""
@@ -8524,6 +8670,9 @@ class AppController(
             # fullscreen it, GTK hides the header bar, and nothing can be
             # selected. Qt's own dialog keeps its buttons in the window body.
             dialog.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+            # Set before any folder is shown: Qt's default provider reads the
+            # contents of files in it, ~/.git-credentials included.
+            dialog.setIconProvider(name_only_icon_provider())
             dialog.resize(900, 600)
             parent_window = QGuiApplication.focusWindow()
             if parent_window is not None:
@@ -9715,10 +9864,235 @@ class AppController(
                 )
         return saved
 
+    def _prepare_directory(
+        self,
+        folder_path: Path,
+        open_directory: Path,
+        originals_in_use: Set[Path],
+        wanted: Callable[[], bool] = lambda: True,
+    ) -> Optional[PreparedDirectory]:
+        """Read what opening *folder_path* needs. Runs on a worker thread.
+
+        Touches no controller state. Raises OSError when the folder cannot be
+        read, and returns None once it is no longer *wanted*.
+        """
+        if not wanted():
+            return None
+        target_dir = Path(folder_path).expanduser().resolve()
+        is_open = self._key(target_dir) == self._key(open_directory)
+        events = HeldCallback(self._request_watcher_refresh)
+        watcher = Watcher(target_dir, events)
+        try:
+            # Before the scan, so that no change falls between the two.
+            watcher.start()
+        except Exception:
+            log.exception(
+                "Watcher failed to start during directory switch for %s",
+                target_dir,
+            )
+        prepared = False
+        try:
+            if not is_open and wanted():
+                # Before the scan, which then lists the backups this makes.
+                editor_originals.settle(
+                    target_dir, skip=originals_in_use, wanted=wanted
+                )
+            snapshot = find_images_with_variants(target_dir) if wanted() else None
+            subfolders = None
+            if wanted():
+                try:
+                    subfolders = list_subfolders(target_dir)
+                except OSError as exc:
+                    log.warning("Could not list folders in %s: %s", target_dir, exc)
+            sidecar = None
+            if not is_open and wanted():
+                sidecar = SidecarManager(target_dir, watcher, debug=_debug_mode)
+            if not wanted():
+                return None
+            prepared = True
+            return PreparedDirectory(
+                directory=target_dir,
+                watcher=watcher,
+                watcher_events=events,
+                snapshot=snapshot,
+                sidecar=sidecar,
+                subfolders=subfolders,
+                originals_settled=not is_open,
+            )
+        finally:
+            if not prepared:
+                self._stop_unused_watcher(watcher)
+
+    @staticmethod
+    def _stop_unused_watcher(watcher: Watcher) -> None:
+        try:
+            watcher.stop()
+        except Exception:
+            log.debug("Could not stop an unused watcher", exc_info=True)
+
+    def _request_directory_switch(
+        self,
+        folder_path: Path,
+        commit: Callable[[Path], Optional[bool]],
+        *,
+        opened: Optional[Callable[[], None]] = None,
+        failed: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """Open *folder_path* once a worker has read it.
+
+        On a slow network drive that can take seconds, during which the current
+        folder stays usable. A later request replaces this one.
+
+        Args:
+            commit: Called with the resolved folder right before the switch.
+                Returns update_base_directory, or None to stay here after all.
+            opened: Called after the switch.
+            failed: Called when the folder could not be read.
+        """
+        self._directory_switch_token += 1
+        token = self._directory_switch_token
+        in_use = self._originals_undo_needs()
+        open_directory = self.image_dir
+
+        def _wanted() -> bool:
+            return token == self._directory_switch_token and not self._shutting_down
+
+        def _worker() -> None:
+            prepared, error = None, None
+            try:
+                prepared = self._prepare_directory(
+                    folder_path, open_directory, in_use, _wanted
+                )
+            except Exception as exc:
+                log.error("Could not switch to directory %s: %s", folder_path, exc)
+                error = exc
+            self._directoryPrepared.emit(
+                {
+                    "token": token,
+                    "prepared": prepared,
+                    "error": error,
+                    "commit": commit,
+                    "opened": opened,
+                    "failed": failed,
+                }
+            )
+
+        try:
+            self._directory_pools.get(drive_of(folder_path)[0]).submit(_worker)
+        except RuntimeError:  # shut down
+            return
+
+        message = f"Opening {folder_path.name or folder_path}…"
+
+        def _say_so() -> None:
+            if _wanted() and self._directory_switch_waiting == token:
+                self._directory_switch_message = message
+                self.update_status_message(message, timeout=600000)
+
+        self._directory_switch_waiting = token
+        QTimer.singleShot(300, _say_so)
+
+    @Slot(object)
+    def _on_directory_prepared(self, payload: dict) -> None:
+        """GUI-thread continuation of _request_directory_switch()."""
+        prepared = payload["prepared"]
+        if payload["token"] != self._directory_switch_token or self._shutting_down:
+            self._discard_prepared_directory(prepared)
+            return
+        if self._anonymous_dialog_depth or self._active_modal_tokens:
+            # An open dialog, such as a delete confirmation, is about the
+            # photos listed now. Switch when it has closed.
+            payload.pop("sidecar_deadline", None)
+            QTimer.singleShot(100, lambda: self._on_directory_prepared(payload))
+            return
+        if self._reload_outdated_sidecar(payload):
+            return  # comes back here when it is done
+
+        self._directory_switch_waiting = None
+        message, self._directory_switch_message = self._directory_switch_message, None
+        if message and self.ui_state.statusMessage == message:
+            self.update_status_message("")
+        if prepared is None:
+            if payload["failed"]:
+                payload["failed"]()
+            self._report_directory_not_opened(payload["error"])
+            return
+        update_base = payload["commit"](prepared.directory)
+        if update_base is None:
+            self._discard_prepared_directory(prepared)
+            return
+        self._commit_directory_switch(prepared, update_base)
+        if payload["opened"]:
+            payload["opened"]()
+
+    def _reload_outdated_sidecar(self, payload: dict) -> bool:
+        """Load a prepared sidecar again, on a worker, if it was written since.
+
+        A save or an undo of a photo there, or the last position, can still be
+        on its way through the manager from the last visit. Waits for it, but
+        not for long: on a drive that stopped answering it never finishes.
+        """
+        prepared = payload["prepared"]
+        sidecar = prepared.sidecar if prepared is not None else None
+        if sidecar is None or not sidecar.is_outdated():
+            return False
+        deadline = payload.setdefault(
+            "sidecar_deadline", time.monotonic() + _SIDECAR_WRITE_WAIT_SECONDS
+        )
+        if time.monotonic() >= deadline:
+            return False
+
+        def _worker() -> None:
+            try:
+                while (
+                    sidecar.is_written_by_another()
+                    and time.monotonic() < deadline
+                    and payload["token"] == self._directory_switch_token
+                    and not self._shutting_down
+                ):
+                    time.sleep(0.02)
+                prepared.sidecar = SidecarManager(
+                    prepared.directory, prepared.watcher, debug=_debug_mode
+                )
+            except Exception:
+                log.exception("Could not read %s again", sidecar.path)
+            self._directoryPrepared.emit(payload)
+
+        try:
+            self._directory_pools.get(drive_of(prepared.directory)[0]).submit(_worker)
+        except RuntimeError:  # shut down
+            pass
+        return True
+
+    def _discard_prepared_directory(
+        self, prepared: Optional[PreparedDirectory]
+    ) -> None:
+        if prepared is None:
+            return
+        drive = drive_of(prepared.directory)[0]
+        try:  # stopping can wait for a slow drive
+            self._directory_pools.get(drive).submit(
+                self._stop_unused_watcher, prepared.watcher
+            )
+        except RuntimeError:
+            pass  # shutting down; watcher threads are daemons
+
+    def _report_directory_not_opened(self, error: Optional[Exception]) -> None:
+        # A scan error wraps the system's, and repeats the path twice.
+        cause = getattr(error, "__cause__", None) or error
+        error = getattr(cause, "strerror", None) or error
+        self.update_status_message(
+            f"Could not open folder: {error}",
+            timeout=10000,
+            color="#FFD54F",
+        )
+
     def _switch_to_directory(
         self, folder_path: Path, update_base_directory: bool = True
     ):
-        """Canonical directory switch - used by both open_folder() and grid_navigate_to().
+        """Open a folder at once, reading it on the calling (GUI) thread.
+
+        The UI uses _request_directory_switch(), which does not block.
 
         Args:
             folder_path: The directory to switch to.
@@ -9726,32 +10100,24 @@ class AppController(
                                    (for File -> Open Folder). If False, keeps existing base
                                    (for grid navigation within current base).
         """
-        target_dir = Path(folder_path).expanduser().resolve()
-        target_watcher = Watcher(target_dir, self._request_watcher_refresh)
+        self._directory_switch_token += 1  # replaces a request still running
         try:
-            target_watcher.start()
-        except Exception:
-            log.exception(
-                "Watcher failed to start during directory switch for %s",
-                target_dir,
+            prepared = self._prepare_directory(
+                folder_path, self.image_dir, self._originals_undo_needs()
             )
-        try:
-            target_snapshot = find_images_with_variants(target_dir)
         except OSError as exc:
             # Do not commit a half-switched controller whose list still belongs
             # to the old directory.
-            try:
-                target_watcher.stop()
-            except Exception:
-                pass
-            log.error("Could not switch to directory %s: %s", target_dir, exc)
-            self.update_status_message(
-                f"Could not open folder: {exc}",
-                timeout=10000,
-                color="#FFD54F",
-            )
+            log.error("Could not switch to directory %s: %s", folder_path, exc)
+            self._report_directory_not_opened(exc)
             return False
+        return self._commit_directory_switch(prepared, update_base_directory)
 
+    def _commit_directory_switch(
+        self, prepared: PreparedDirectory, update_base_directory: bool
+    ) -> bool:
+        """Make a prepared folder the open one. GUI thread only."""
+        target_dir = prepared.directory
         self._begin_direct_image_transition("directory switched")
 
         # Flush the folder being left before its sidecar manager is replaced:
@@ -9769,12 +10135,15 @@ class AppController(
         self.image_dir = target_dir
 
         # Reinitialize directory-bound components
-        self.watcher = target_watcher
+        self.watcher = prepared.watcher
         self._pending_directory_snapshot = (
             self._key(self.image_dir),
-            target_snapshot,
+            prepared.snapshot,
         )
-        self.sidecar = SidecarManager(self.image_dir, self.watcher, debug=_debug_mode)
+        self._originals_settled_for = target_dir if prepared.originals_settled else None
+        self.sidecar = prepared.sidecar or SidecarManager(
+            target_dir, self.watcher, debug=_debug_mode
+        )
         self._adopt_saved_sort_mode()
         self.ui_state.sortModeChanged.emit()
         # Clearing stacks/batches is undone against one folder's sidecar, so
@@ -9838,7 +10207,10 @@ class AppController(
         )
         self.image_editor.clear()
 
-        # Clear thumbnail cache BEFORE refresh to avoid stale thumbs
+        # Clear thumbnail cache BEFORE refresh to avoid stale thumbs. Those still
+        # queued would hold up the new folder's.
+        if self._thumbnail_prefetcher:
+            self._thumbnail_prefetcher.cancel_all()
         if self._thumbnail_cache:
             self._thumbnail_cache.clear()
 
@@ -9859,7 +10231,13 @@ class AppController(
         self.ui_state.currentDirectoryChanged.emit()
 
         # Load the observed authoritative snapshot into both loupe and grid.
+        if self._thumbnail_model:
+            self._thumbnail_model.set_listed_subfolders(target_dir, prepared.subfolders)
         self.load(skip_thumbnail_refresh=True)
+        if self._thumbnail_model:
+            # Unused when the grid is hidden, and out of date when it is shown.
+            self._thumbnail_model.set_listed_subfolders(target_dir, None)
+        prepared.watcher_events.release()
         if not old_state_saved:
             # Its sidecar manager is gone, so nothing retries this write.
             self.update_status_message(
@@ -9888,7 +10266,7 @@ class AppController(
         """Opens a directory dialog and reloads the application with the selected folder."""
         path = self.open_directory_dialog()
         if path:
-            self._switch_to_directory(Path(path), update_base_directory=True)
+            self._request_directory_switch(Path(path), lambda _folder: True)
 
     def _preload_dataset_identity(
         self,
@@ -12493,6 +12871,18 @@ class AppController(
             wait=False,
         )
         self._safe_shutdown_executor(
+            getattr(self, "_raw_develop_pools", None),
+            "RAW develop check",
+            wait=False,
+        )
+        self._safe_shutdown_executor(
+            getattr(self, "_directory_pools", None),
+            "open folder",
+            wait=False,
+        )
+        if getattr(self, "_thumbnail_model", None):
+            self._thumbnail_model.shutdown()
+        self._safe_shutdown_executor(
             getattr(self, "_stack_paint_executor", None),
             "stack paint",
             wait=False,
@@ -14264,7 +14654,10 @@ class AppController(
                     # No camera JPG to fit the look to (or it is cropped): fit
                     # it to RawTherapee's own match of the embedded preview.
                     reference_profile = raw_scene.write_profile(
-                        raw_scene.REFERENCE_PROFILE, scene_path.parent
+                        raw_scene.with_camera_lens(
+                            raw_scene.REFERENCE_PROFILE, raw_path
+                        ),
+                        scene_path.parent,
                     )
                     profiles.append(reference_profile)
                     ref_cmd = [
@@ -20155,7 +20548,20 @@ def _make_sigint_close_handler(app, window_holder):
     QML has loaded. Until then there is nothing to veto and nothing to save,
     so an early Ctrl-C still terminates immediately instead of being
     swallowed.
+
+    The handler interrupts whatever Python code the main thread is in, such as
+    a property QML is reading or a resize Qt is halfway through, so it only
+    posts the close, which the event loop then runs without holding the GIL.
+    Closing on the spot could deadlock with the render thread (close() waits
+    for it, and it waits for the GIL to report a frame) or destroy the window
+    under the interrupted Qt call.
     """
+
+    def _post(target, slot: str) -> None:
+        if not QMetaObject.invokeMethod(
+            target, slot, Qt.ConnectionType.QueuedConnection
+        ):
+            raise RuntimeError(f"could not post {slot}()")
 
     def _handle_sigint(*_args):
         window = window_holder[0] if window_holder else None
@@ -20163,11 +20569,11 @@ def _make_sigint_close_handler(app, window_holder):
             try:
                 # Runs onClosing -> prepare_for_app_close(); a rejected close
                 # leaves the app running, exactly like clicking the X.
-                window.close()
+                _post(window, "close")
                 return
             except Exception:
                 log.exception("SIGINT: window close failed; quitting directly")
-        app.quit()
+        _post(app, "quit")
 
     return _handle_sigint
 
@@ -20418,9 +20824,10 @@ def main(
             )
             # This is the same pre-controller boundary as the recovery/debug
             # prompts above; there are no FastStack shortcuts to gate yet.
-            selected_dir = QFileDialog.getExistingDirectory(
-                None, "Select Image Directory"
-            )
+            dialog = AppController._make_file_dialog(QFileDialog.FileMode.Directory)
+            dialog.setOption(QFileDialog.Option.ShowDirsOnly, True)
+            dialog.setWindowTitle("Select Image Directory")
+            selected_dir = dialog.selectedFiles()[0] if dialog.exec() else ""
             if not selected_dir:
                 log.error("No image directory selected. Exiting.")
                 sys.exit(1)

@@ -150,6 +150,38 @@ class ImageDirectoryEventHandler(FileSystemEventHandler):
         self.callback(event.src_path)
 
 
+class HeldCallback:
+    """Keeps a watcher's events until release(), then passes them on.
+
+    A folder is watched before it is scanned, and becomes the open folder only
+    later. Its events must reach the controller after that, or they would be
+    spent on the folder still open.
+    """
+
+    _MAX_HELD = 1000  # beyond that: "something changed" (None)
+
+    def __init__(self, callback):
+        self._callback = callback
+        self._held: Optional[dict] = {}  # path -> None, in order of arrival
+        self._lock = threading.Lock()
+
+    def __call__(self, path=None) -> None:
+        with self._lock:
+            if self._held is not None:
+                if len(self._held) >= self._MAX_HELD and path not in self._held:
+                    self._held = {None: None}
+                elif None not in self._held:
+                    self._held[path] = None
+                return
+        self._callback(path)
+
+    def release(self) -> None:
+        with self._lock:
+            held, self._held = self._held or {}, None
+        for path in held:
+            self._callback(path)
+
+
 class Watcher:
     """Manages the filesystem observer."""
 
@@ -170,12 +202,14 @@ class Watcher:
         the half-built Observer is torn down, and ``self.observer`` is left
         None so ``is_alive()`` never claims a healthy observer.
         """
+        if self.observer and self.observer.is_alive():
+            if all(emitter.is_alive() for emitter in self.observer.emitters):
+                return True  # Already running
+            self.stop()  # It outlives its watch when the folder is deleted.
+
         if not self.directory.is_dir():
             log.warning(f"Cannot watch non-existent directory: {self.directory}")
             return False
-
-        if self.observer and self.observer.is_alive():
-            return True  # Already running
 
         # Create a new observer instance every time, as it cannot be restarted.
         # Construction is inside the try too: selecting a backend can already

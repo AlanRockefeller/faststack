@@ -24,10 +24,15 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 
 from faststack import wayland_drag
 
 log = logging.getLogger(__name__)
+
+# Called on a worker thread with (exit status, last output line or "", seconds the
+# process ran).
+ExitCallback = Callable[[int, str, float], None]
 
 # Lines relayed from external tools. setup_logging() pins this logger at INFO
 # so they show by default: they stand in for what the tool used to write
@@ -184,8 +189,11 @@ class ToolOutputRelay:
     read for a short grace period only.
     """
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, on_exit: ExitCallback | None = None):
         self.name = name
+        self._on_exit = on_exit
+        self._last_line = ""
+        self._started_at = 0.0
         fd, path = tempfile.mkstemp(prefix="faststack-tool-", suffix=".log")
         self._write_fd: int | None = fd
         self._path: str | None = path
@@ -213,6 +221,7 @@ class ToolOutputRelay:
 
     def start(self, process: subprocess.Popen) -> None:
         """Begin tailing once ``process`` owns its own copy of the write handle."""
+        self._started_at = time.monotonic()
         self._close_write_end()
         threading.Thread(
             target=self._tail,
@@ -233,6 +242,8 @@ class ToolOutputRelay:
         pending = b""
         delay = _RELAY_POLL_ACTIVE
         returncode = None
+        exited_at = 0.0
+        exit_reported = False
         linger_until: float | None = None
         try:
             while True:
@@ -247,23 +258,41 @@ class ToolOutputRelay:
                 if linger_until is None:
                     returncode = process.poll()
                     if returncode is not None:
-                        linger_until = time.monotonic() + _RELAY_LINGER
+                        exited_at = time.monotonic()
+                        linger_until = exited_at + _RELAY_LINGER
                 elif time.monotonic() >= linger_until:
                     break
+                elif (
+                    not exit_reported and time.monotonic() >= exited_at + _RELAY_LINGER
+                ):
+                    # A helper left behind goes on printing, maybe for hours.
+                    exit_reported = True
+                    self._report_exit(returncode, exited_at, pending)
                 time.sleep(delay)
             chunk = self._read_available()
             if chunk:
                 pending = self._emit_lines(pending + chunk)
             if pending.strip():
                 self._emit(pending)
-            if isinstance(returncode, int):
-                level = logging.WARNING if returncode != 0 else logging.INFO
-                tool_log.log(level, "[%s] exited with status %s", self.name, returncode)
+            if not exit_reported:
+                self._report_exit(returncode, exited_at)
         except Exception:
             log.debug("Output relay for %s stopped", self.name, exc_info=True)
         finally:
             self._close_reader()
             self._unlink()
+
+    def _report_exit(
+        self, returncode, exited_at: float, unfinished_line: bytes = b""
+    ) -> None:
+        if not isinstance(returncode, int):
+            return
+        level = logging.WARNING if returncode != 0 else logging.INFO
+        tool_log.log(level, "[%s] exited with status %s", self.name, returncode)
+        if self._on_exit is not None:
+            last_line = unfinished_line.decode("utf-8", "replace").strip()
+            last_line = last_line or self._last_line
+            self._on_exit(returncode, last_line, exited_at - self._started_at)
 
     def _read_available(self) -> bytes:
         reader = self._reader
@@ -292,6 +321,7 @@ class ToolOutputRelay:
     def _emit(self, raw: bytes) -> None:
         text = raw.decode("utf-8", "replace").rstrip()
         if text:
+            self._last_line = text.strip()
             tool_log.info("[%s] %s", self.name, text)
 
     def _close_write_end(self) -> None:
@@ -319,7 +349,9 @@ class ToolOutputRelay:
                 pass
 
 
-def launch_with_relayed_output(args, *, name: str, **popen_kwargs) -> subprocess.Popen:
+def launch_with_relayed_output(
+    args, *, name: str, on_exit: ExitCallback | None = None, **popen_kwargs
+) -> subprocess.Popen:
     """Start ``args`` with its stdout/stderr relayed to the log as ``[name]`` lines.
 
     Replaces ``subprocess.Popen(args, shell=False, **child_popen_kwargs())``
@@ -327,9 +359,11 @@ def launch_with_relayed_output(args, *, name: str, **popen_kwargs) -> subprocess
     child and logs its exit status. ``popen_kwargs`` may carry ``cwd``,
     ``stdin``, ``close_fds``, ``creationflags`` and the like, but not
     ``stdout``, ``stderr``, ``env`` or ``shell``. The shell is never used.
+    ``on_exit(returncode, last output line, seconds it ran)`` runs on a worker
+    thread once the child has exited.
     """
     try:
-        relay = ToolOutputRelay(name)
+        relay = ToolOutputRelay(name, on_exit)
     except OSError as exc:
         # No usable temp file: the tool matters more than the prefix.
         log.warning(
@@ -340,7 +374,7 @@ def launch_with_relayed_output(args, *, name: str, **popen_kwargs) -> subprocess
         process = subprocess.Popen(
             args, shell=False, **child_popen_kwargs(), **popen_kwargs
         )
-        reap_in_background(process, name)
+        reap_in_background(process, name, on_exit)
         return process
     try:
         process = subprocess.Popen(
@@ -353,7 +387,9 @@ def launch_with_relayed_output(args, *, name: str, **popen_kwargs) -> subprocess
     return process
 
 
-def reap_in_background(process: subprocess.Popen, name: str) -> None:
+def reap_in_background(
+    process: subprocess.Popen, name: str, on_exit: ExitCallback | None = None
+) -> None:
     """Wait for ``process`` on a daemon thread so it never lingers as a zombie.
 
     For children started without an output relay (the relay reaps its own
@@ -363,9 +399,13 @@ def reap_in_background(process: subprocess.Popen, name: str) -> None:
     up in the console log.
     """
 
+    started_at = time.monotonic()
+
     def _wait() -> None:
         returncode = process.wait()
         if returncode != 0:
             log.warning("%s exited with status %s", name, returncode)
+        if on_exit is not None:
+            on_exit(returncode, "", time.monotonic() - started_at)
 
     threading.Thread(target=_wait, name=f"reap-{name}", daemon=True).start()

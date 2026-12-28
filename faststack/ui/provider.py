@@ -1284,7 +1284,7 @@ class UIState(QObject):
         idx = self.app_controller.current_index
         if not files or not (0 <= idx < len(files)):
             return False
-        return self.app_controller.is_valid_raw_scene(files[idx])
+        return self.app_controller.raw_develop_known(files[idx])
 
     @Slot()
     def enableRawEditing(self):

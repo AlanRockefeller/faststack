@@ -616,6 +616,17 @@ def _file_identity(path: Path) -> object:
     return os.path.normcase(os.path.abspath(str(path)))
 
 
+# How many writes of each sidecar this process has (started, finished); a queued
+# one counts as started. A manager can be loaded on a worker while another one
+# still saves to the same file: these say so without asking the disk.
+_write_counts: dict[str, tuple[int, int]] = {}
+_write_counts_lock = threading.Lock()
+
+
+def _write_count_key(directory: Path) -> str:
+    return os.path.normcase(os.path.abspath(directory))
+
+
 class SidecarManager:
     def __init__(self, directory: Path, watcher, debug: bool = False):
         self.directory = directory
@@ -662,6 +673,9 @@ class SidecarManager:
         self._dirty = False
         self._last_save_error: Optional[str] = None
         self._recovery_backup_notice: Optional[Path] = None
+        self._write_count_key = _write_count_key(directory)
+        self._own_writes = (0, 0)
+        self._others_at_load = self._writes_by_others()
         self.data = self.load()
         # Three-way merge base: the disk state this process last incorporated.
         self._baseline_payload = _sidecar_to_json(self.data)
@@ -705,6 +719,44 @@ class SidecarManager:
     def start_watcher(self):
         if self.watcher:
             self.watcher.start()
+
+    def _count_write(self, started: int = 0, finished: int = 0) -> None:
+        with _write_counts_lock:
+            before = _write_counts.get(self._write_count_key, (0, 0))
+            _write_counts[self._write_count_key] = (
+                before[0] + started,
+                before[1] + finished,
+            )
+            self._own_writes = (
+                self._own_writes[0] + started,
+                self._own_writes[1] + finished,
+            )
+
+    def _writes_by_others(self) -> tuple[int, int]:
+        """(started, finished) through this process's other managers."""
+        with _write_counts_lock:
+            started, finished = _write_counts.get(self._write_count_key, (0, 0))
+            return started - self._own_writes[0], finished - self._own_writes[1]
+
+    def is_written_by_another(self) -> bool:
+        started, finished = self._writes_by_others()
+        return started != finished
+
+    def is_outdated(self) -> bool:
+        """Whether another manager in this process has written the file since
+        this one loaded it, or is about to. Does not ask the disk."""
+        return (
+            self.is_written_by_another()
+            or self._writes_by_others() != self._others_at_load
+        )
+
+    def _write_file(self, payload: dict) -> None:
+        text = _sidecar_file_text(payload)
+        self._count_write(started=1)
+        try:
+            atomic_write_text(self.path, text)
+        finally:
+            self._count_write(finished=1)
 
     def _disk_stamp(self) -> Optional[tuple[int, int, int]]:
         """Return a cheap identity for the on-disk sidecar, or None if absent.
@@ -910,7 +962,7 @@ class SidecarManager:
                         # up. Both mean there is nothing to merge, so write our
                         # state straight out. This keeps a legacy or corrupt
                         # file from making every save a no-op.
-                        atomic_write_text(self.path, _sidecar_file_text(ours))
+                        self._write_file(ours)
                         self._baseline_payload = ours
                         self._baseline_stamp = self._disk_stamp()
                         self._dirty = False
@@ -923,7 +975,7 @@ class SidecarManager:
                         ours,
                         theirs,
                     )
-                    atomic_write_text(self.path, _sidecar_file_text(merged))
+                    self._write_file(merged)
                     self._baseline_stamp = self._disk_stamp()
 
                 # Incorporate changes from other processes into this manager so
@@ -1268,6 +1320,7 @@ class SidecarManager:
             seq = self._latest_save_seq
             payload = _sidecar_to_json(self.data)
             self._dirty = True
+        self._count_write(started=1)
         return seq, payload
 
     def write_prepared(self, seq: int, ours: dict) -> str:
@@ -1285,6 +1338,12 @@ class SidecarManager:
         - ``"failed"``: I/O error (recorded in ``last_save_error``); the
           caller should retry with ``save()``, which reports it.
         """
+        try:
+            return self._write_prepared(seq, ours)
+        finally:
+            self._count_write(finished=1)
+
+    def _write_prepared(self, seq: int, ours: dict) -> str:
         with self._save_lock:
             with self._state_lock:
                 if seq != self._latest_save_seq:
@@ -1307,7 +1366,7 @@ class SidecarManager:
                 with _sidecar_write_lock(self._write_lock_path):
                     if not self._disk_matches_baseline():
                         return "conflict"
-                    atomic_write_text(self.path, _sidecar_file_text(ours))
+                    self._write_file(ours)
                     self._baseline_payload = ours
                     self._baseline_stamp = self._disk_stamp()
             except (OSError, TypeError, ValueError) as e:

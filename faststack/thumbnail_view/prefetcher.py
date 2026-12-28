@@ -7,6 +7,7 @@ import time
 from collections import OrderedDict
 from concurrent.futures import Future
 from contextlib import nullcontext
+from io import BytesIO
 from pathlib import Path
 from threading import Lock
 from typing import Callable, Dict, Iterable, Optional, Tuple
@@ -15,15 +16,21 @@ import numpy as np
 from PIL import Image
 
 import faststack.util.thumb_debug as thumb_debug
+from faststack.imaging.camera_preview import read_camera_preview
 from faststack.imaging.jpeg import _decode_with_retry
 from faststack.imaging.orientation import apply_orientation_to_np, get_exif_orientation
 from faststack.imaging.turbo import TJPF_RGB, create_turbojpeg
+from faststack.io.network_fs import network_drive
 from faststack.io.utils import compute_path_hash, normalize_path_key
-from faststack.util.executors import create_priority_executor
+from faststack.util.executors import DrivePools, create_priority_executor
 
 log = logging.getLogger(__name__)
 
 DEFAULT_THUMBNAIL_CACHE_BYTES = 768 * 1024 * 1024
+
+# Thumbnails read at once from one network drive. More of them fill the
+# connection, and every other file lookup then waits behind their data.
+_NETWORK_READS = 2
 
 # Optional Qt dispatch so callbacks always run on Qt thread when available
 try:
@@ -119,6 +126,12 @@ class ThumbnailPrefetcher:
         self._stop_event = threading.Event()
         self._executor = create_priority_executor(
             max_workers=max_workers, thread_name_prefix="thumb"
+        )
+
+        self._network_pools = DrivePools(
+            lambda: create_priority_executor(
+                max_workers=_NETWORK_READS, thread_name_prefix="thumb-net"
+            )
         )
 
         # Track in-flight jobs to avoid duplicates
@@ -219,7 +232,9 @@ class ThumbnailPrefetcher:
                         future = self._futures.get(job_key)
                         priority_bumped = (
                             future is not None
-                            and self._executor.bump_priority(future, priority)
+                            and self._executor_for(network_drive(path)).bump_priority(
+                                future, priority
+                            )
                         )
                         if timer:
                             thumb_debug.log_trace(
@@ -257,13 +272,15 @@ class ThumbnailPrefetcher:
         try:
             self._submit_count += 1
 
-            future = self._executor.submit(
+            drive = network_drive(path)
+            future = self._executor_for(drive).submit(
                 self._decode_worker,
                 path,
                 path_hash,
                 mtime_ns,
                 size,
                 timer,
+                drive is not None,
                 priority=priority,
             )
 
@@ -295,6 +312,9 @@ class ThumbnailPrefetcher:
                 thumb_debug.gauge("inflight", len(self._inflight))
             return False
 
+    def _executor_for(self, drive: Optional[str]):
+        return self._executor if drive is None else self._network_pools.get(drive)
+
     def prefetch_batch(self, entries: list, margin: int = 2):
         """Prefetch thumbnails for a batch of entries.
 
@@ -317,8 +337,11 @@ class ThumbnailPrefetcher:
         mtime_ns: int,
         size: int,
         timer: Optional["thumb_debug.ThumbTimer"] = None,
+        on_network: bool = False,
     ) -> Optional["QImage"]:
         """Worker function to decode a thumbnail.
+
+        *on_network* prefers the camera's own preview over the whole file.
 
         Returns a cache-ready QImage or None on error.
         """
@@ -334,7 +357,18 @@ class ThumbnailPrefetcher:
 
         try:
             # Read and decode
-            rgb_array = self._decode_image(path, size, timer=timer)
+            preview = None
+            if on_network and path.suffix.lower() in (".jpg", ".jpeg", ".jpe"):
+                with timer.stage("io") if timer else nullcontext():
+                    preview = read_camera_preview(path, size)
+            rgb_array = self._decode_image(
+                path, size, timer=timer, jpeg_data=preview.jpeg if preview else None
+            )
+            if rgb_array is None and preview is not None:
+                if (timer and timer.cancelled) or self._stop_event.is_set():
+                    return None
+                preview = None  # damaged; the photo itself may be fine
+                rgb_array = self._decode_image(path, size, timer=timer)
 
             if rgb_array is None:
                 return None
@@ -349,7 +383,9 @@ class ThumbnailPrefetcher:
 
             # Get EXIF orientation and apply (single point of orientation)
             with timer.stage("orientation") if timer else nullcontext():
-                orientation = get_exif_orientation(path)
+                orientation = (
+                    preview.orientation if preview else get_exif_orientation(path)
+                )
                 rgb_array = apply_orientation_to_np(rgb_array, orientation)
 
             # Check cancellation again
@@ -380,20 +416,23 @@ class ThumbnailPrefetcher:
         path: Path,
         target_size: int,
         timer: Optional["thumb_debug.ThumbTimer"] = None,
+        jpeg_data: Optional[bytes] = None,
     ) -> Optional[np.ndarray]:
         """Decode image to numpy array at target size.
 
-        Uses TurboJPEG if available for faster decoding.
+        Uses TurboJPEG if available for faster decoding. *jpeg_data* is a
+        smaller stand-in for the file, already read.
         Returns RGB uint8 array.
         """
         suffix = path.suffix.lower()
 
         # Try TurboJPEG for JPEG files
-        if HAS_TURBOJPEG and suffix in (".jpg", ".jpeg"):
+        if HAS_TURBOJPEG and (jpeg_data or suffix in (".jpg", ".jpeg")):
             try:
-                with timer.stage("io") if timer else nullcontext():
-                    with open(path, "rb") as f:
-                        jpeg_data = f.read()
+                if jpeg_data is None:
+                    with timer.stage("io") if timer else nullcontext():
+                        with open(path, "rb") as f:
+                            jpeg_data = f.read()
 
                 with timer.stage("decode") if timer else nullcontext():
                     # Get dimensions first
@@ -444,7 +483,7 @@ class ThumbnailPrefetcher:
         # Fallback to PIL
         try:
             with timer.stage("decode") if timer else nullcontext():
-                with Image.open(path) as pil_img:
+                with Image.open(BytesIO(jpeg_data) if jpeg_data else path) as pil_img:
                     # Convert to RGB if needed
                     if pil_img.mode != "RGB":
                         pil_img = pil_img.convert("RGB")
@@ -577,6 +616,7 @@ class ThumbnailPrefetcher:
         self.cancel_all()
         # cancel_futures=True cancels queued tasks immediately (Py3.9+)
         self._executor.shutdown(wait=False, cancel_futures=True)
+        self._network_pools.shutdown(wait=False, cancel_futures=True)
         log.info("ThumbnailPrefetcher shutdown")
 
 
