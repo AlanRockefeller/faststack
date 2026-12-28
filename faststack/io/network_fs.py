@@ -1,4 +1,4 @@
-"""Tell whether a path is on a network drive, without asking that drive."""
+"""Tell which network drive a path is on, without asking that drive."""
 
 import logging
 import os
@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import List, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 log = logging.getLogger(__name__)
 
@@ -74,29 +74,31 @@ def _current_mounts() -> List[Tuple[str, bool]]:
         return _mounts
 
 
-def is_network_path(path: Union[str, Path]) -> bool:
-    """True when *path* is on a known network drive.
+def network_drive(path: Union[str, Path]) -> Optional[str]:
+    """The mount point or share of the network drive *path* is on, or None.
 
-    Works on Linux and Windows; elsewhere, and when in doubt, False. Symbolic
+    Works on Linux and Windows; elsewhere, and when in doubt, None. Symbolic
     links are not followed, because that would ask the drive.
     """
     text = os.path.abspath(str(path))
     if sys.platform == "win32":
-        if text.casefold().startswith("\\\\?\\unc\\"):
-            return True
-        if text.startswith("\\\\"):
-            return not text.startswith(("\\\\?\\", "\\\\.\\"))
+        root = os.path.splitdrive(text)[0].casefold() + "\\"
+        if root.startswith("\\\\?\\unc\\"):
+            return root
+        if root.startswith("\\\\"):
+            return None if root.startswith(("\\\\?\\", "\\\\.\\")) else root
         try:
             import ctypes
 
             drive_remote = 4
-            root = os.path.splitdrive(text)[0] + "\\"
-            return ctypes.windll.kernel32.GetDriveTypeW(root) == drive_remote
+            if ctypes.windll.kernel32.GetDriveTypeW(root) == drive_remote:
+                return root
         except (AttributeError, OSError):
-            return False
+            pass
+        return None
     if not sys.platform.startswith("linux"):
-        return False
+        return None
     for point, is_network in _current_mounts():
         if text == point or text.startswith(point.rstrip("/") + "/"):
-            return is_network
-    return False
+            return point if is_network else None
+    return None

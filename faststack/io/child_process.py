@@ -267,7 +267,7 @@ class ToolOutputRelay:
                 ):
                     # A helper left behind goes on printing, maybe for hours.
                     exit_reported = True
-                    self._report_exit(returncode, exited_at)
+                    self._report_exit(returncode, exited_at, pending)
                 time.sleep(delay)
             chunk = self._read_available()
             if chunk:
@@ -282,13 +282,17 @@ class ToolOutputRelay:
             self._close_reader()
             self._unlink()
 
-    def _report_exit(self, returncode, exited_at: float) -> None:
+    def _report_exit(
+        self, returncode, exited_at: float, unfinished_line: bytes = b""
+    ) -> None:
         if not isinstance(returncode, int):
             return
         level = logging.WARNING if returncode != 0 else logging.INFO
         tool_log.log(level, "[%s] exited with status %s", self.name, returncode)
         if self._on_exit is not None:
-            self._on_exit(returncode, self._last_line, exited_at - self._started_at)
+            last_line = unfinished_line.decode("utf-8", "replace").strip()
+            last_line = last_line or self._last_line
+            self._on_exit(returncode, last_line, exited_at - self._started_at)
 
     def _read_available(self) -> bytes:
         reader = self._reader

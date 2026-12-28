@@ -158,22 +158,27 @@ class HeldCallback:
     spent on the folder still open.
     """
 
+    _MAX_HELD = 1000  # beyond that: "something changed" (None)
+
     def __init__(self, callback):
         self._callback = callback
-        self._held: Optional[list] = []
+        self._held: Optional[dict] = {}  # path -> None, in order of arrival
         self._lock = threading.Lock()
 
     def __call__(self, path=None) -> None:
         with self._lock:
             if self._held is not None:
-                self._held.append(path)
+                if len(self._held) >= self._MAX_HELD and path not in self._held:
+                    self._held = {None: None}
+                elif None not in self._held:
+                    self._held[path] = None
                 return
         self._callback(path)
 
     def release(self) -> None:
         with self._lock:
-            held, self._held = self._held or [], None
-        for path in dict.fromkeys(held):
+            held, self._held = self._held or {}, None
+        for path in held:
             self._callback(path)
 
 

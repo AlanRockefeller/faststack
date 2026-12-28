@@ -105,6 +105,12 @@ def read_camera_preview(path: Path, min_size: int) -> Optional[CameraPreview]:
         ):
             return None
         return CameraPreview(jpeg, exif.get(274, 1))
-    except (OSError, ValueError, struct.error, SyntaxError) as e:
+    except (
+        OSError,
+        ValueError,
+        struct.error,
+        SyntaxError,
+        Image.DecompressionBombError,
+    ) as e:
         log.debug("No camera preview in %s: %s", path, e)
         return None

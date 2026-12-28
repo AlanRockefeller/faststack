@@ -20,7 +20,7 @@ from faststack.imaging.camera_preview import read_camera_preview
 from faststack.imaging.jpeg import _decode_with_retry
 from faststack.imaging.orientation import apply_orientation_to_np, get_exif_orientation
 from faststack.imaging.turbo import TJPF_RGB, create_turbojpeg
-from faststack.io.network_fs import is_network_path
+from faststack.io.network_fs import network_drive
 from faststack.io.utils import compute_path_hash, normalize_path_key
 from faststack.util.executors import create_priority_executor
 
@@ -28,7 +28,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_THUMBNAIL_CACHE_BYTES = 768 * 1024 * 1024
 
-# Thumbnails read at once from a network drive. More of them fill the
+# Thumbnails read at once from one network drive. More of them fill the
 # connection, and every other file lookup then waits behind their data.
 _NETWORK_READS = 2
 
@@ -128,7 +128,10 @@ class ThumbnailPrefetcher:
             max_workers=max_workers, thread_name_prefix="thumb"
         )
 
-        self._network_slots = threading.BoundedSemaphore(_NETWORK_READS)
+        # One set per drive: a read cannot be interrupted, so on a drive that
+        # stopped answering it keeps its slot.
+        self._network_slots: Dict[str, threading.BoundedSemaphore] = {}
+        self._network_slots_lock = Lock()
 
         # Track in-flight jobs to avoid duplicates
         # Key: (size, path_hash, mtime_ns, source_identity)
@@ -328,9 +331,14 @@ class ThumbnailPrefetcher:
         timer: Optional["thumb_debug.ThumbTimer"] = None,
     ) -> Optional["QImage"]:
         """Decode a thumbnail, taking turns when the photo is on a network drive."""
-        if not is_network_path(path):
+        drive = network_drive(path)
+        if drive is None:
             return self._decode_thumbnail(path, path_hash, mtime_ns, size, timer)
-        while not self._network_slots.acquire(timeout=0.2):
+        with self._network_slots_lock:
+            slots = self._network_slots.setdefault(
+                drive, threading.BoundedSemaphore(_NETWORK_READS)
+            )
+        while not slots.acquire(timeout=0.2):
             if (timer and timer.cancelled) or self._stop_event.is_set():
                 return None
         try:
@@ -340,7 +348,7 @@ class ThumbnailPrefetcher:
                 path, path_hash, mtime_ns, size, timer, on_network=True
             )
         finally:
-            self._network_slots.release()
+            slots.release()
 
     def _decode_thumbnail(
         self,
@@ -376,6 +384,8 @@ class ThumbnailPrefetcher:
                 path, size, timer=timer, jpeg_data=preview.jpeg if preview else None
             )
             if rgb_array is None and preview is not None:
+                if (timer and timer.cancelled) or self._stop_event.is_set():
+                    return None
                 preview = None  # damaged; the photo itself may be fine
                 rgb_array = self._decode_image(path, size, timer=timer)
 

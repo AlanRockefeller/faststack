@@ -106,7 +106,7 @@ from faststack.io.variants import (
     get_group_key_for_path,
     norm_path,
 )
-from faststack.io.sidecar import SidecarManager
+from faststack.io.sidecar import SidecarManager, own_write_count
 from faststack.io.session import SessionRegistry, respawn_for_directory
 from faststack.io.watcher import HeldCallback, Watcher
 from faststack.io.helicon import (
@@ -382,6 +382,7 @@ class PreparedDirectory:
     snapshot: tuple
     # None for the folder already open: its sidecar has to be saved first.
     sidecar: Optional[SidecarManager]
+    sidecar_write_count: int  # own_write_count() before it was loaded
     subfolders: Optional[List[Tuple[Path, str]]]
     originals_settled: bool
 
@@ -9889,6 +9890,7 @@ class AppController(
                 except OSError as exc:
                     log.warning("Could not list folders in %s: %s", target_dir, exc)
             sidecar = None
+            sidecar_write_count = own_write_count(target_dir)
             if not is_open and wanted():
                 sidecar = SidecarManager(target_dir, watcher, debug=_debug_mode)
             if not wanted():
@@ -9900,6 +9902,7 @@ class AppController(
                 watcher_events=events,
                 snapshot=snapshot,
                 sidecar=sidecar,
+                sidecar_write_count=sidecar_write_count,
                 subfolders=subfolders,
                 originals_settled=not is_open,
             )
@@ -10080,9 +10083,15 @@ class AppController(
             prepared.snapshot,
         )
         self._originals_settled_for = target_dir if prepared.originals_settled else None
-        self.sidecar = prepared.sidecar or SidecarManager(
-            self.image_dir, self.watcher, debug=_debug_mode
-        )
+        sidecar = prepared.sidecar
+        if (
+            sidecar is None
+            or own_write_count(target_dir) != prepared.sidecar_write_count
+        ):
+            # Not read yet, or written since: a save or an undo of a photo there
+            # finished meanwhile, through the manager from the last visit.
+            sidecar = SidecarManager(target_dir, self.watcher, debug=_debug_mode)
+        self.sidecar = sidecar
         self._adopt_saved_sort_mode()
         self.ui_state.sortModeChanged.emit()
         # Clearing stacks/batches is undone against one folder's sidecar, so

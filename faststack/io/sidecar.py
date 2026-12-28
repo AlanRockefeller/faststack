@@ -616,6 +616,23 @@ def _file_identity(path: Path) -> object:
     return os.path.normcase(os.path.abspath(str(path)))
 
 
+# How often this process has written each sidecar. A manager can be loaded on a
+# worker while another one still saves to the same file: a count that moved since
+# says so without asking the disk.
+_write_counts: dict[str, int] = {}
+_write_counts_lock = threading.Lock()
+
+
+def _write_count_key(directory: Path) -> str:
+    return os.path.normcase(os.path.abspath(directory))
+
+
+def own_write_count(directory: Path) -> int:
+    """How many times this process has written *directory*'s sidecar."""
+    with _write_counts_lock:
+        return _write_counts.get(_write_count_key(directory), 0)
+
+
 class SidecarManager:
     def __init__(self, directory: Path, watcher, debug: bool = False):
         self.directory = directory
@@ -705,6 +722,12 @@ class SidecarManager:
     def start_watcher(self):
         if self.watcher:
             self.watcher.start()
+
+    def _write_file(self, payload: dict) -> None:
+        atomic_write_text(self.path, _sidecar_file_text(payload))
+        key = _write_count_key(self.directory)
+        with _write_counts_lock:
+            _write_counts[key] = _write_counts.get(key, 0) + 1
 
     def _disk_stamp(self) -> Optional[tuple[int, int, int]]:
         """Return a cheap identity for the on-disk sidecar, or None if absent.
@@ -910,7 +933,7 @@ class SidecarManager:
                         # up. Both mean there is nothing to merge, so write our
                         # state straight out. This keeps a legacy or corrupt
                         # file from making every save a no-op.
-                        atomic_write_text(self.path, _sidecar_file_text(ours))
+                        self._write_file(ours)
                         self._baseline_payload = ours
                         self._baseline_stamp = self._disk_stamp()
                         self._dirty = False
@@ -923,7 +946,7 @@ class SidecarManager:
                         ours,
                         theirs,
                     )
-                    atomic_write_text(self.path, _sidecar_file_text(merged))
+                    self._write_file(merged)
                     self._baseline_stamp = self._disk_stamp()
 
                 # Incorporate changes from other processes into this manager so
@@ -1307,7 +1330,7 @@ class SidecarManager:
                 with _sidecar_write_lock(self._write_lock_path):
                     if not self._disk_matches_baseline():
                         return "conflict"
-                    atomic_write_text(self.path, _sidecar_file_text(ours))
+                    self._write_file(ours)
                     self._baseline_payload = ours
                     self._baseline_stamp = self._disk_stamp()
             except (OSError, TypeError, ValueError) as e:
