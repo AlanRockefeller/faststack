@@ -627,32 +627,6 @@ def _write_count_key(directory: Path) -> str:
     return os.path.normcase(os.path.abspath(directory))
 
 
-def _count_write(directory: Path, started: int = 0, finished: int = 0) -> None:
-    key = _write_count_key(directory)
-    with _write_counts_lock:
-        before = _write_counts.get(key, (0, 0))
-        _write_counts[key] = (before[0] + started, before[1] + finished)
-
-
-def own_writes(directory: Path) -> tuple[int, int]:
-    """This process's writes of *directory*'s sidecar: (started, finished)."""
-    with _write_counts_lock:
-        return _write_counts.get(_write_count_key(directory), (0, 0))
-
-
-def is_being_written(directory: Path) -> bool:
-    started, finished = own_writes(directory)
-    return started != finished
-
-
-def written_since(directory: Path, before: tuple[int, int]) -> bool:
-    """Whether the sidecar may differ from one loaded after *before* was read.
-
-    True during a write as well: the new file is in place before it finishes.
-    """
-    return is_being_written(directory) or own_writes(directory) != before
-
-
 class SidecarManager:
     def __init__(self, directory: Path, watcher, debug: bool = False):
         self.directory = directory
@@ -699,6 +673,9 @@ class SidecarManager:
         self._dirty = False
         self._last_save_error: Optional[str] = None
         self._recovery_backup_notice: Optional[Path] = None
+        self._write_count_key = _write_count_key(directory)
+        self._own_writes = (0, 0)
+        self._others_at_load = self._writes_by_others()
         self.data = self.load()
         # Three-way merge base: the disk state this process last incorporated.
         self._baseline_payload = _sidecar_to_json(self.data)
@@ -743,13 +720,43 @@ class SidecarManager:
         if self.watcher:
             self.watcher.start()
 
+    def _count_write(self, started: int = 0, finished: int = 0) -> None:
+        with _write_counts_lock:
+            before = _write_counts.get(self._write_count_key, (0, 0))
+            _write_counts[self._write_count_key] = (
+                before[0] + started,
+                before[1] + finished,
+            )
+            self._own_writes = (
+                self._own_writes[0] + started,
+                self._own_writes[1] + finished,
+            )
+
+    def _writes_by_others(self) -> tuple[int, int]:
+        """(started, finished) through this process's other managers."""
+        with _write_counts_lock:
+            started, finished = _write_counts.get(self._write_count_key, (0, 0))
+            return started - self._own_writes[0], finished - self._own_writes[1]
+
+    def is_written_by_another(self) -> bool:
+        started, finished = self._writes_by_others()
+        return started != finished
+
+    def is_outdated(self) -> bool:
+        """Whether another manager in this process has written the file since
+        this one loaded it, or is about to. Does not ask the disk."""
+        return (
+            self.is_written_by_another()
+            or self._writes_by_others() != self._others_at_load
+        )
+
     def _write_file(self, payload: dict) -> None:
         text = _sidecar_file_text(payload)
-        _count_write(self.directory, started=1)
+        self._count_write(started=1)
         try:
             atomic_write_text(self.path, text)
         finally:
-            _count_write(self.directory, finished=1)
+            self._count_write(finished=1)
 
     def _disk_stamp(self) -> Optional[tuple[int, int, int]]:
         """Return a cheap identity for the on-disk sidecar, or None if absent.
@@ -1313,7 +1320,7 @@ class SidecarManager:
             seq = self._latest_save_seq
             payload = _sidecar_to_json(self.data)
             self._dirty = True
-        _count_write(self.directory, started=1)
+        self._count_write(started=1)
         return seq, payload
 
     def write_prepared(self, seq: int, ours: dict) -> str:
@@ -1334,7 +1341,7 @@ class SidecarManager:
         try:
             return self._write_prepared(seq, ours)
         finally:
-            _count_write(self.directory, finished=1)
+            self._count_write(finished=1)
 
     def _write_prepared(self, seq: int, ours: dict) -> str:
         with self._save_lock:

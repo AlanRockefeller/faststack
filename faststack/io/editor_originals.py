@@ -23,7 +23,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Collection, Optional
+from typing import Callable, Collection, Optional
 
 from faststack.io.utils import atomic_write_text, fsync_directory, make_private_dir
 
@@ -253,13 +253,19 @@ def put_beside(
         return backup
 
 
-def settle(folder: Optional[Path] = None, *, skip: Collection[Path] = ()) -> int:
+def settle(
+    folder: Optional[Path] = None,
+    *,
+    skip: Collection[Path] = (),
+    wanted: Callable[[], bool] = lambda: True,
+) -> int:
     """Finish the copies nothing is waiting for any more.
 
     A JPG that was replaced gets its original back as a backup; a copy that was
     not needed for MAX_AGE_SECONDS is dropped. With *folder*, only that
     folder's photos (*skip*: copies and backups still in use). Without, every
-    old copy.
+    old copy. Stops once it is no longer *wanted*: by then an editor may have
+    been given one of the copies listed here.
     Returns how many backups were made.
     """
     folder_key = _path_key(folder) if folder is not None else None
@@ -274,6 +280,8 @@ def settle(folder: Optional[Path] = None, *, skip: Collection[Path] = ()) -> int
         elif _path_key(held.jpg.parent) != folder_key:
             continue
         with _lock_for(held.jpg):
+            if not wanted():
+                break
             if not held.copy.is_file():
                 continue  # finished by another thread since it was listed
             try:

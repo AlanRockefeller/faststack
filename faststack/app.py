@@ -106,12 +106,7 @@ from faststack.io.variants import (
     get_group_key_for_path,
     norm_path,
 )
-from faststack.io.sidecar import (
-    SidecarManager,
-    is_being_written,
-    own_writes,
-    written_since,
-)
+from faststack.io.sidecar import SidecarManager
 from faststack.io.network_fs import drive_of
 from faststack.io.session import SessionRegistry, respawn_for_directory
 from faststack.io.watcher import HeldCallback, Watcher
@@ -392,7 +387,6 @@ class PreparedDirectory:
     snapshot: tuple
     # None for the folder already open: its sidecar has to be saved first.
     sidecar: Optional[SidecarManager]
-    sidecar_writes: Tuple[int, int]  # own_writes() before it was loaded
     subfolders: Optional[List[Tuple[Path, str]]]
     originals_settled: bool
 
@@ -9900,7 +9894,9 @@ class AppController(
         try:
             if not is_open and wanted():
                 # Before the scan, which then lists the backups this makes.
-                editor_originals.settle(target_dir, skip=originals_in_use)
+                editor_originals.settle(
+                    target_dir, skip=originals_in_use, wanted=wanted
+                )
             snapshot = find_images_with_variants(target_dir) if wanted() else None
             subfolders = None
             if wanted():
@@ -9909,7 +9905,6 @@ class AppController(
                 except OSError as exc:
                     log.warning("Could not list folders in %s: %s", target_dir, exc)
             sidecar = None
-            sidecar_writes = own_writes(target_dir)
             if not is_open and wanted():
                 sidecar = SidecarManager(target_dir, watcher, debug=_debug_mode)
             if not wanted():
@@ -9921,7 +9916,6 @@ class AppController(
                 watcher_events=events,
                 snapshot=snapshot,
                 sidecar=sidecar,
-                sidecar_writes=sidecar_writes,
                 subfolders=subfolders,
                 originals_settled=not is_open,
             )
@@ -10008,6 +10002,7 @@ class AppController(
         if self._anonymous_dialog_depth or self._active_modal_tokens:
             # An open dialog, such as a delete confirmation, is about the
             # photos listed now. Switch when it has closed.
+            payload.pop("sidecar_deadline", None)
             QTimer.singleShot(100, lambda: self._on_directory_prepared(payload))
             return
         if self._reload_outdated_sidecar(payload):
@@ -10038,34 +10033,29 @@ class AppController(
         not for long: on a drive that stopped answering it never finishes.
         """
         prepared = payload["prepared"]
-        if (
-            prepared is None
-            or prepared.sidecar is None
-            or not written_since(prepared.directory, prepared.sidecar_writes)
-        ):
+        sidecar = prepared.sidecar if prepared is not None else None
+        if sidecar is None or not sidecar.is_outdated():
             return False
         deadline = payload.setdefault(
             "sidecar_deadline", time.monotonic() + _SIDECAR_WRITE_WAIT_SECONDS
         )
-        if is_being_written(prepared.directory) and time.monotonic() >= deadline:
+        if time.monotonic() >= deadline:
             return False
 
         def _worker() -> None:
             try:
                 while (
-                    is_being_written(prepared.directory)
+                    sidecar.is_written_by_another()
                     and time.monotonic() < deadline
                     and payload["token"] == self._directory_switch_token
                     and not self._shutting_down
                 ):
                     time.sleep(0.02)
-                writes = own_writes(prepared.directory)
                 prepared.sidecar = SidecarManager(
                     prepared.directory, prepared.watcher, debug=_debug_mode
                 )
-                prepared.sidecar_writes = writes
             except Exception:
-                log.exception("Could not read %s again", prepared.sidecar.path)
+                log.exception("Could not read %s again", sidecar.path)
             self._directoryPrepared.emit(payload)
 
         try:
