@@ -31,6 +31,7 @@ os.environ["QT_LOGGING_RULES"] = (
 import concurrent.futures
 import threading
 import subprocess
+from faststack.ui.file_icons import name_only_icon_provider
 from faststack.ui.provider import ImageProvider, UIState
 import PySide6
 from PySide6.QtGui import (
@@ -8524,6 +8525,9 @@ class AppController(
             # fullscreen it, GTK hides the header bar, and nothing can be
             # selected. Qt's own dialog keeps its buttons in the window body.
             dialog.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+            # Set before any folder is shown: Qt's default provider reads the
+            # contents of files in it, ~/.git-credentials included.
+            dialog.setIconProvider(name_only_icon_provider())
             dialog.resize(900, 600)
             parent_window = QGuiApplication.focusWindow()
             if parent_window is not None:
@@ -20420,9 +20424,10 @@ def main(
             )
             # This is the same pre-controller boundary as the recovery/debug
             # prompts above; there are no FastStack shortcuts to gate yet.
-            selected_dir = QFileDialog.getExistingDirectory(
-                None, "Select Image Directory"
-            )
+            dialog = AppController._make_file_dialog(QFileDialog.FileMode.Directory)
+            dialog.setOption(QFileDialog.Option.ShowDirsOnly, True)
+            dialog.setWindowTitle("Select Image Directory")
+            selected_dir = dialog.selectedFiles()[0] if dialog.exec() else ""
             if not selected_dir:
                 log.error("No image directory selected. Exiting.")
                 sys.exit(1)
