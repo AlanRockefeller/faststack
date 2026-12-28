@@ -90,8 +90,9 @@ OutputBPC=false
 """
 
 # Olympus and OM cameras store the lens correction their JPGs get in the RAW.
-# RawTherapee's lens database corrects some lenses differently, which bends
-# wide-angle develops by up to 100 px against the JPG.
+# RawTherapee's lens database corrects some lenses differently, and others
+# (the OM 8-25mm) not at all, which bends wide-angle develops by up to 100 px
+# against the JPG.
 CAMERA_LENS_PROFILE = """
 [LensProfile]
 LcMode=metadata
@@ -102,11 +103,16 @@ UseCA=false
 _CAMERA_LENS_SUFFIXES = {".orf", ".ori"}
 
 
+def with_camera_lens(profile: str, raw_path: Path) -> str:
+    """profile, plus the RAW's own lens correction when raw_path stores one."""
+    if Path(raw_path).suffix.lower() in _CAMERA_LENS_SUFFIXES:
+        return profile + CAMERA_LENS_PROFILE
+    return profile
+
+
 def scene_profile(raw_path: Path) -> str:
     """The profile text for the scene develop of raw_path."""
-    if Path(raw_path).suffix.lower() in _CAMERA_LENS_SUFFIXES:
-        return SCENE_PROFILE + CAMERA_LENS_PROFILE
-    return SCENE_PROFILE
+    return with_camera_lens(SCENE_PROFILE, raw_path)
 
 
 # A small display-referred render for fitting the look when there is no

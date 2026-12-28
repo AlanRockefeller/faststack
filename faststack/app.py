@@ -14574,7 +14574,10 @@ class AppController(
                     # No camera JPG to fit the look to (or it is cropped): fit
                     # it to RawTherapee's own match of the embedded preview.
                     reference_profile = raw_scene.write_profile(
-                        raw_scene.REFERENCE_PROFILE, scene_path.parent
+                        raw_scene.with_camera_lens(
+                            raw_scene.REFERENCE_PROFILE, raw_path
+                        ),
+                        scene_path.parent,
                     )
                     profiles.append(reference_profile)
                     ref_cmd = [

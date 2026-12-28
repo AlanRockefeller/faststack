@@ -51,6 +51,7 @@ from faststack.config import config
 from faststack.imaging.editor import ImageEditor, _safe_replace, create_backup_file
 from faststack.imaging.mask_engine import LayerDensityCache
 from faststack.imaging.optional_deps import get_cv2
+from faststack.imaging.raw_scene import with_camera_lens
 from faststack.io.child_process import child_environment, log_tool_output
 from faststack.io.executable_validator import validate_executable_path
 from faststack.io.indexer import JPG_EXTENSIONS
@@ -1281,7 +1282,11 @@ class RawWhiteBalanceMixin:
         """One rawtherapee-cli run; returns the JPG it wrote."""
         profile_path = tmp_dir / f"{name}.pp3"
         profile_path.write_text(
-            build_raw_awb_profile(method, highlight_compression), encoding="utf-8"
+            with_camera_lens(
+                build_raw_awb_profile(method, highlight_compression),
+                operation.raw_path,
+            ),
+            encoding="utf-8",
         )
         output_path = tmp_dir / f"{name}.jpg"
         cmd = build_raw_awb_command(

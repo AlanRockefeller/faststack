@@ -36,9 +36,10 @@ log = logging.getLogger(__name__)
 _PHOTOSHOP_HANDOFF_MAX_AGE_SECONDS = 24 * 60 * 60
 _JPEG_SUFFIXES = frozenset({".jpg", ".jpeg", ".jpe"})
 
-# Raws PhotoCraft opens only as the camera's embedded JPEG preview (compressed
-# Olympus ORF, Canon CR3). It gets FastStack's developed TIFF instead.
-PHOTOCRAFT_UNDECODED_RAWS = frozenset({".orf", ".cr3"})
+# Raws PhotoCraft opens only as the camera's embedded JPEG preview (Canon CR3).
+# It gets FastStack's developed TIFF instead. PhotoCraft 0.24.6 and later
+# decode compressed Olympus ORF themselves.
+PHOTOCRAFT_UNDECODED_RAWS = frozenset({".cr3"})
 
 
 def is_photocraft_editor(editor_path: str) -> bool:
