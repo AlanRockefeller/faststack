@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -136,6 +137,20 @@ def validate_focus_stacker_path(path: str) -> Tuple[bool, str]:
     )
 
 
+def _readable_input(input_path: Path) -> Optional[Path]:
+    """The resolved path of a readable file, or None (logged)."""
+    try:
+        resolved = input_path.resolve(strict=True)
+        if not resolved.is_file():
+            raise OSError("not a regular file")
+        with resolved.open("rb") as input_file:
+            input_file.read(1)
+        return resolved
+    except OSError as exc:
+        log.warning("Focus stacker input is unavailable (%s): %s", input_path, exc)
+        return None
+
+
 def launch_focus_stacker(
     input_files: List[Path],
     on_exit: Optional[ExitCallback] = None,
@@ -156,18 +171,13 @@ def launch_focus_stacker(
         log.warning("No files selected to open in the focus stacker.")
         return False, None
 
-    validated_files = []
-    for input_path in input_files:
-        try:
-            resolved = input_path.resolve(strict=True)
-            if not resolved.is_file() or not os.access(resolved, os.R_OK):
-                raise OSError("not a readable regular file")
-            with resolved.open("rb") as input_file:
-                input_file.read(1)
-            validated_files.append(resolved)
-        except OSError as exc:
-            log.warning("Focus stacker input is unavailable (%s): %s", input_path, exc)
-            return False, None
+    # All at once: on a network drive each file takes several round trips, and
+    # the caller is the UI thread.
+    with ThreadPoolExecutor(max_workers=min(32, len(input_files))) as pool:
+        checked = list(pool.map(_readable_input, input_files))
+    if None in checked:
+        return False, None
+    validated_files = [path for path in checked if path is not None]
 
     if _is_openfocus_target(target):
         if target.is_dir() or target.name.casefold() == "main.py":

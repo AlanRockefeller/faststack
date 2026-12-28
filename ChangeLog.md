@@ -4,6 +4,7 @@ Todo: More testing Linux / Mac. Create Windows .exe. Write better documentation 
 
 ## Unreleased
 
+- Moving between photos, marking a stack and pressing Enter on it no longer freeze FastStack on a slow network drive (such as sshfs) until the system says it is not responding. Each photo cost about 8 file lookups that the window waited for, and Enter opened the stack's files one after another. The lookups now happen in the background or are not needed, the files are checked all at once, and stacks are saved in the background.
 - Enter on a stack says so when the focus stacker closes with an error right after starting, and shows its last message, such as a missing Python module. FastStack only said the stack was launched, and nothing appeared.
 - Opening a folder with many subfolders on a network drive (such as sshfs) no longer freezes FastStack until the system says it is not responding. The grid read the photo counts of every subfolder, one after another, before showing anything. The folders now appear first and their counts fill in as they arrive, read 16 at a time.
 - Linux: the file and folder pickers no longer read the files in the folder they show. Qt read the start of every file whose name does not tell its type, hidden ones such as ~/.git-credentials included, to choose an icon, which could set off security software. Such files may now show a generic icon and the type "Unknown". The folder picker shown at startup is now the same one as in Settings.

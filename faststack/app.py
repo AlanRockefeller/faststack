@@ -637,6 +637,7 @@ class AppController(
     _loupeSourceDecodeReady = Signal(object)  # Held loupe source finished decoding
     _frameSwapObserved = Signal(float)  # render-thread timestamp -> GUI thread
     _cacheWarningRaised = Signal(str)  # cache workers -> GUI status message
+    _rawDevelopChecked = Signal(object, bool)  # photo, has a RAW develop
     _focusStackerFailed = Signal(str)  # stacker died at startup: its last output line
     _preloadProgressReady = Signal(object)  # Worker counters -> GUI thread
     _indexScanReady = Signal(object)  # {"epoch", "result"} payload -> GUI thread
@@ -995,6 +996,13 @@ class AppController(
         self._cacheWarningRaised.connect(
             self.update_status_message, Qt.ConnectionType.QueuedConnection
         )
+        self._rawDevelopChecked.connect(
+            self._on_raw_develop_checked, Qt.ConnectionType.QueuedConnection
+        )
+        self._raw_develop_known: Dict[str, bool] = {}
+        self._remembered_image_dir: Optional[Path] = None
+        self._raw_develop_check_running = False
+        self._raw_develop_check_pending: Optional[ImageFile] = None
         self._focusStackerFailed.connect(
             self._on_focus_stacker_failed, Qt.ConnectionType.QueuedConnection
         )
@@ -1258,7 +1266,8 @@ class AppController(
         self._metadata_cache = {}
         self._metadata_cache_index = (-1, -1)
         self._exif_brief_cache: dict = {}  # EXIF context key → formatted EXIF string
-        self._native_image_size_cache: Dict[str, tuple[float, int, int]] = {}
+        # path key -> (mtime_ns, width, height)
+        self._native_image_size_cache: Dict[str, tuple[int, int, int]] = {}
         self._native_image_size_lock = threading.Lock()
         # Per-navigation memo for get_current_display_native_size(): keyed by
         # (current_index, ui_refresh_generation) so the two QML property reads
@@ -1593,6 +1602,59 @@ class AppController(
         except OSError:
             return True  # RAW not readable now: no reason to drop the develop
 
+    def raw_develop_known(self, image_file: ImageFile) -> bool:
+        """is_valid_raw_scene() for display: the last known answer, at once.
+
+        QML asks several times per photo, and on a network drive each look at
+        the disk can block for a large part of a second. So every call starts
+        (or queues) a check on a worker, and a changed answer is announced.
+        Code that acts on the develop uses is_valid_raw_scene().
+        """
+        if self._raw_develop_check_running:
+            self._raw_develop_check_pending = image_file
+        else:
+            self._start_raw_develop_check(image_file)
+        return self._raw_develop_known.get(str(image_file.raw_scene_path), False)
+
+    def _start_raw_develop_check(self, image_file: ImageFile) -> None:
+        def _worker() -> None:
+            exists = False
+            try:
+                exists = self.is_valid_raw_scene(image_file)
+            except Exception:
+                log.debug("RAW develop check failed", exc_info=True)
+            finally:
+                self._rawDevelopChecked.emit(image_file, exists)
+
+        self._raw_develop_check_running = True
+        try:
+            self._exif_executor.submit(_worker)
+        except RuntimeError:  # shut down
+            self._raw_develop_check_running = False
+
+    @Slot(object, bool)
+    def _on_raw_develop_checked(self, image_file: ImageFile, exists: bool) -> None:
+        self._raw_develop_check_running = False
+        if self._shutting_down:
+            return
+        pending, self._raw_develop_check_pending = (
+            self._raw_develop_check_pending,
+            None,
+        )
+        key = str(image_file.raw_scene_path)
+        changed = self._raw_develop_known.get(key, False) != exists
+        self._raw_develop_known[key] = exists
+        if pending is not None:
+            self._start_raw_develop_check(pending)
+        if (
+            changed
+            and self.ui_state
+            and 0 <= self.current_index < len(self.image_files)
+            and self.image_files[self.current_index].path == image_file.path
+        ):
+            self.ui_state.metadataChanged.emit()
+            self.ui_state.saveBehaviorMessageChanged.emit()
+
     def get_active_edit_path(self, index: int) -> Path:
         """
         Determines the correct file path to use for editing/exporting based on current mode.
@@ -1726,8 +1788,13 @@ class AppController(
             elif old_is_visible:
                 snapshot[marker_name] = None
 
-    def _persist_stack_state(self, *, clear_all: bool = False) -> bool:
-        """Persist stack identity correctly even when the view is filtered."""
+    def _persist_stack_state(
+        self, *, clear_all: bool = False, background: bool = False
+    ) -> bool:
+        """Persist stack identity correctly even when the view is filtered.
+
+        ``background`` writes on a worker, which reports a failure itself.
+        """
         if self._stack_identity_projection_blocked and not clear_all:
             # Runtime ranges are deliberately empty when even one persisted
             # logical group cannot be represented by the current image list.
@@ -1771,6 +1838,9 @@ class AppController(
             self.sidecar.data.stacks = persisted_stacks
             self.sidecar.data.stack_paths = stack_paths
             self.sidecar.data.stack_order = stack_order
+        if background:
+            self._queue_sidecar_write()
+            return True
         return self._persist_sidecar()
 
     def _restore_stacks_from_sidecar_identity(self) -> list[list[int]]:
@@ -2525,7 +2595,7 @@ class AppController(
             try:
                 native_path = Path(path)
                 native_key = self._key(native_path)
-                native_mtime = native_path.stat().st_mtime
+                native_mtime = native_path.stat().st_mtime_ns
                 if native_key is not None:
                     with self._native_image_size_lock:
                         self._native_image_size_cache[native_key] = (
@@ -4716,15 +4786,17 @@ class AppController(
         it is the fallback when there is no crash to recover from. Only writes
         when the folder actually changes to avoid needless INI churn.
         """
+        if self.image_dir == self._remembered_image_dir:
+            return  # resolving asks the disk, which can be a slow network drive
         try:
             current = str(Path(self.image_dir).expanduser().resolve())
             # A temp folder is never resumed, so keep the real last folder.
-            if _is_temporary_directory(current):
-                return
-            if current and current != self._last_persisted_dir:
-                config.set("core", "last_directory", current)
-                config.save()
-                self._last_persisted_dir = current
+            if not _is_temporary_directory(current):
+                if current and current != self._last_persisted_dir:
+                    config.set("core", "last_directory", current)
+                    config.save()
+                    self._last_persisted_dir = current
+            self._remembered_image_dir = self.image_dir
         except Exception as e:
             log.warning("Error persisting last directory: %s", e)
 
@@ -4824,12 +4896,17 @@ class AppController(
             return (0, 0)
 
         try:
-            path = (
-                Path(self.view_override_path)
-                if self.view_override_path
-                else self.image_files[self.current_index].path
-            )
-            mtime = path.stat().st_mtime
+            # The scan's file time saves a stat, which can block the UI thread
+            # on a network drive. It is None once the file is known to change.
+            mtime = None
+            if self.view_override_path:
+                path = Path(self.view_override_path)
+            else:
+                image_file = self.image_files[self.current_index]
+                path = image_file.path
+                mtime = image_file.mtime_ns
+            if mtime is None:
+                mtime = path.stat().st_mtime_ns
             key = self._key(path)
             if key is None:
                 return (0, 0)
@@ -7013,7 +7090,7 @@ class AppController(
         end = max(self.stack_start_index, self.stack_end_index)
         self.stacks.append([start, end])
         self.stacks = self._merge_stack_ranges(self.stacks)
-        if not self._persist_stack_state():
+        if not self._persist_stack_state(background=True):
             return False
         log.info("Defined new stack: [%d, %d]", start, end)
         self.stack_start_index = None
@@ -7914,7 +7991,7 @@ class AppController(
                     self.stacks = failed_stacks
                     self.stack_start_index = None
                     self.stack_end_index = None
-                    stack_state_saved = self._persist_stack_state()
+                    stack_state_saved = self._persist_stack_state(background=True)
                     self._metadata_cache_index = (-1, -1)
                     self.dataChanged.emit()
                     self.ui_state.stackSummaryChanged.emit()
@@ -7925,12 +8002,12 @@ class AppController(
                     self.stacks = []
                     self.stack_start_index = None
                     self.stack_end_index = None
-                    stack_state_saved = self._persist_stack_state()
+                    stack_state_saved = self._persist_stack_state(background=True)
                     self._metadata_cache_index = (-1, -1)
                     self.dataChanged.emit()
                     self.ui_state.stackSummaryChanged.emit()
                 else:
-                    stack_state_saved = self.clear_all_stacks()
+                    stack_state_saved = self.clear_all_stacks(background=True)
                 if not stack_state_saved:
                     return False
 
@@ -8005,10 +8082,8 @@ class AppController(
                         meta.stacked = True
                         meta.stacked_date = today
                         break
-            if not self._persist_sidecar():
-                # _persist_sidecar() already surfaced the error and kept the
-                # in-memory flags dirty for the next save.
-                log.warning("Focus stacker launched but stacked metadata was not saved")
+            # In the background: a failure is reported and stays dirty for retry.
+            self._queue_sidecar_write()
             self._metadata_cache_index = (-1, -1)  # Invalidate cache
 
         return success
@@ -8240,7 +8315,7 @@ class AppController(
         self.update_status_message("Restored cleared batches")
         return True
 
-    def clear_all_stacks(self):
+    def clear_all_stacks(self, *, background: bool = False):
         log.info("Clearing all defined stacks.")
         undo_data = self._snapshot_stacks_for_undo()
         if undo_data is not None:
@@ -8255,7 +8330,7 @@ class AppController(
             undo_data["delete_groups"] = delete_groups
         # Do NOT clear batches here
 
-        persisted = self._persist_stack_state(clear_all=True)
+        persisted = self._persist_stack_state(clear_all=True, background=background)
 
         self._metadata_cache_index = (-1, -1)
         self.dataChanged.emit()
