@@ -186,6 +186,37 @@ def create_daemon_threadpool_executor(
     )
 
 
+class DrivePools:
+    """One worker pool per drive, made when the drive is first used.
+
+    A read from a drive that stopped answering cannot be interrupted and keeps
+    its worker. With a pool of its own, such a drive holds up nothing else.
+    """
+
+    def __init__(self, create: Callable[[], Any]):
+        self._create = create
+        self._pools: dict[str, Any] = {}
+        self._lock = threading.Lock()
+        self._shutdown = False
+
+    def get(self, drive: str) -> Any:
+        """The pool for *drive*. Raises RuntimeError after shutdown."""
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("cannot use a drive pool after shutdown")
+            pool = self._pools.get(drive)
+            if pool is None:
+                pool = self._pools[drive] = self._create()
+            return pool
+
+    def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
+        with self._lock:
+            self._shutdown = True
+            pools = list(self._pools.values())
+        for pool in pools:
+            pool.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+
 def create_priority_executor(
     max_workers: int, thread_name_prefix: str = "", maxsize: int = 0
 ) -> "PriorityExecutor":

@@ -107,6 +107,7 @@ from faststack.io.variants import (
     norm_path,
 )
 from faststack.io.sidecar import SidecarManager, own_write_count
+from faststack.io.network_fs import drive_of
 from faststack.io.session import SessionRegistry, respawn_for_directory
 from faststack.io.watcher import HeldCallback, Watcher
 from faststack.io.helicon import (
@@ -552,7 +553,7 @@ WAYLAND_DRAG_CANCEL_DELAY_MS = 500
 SUPPORTED_SORT_MODES = ("default", "filename", "date", "date_reverse")
 
 
-from faststack.util.executors import create_daemon_threadpool_executor
+from faststack.util.executors import DrivePools, create_daemon_threadpool_executor
 from faststack.controller.image_editor_handoff import (
     ImageEditorHandoffMixin,
     PhotoshopHandoffState,
@@ -782,10 +783,12 @@ class AppController(
         self._index_executor = create_daemon_threadpool_executor(
             max_workers=1, thread_name_prefix="IndexScan"
         )
-        # Reads a folder before it is opened. A worker can hang on a drive that
-        # stopped answering; the others still open folders elsewhere.
-        self._directory_executor = create_daemon_threadpool_executor(
-            max_workers=4, thread_name_prefix="OpenFolder"
+        # Reads a folder before it is opened. Reads can hang on a drive that
+        # stopped answering; folders on other drives still open.
+        self._directory_pools = DrivePools(
+            lambda: create_daemon_threadpool_executor(
+                max_workers=4, thread_name_prefix="OpenFolder"
+            )
         )
         # Bumped by every request to open a folder: only the last one counts.
         self._directory_switch_token = 0
@@ -1031,12 +1034,15 @@ class AppController(
         )
         self._raw_develop_known: Dict[str, bool] = {}
         self._remembered_image_dir: Optional[Path] = None
-        # Photos being checked. Several at once, so that a check stuck on a
-        # drive that stopped answering does not hold up the next photo's.
-        self._raw_develop_checks: Set[str] = set()
+        # Photos being checked -> their drive. One pool per drive, so that checks
+        # stuck on a drive that stopped answering hold up no others.
+        self._raw_develop_checks: Dict[str, str] = {}
         self._raw_develop_check_pending: Optional[ImageFile] = None
-        self._raw_develop_executor = create_daemon_threadpool_executor(
-            max_workers=self._MAX_RAW_DEVELOP_CHECKS, thread_name_prefix="RawCheck"
+        self._raw_develop_pools = DrivePools(
+            lambda: create_daemon_threadpool_executor(
+                max_workers=self._MAX_RAW_DEVELOP_CHECKS,
+                thread_name_prefix="RawCheck",
+            )
         )
         self._focusStackerFailed.connect(
             self._on_focus_stacker_failed, Qt.ConnectionType.QueuedConnection
@@ -1649,15 +1655,17 @@ class AppController(
         return self._raw_develop_known.get(str(image_file.raw_scene_path), False)
 
     def _request_raw_develop_check(self, image_file: ImageFile) -> None:
+        drive = drive_of(image_file.raw_scene_path)[0]
+        busy = list(self._raw_develop_checks.values()).count(drive)
         if (
             str(image_file.raw_scene_path) in self._raw_develop_checks
-            or len(self._raw_develop_checks) >= self._MAX_RAW_DEVELOP_CHECKS
+            or busy >= self._MAX_RAW_DEVELOP_CHECKS
         ):
             self._raw_develop_check_pending = image_file
         else:
-            self._start_raw_develop_check(image_file)
+            self._start_raw_develop_check(image_file, drive)
 
-    def _start_raw_develop_check(self, image_file: ImageFile) -> None:
+    def _start_raw_develop_check(self, image_file: ImageFile, drive: str) -> None:
         def _worker() -> None:
             exists = False
             try:
@@ -1668,16 +1676,16 @@ class AppController(
                 self._rawDevelopChecked.emit(image_file, exists)
 
         key = str(image_file.raw_scene_path)
-        self._raw_develop_checks.add(key)
+        self._raw_develop_checks[key] = drive
         try:
-            self._raw_develop_executor.submit(_worker)
+            self._raw_develop_pools.get(drive).submit(_worker)
         except RuntimeError:  # shut down
-            self._raw_develop_checks.discard(key)
+            self._raw_develop_checks.pop(key, None)
 
     @Slot(object, bool)
     def _on_raw_develop_checked(self, image_file: ImageFile, exists: bool) -> None:
         key = str(image_file.raw_scene_path)
-        self._raw_develop_checks.discard(key)
+        self._raw_develop_checks.pop(key, None)
         if self._shutting_down:
             return
         pending, self._raw_develop_check_pending = (
@@ -9865,6 +9873,8 @@ class AppController(
         Touches no controller state. Raises OSError when the folder cannot be
         read, and returns None once it is no longer *wanted*.
         """
+        if not wanted():
+            return None
         target_dir = Path(folder_path).expanduser().resolve()
         is_open = self._key(target_dir) == self._key(open_directory)
         events = HeldCallback(self._request_watcher_refresh)
@@ -9965,7 +9975,7 @@ class AppController(
             )
 
         try:
-            self._directory_executor.submit(_worker)
+            self._directory_pools.get(drive_of(folder_path)[0]).submit(_worker)
         except RuntimeError:  # shut down
             return
 
@@ -10014,8 +10024,11 @@ class AppController(
     ) -> None:
         if prepared is None:
             return
+        drive = drive_of(prepared.directory)[0]
         try:  # stopping can wait for a slow drive
-            self._directory_executor.submit(self._stop_unused_watcher, prepared.watcher)
+            self._directory_pools.get(drive).submit(
+                self._stop_unused_watcher, prepared.watcher
+            )
         except RuntimeError:
             pass  # shutting down; watcher threads are daemons
 
@@ -12819,12 +12832,12 @@ class AppController(
             wait=False,
         )
         self._safe_shutdown_executor(
-            getattr(self, "_raw_develop_executor", None),
+            getattr(self, "_raw_develop_pools", None),
             "RAW develop check",
             wait=False,
         )
         self._safe_shutdown_executor(
-            getattr(self, "_directory_executor", None),
+            getattr(self, "_directory_pools", None),
             "open folder",
             wait=False,
         )

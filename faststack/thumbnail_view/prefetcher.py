@@ -22,7 +22,7 @@ from faststack.imaging.orientation import apply_orientation_to_np, get_exif_orie
 from faststack.imaging.turbo import TJPF_RGB, create_turbojpeg
 from faststack.io.network_fs import network_drive
 from faststack.io.utils import compute_path_hash, normalize_path_key
-from faststack.util.executors import create_priority_executor
+from faststack.util.executors import DrivePools, create_priority_executor
 
 log = logging.getLogger(__name__)
 
@@ -128,10 +128,11 @@ class ThumbnailPrefetcher:
             max_workers=max_workers, thread_name_prefix="thumb"
         )
 
-        # One set per drive: a read cannot be interrupted, so on a drive that
-        # stopped answering it keeps its slot.
-        self._network_slots: Dict[str, threading.BoundedSemaphore] = {}
-        self._network_slots_lock = Lock()
+        self._network_pools = DrivePools(
+            lambda: create_priority_executor(
+                max_workers=_NETWORK_READS, thread_name_prefix="thumb-net"
+            )
+        )
 
         # Track in-flight jobs to avoid duplicates
         # Key: (size, path_hash, mtime_ns, source_identity)
@@ -231,7 +232,9 @@ class ThumbnailPrefetcher:
                         future = self._futures.get(job_key)
                         priority_bumped = (
                             future is not None
-                            and self._executor.bump_priority(future, priority)
+                            and self._executor_for(network_drive(path)).bump_priority(
+                                future, priority
+                            )
                         )
                         if timer:
                             thumb_debug.log_trace(
@@ -269,13 +272,15 @@ class ThumbnailPrefetcher:
         try:
             self._submit_count += 1
 
-            future = self._executor.submit(
+            drive = network_drive(path)
+            future = self._executor_for(drive).submit(
                 self._decode_worker,
                 path,
                 path_hash,
                 mtime_ns,
                 size,
                 timer,
+                drive is not None,
                 priority=priority,
             )
 
@@ -307,6 +312,9 @@ class ThumbnailPrefetcher:
                 thumb_debug.gauge("inflight", len(self._inflight))
             return False
 
+    def _executor_for(self, drive: Optional[str]):
+        return self._executor if drive is None else self._network_pools.get(drive)
+
     def prefetch_batch(self, entries: list, margin: int = 2):
         """Prefetch thumbnails for a batch of entries.
 
@@ -329,38 +337,11 @@ class ThumbnailPrefetcher:
         mtime_ns: int,
         size: int,
         timer: Optional["thumb_debug.ThumbTimer"] = None,
-    ) -> Optional["QImage"]:
-        """Decode a thumbnail, taking turns when the photo is on a network drive."""
-        drive = network_drive(path)
-        if drive is None:
-            return self._decode_thumbnail(path, path_hash, mtime_ns, size, timer)
-        with self._network_slots_lock:
-            slots = self._network_slots.setdefault(
-                drive, threading.BoundedSemaphore(_NETWORK_READS)
-            )
-        while not slots.acquire(timeout=0.2):
-            if (timer and timer.cancelled) or self._stop_event.is_set():
-                return None
-        try:
-            if (timer and timer.cancelled) or self._stop_event.is_set():
-                return None
-            return self._decode_thumbnail(
-                path, path_hash, mtime_ns, size, timer, on_network=True
-            )
-        finally:
-            slots.release()
-
-    def _decode_thumbnail(
-        self,
-        path: Path,
-        path_hash: str,
-        mtime_ns: int,
-        size: int,
-        timer: Optional["thumb_debug.ThumbTimer"] = None,
-        *,
         on_network: bool = False,
     ) -> Optional["QImage"]:
         """Worker function to decode a thumbnail.
+
+        *on_network* prefers the camera's own preview over the whole file.
 
         Returns a cache-ready QImage or None on error.
         """
@@ -635,6 +616,7 @@ class ThumbnailPrefetcher:
         self.cancel_all()
         # cancel_futures=True cancels queued tasks immediately (Py3.9+)
         self._executor.shutdown(wait=False, cancel_futures=True)
+        self._network_pools.shutdown(wait=False, cancel_futures=True)
         log.info("ThumbnailPrefetcher shutdown")
 
 

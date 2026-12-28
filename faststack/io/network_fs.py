@@ -1,4 +1,4 @@
-"""Tell which network drive a path is on, without asking that drive."""
+"""Tell which drive a path is on, without asking that drive."""
 
 import logging
 import os
@@ -74,31 +74,37 @@ def _current_mounts() -> List[Tuple[str, bool]]:
         return _mounts
 
 
-def network_drive(path: Union[str, Path]) -> Optional[str]:
-    """The mount point or share of the network drive *path* is on, or None.
+def drive_of(path: Union[str, Path]) -> Tuple[str, bool]:
+    """(mount point, share or drive letter, whether it is a network drive).
 
-    Works on Linux and Windows; elsewhere, and when in doubt, None. Symbolic
-    links are not followed, because that would ask the drive.
+    Network drives are recognised on Linux and Windows. Symbolic links are not
+    followed, because that would ask the drive.
     """
     text = os.path.abspath(str(path))
     if sys.platform == "win32":
         root = os.path.splitdrive(text)[0].casefold() + "\\"
-        if root.startswith("\\\\?\\unc\\"):
-            return root
         if root.startswith("\\\\"):
-            return None if root.startswith(("\\\\?\\", "\\\\.\\")) else root
+            is_device = root.startswith(("\\\\?\\", "\\\\.\\"))
+            return root, not is_device or root.startswith("\\\\?\\unc\\")
         try:
             import ctypes
 
             drive_remote = 4
-            if ctypes.windll.kernel32.GetDriveTypeW(root) == drive_remote:
-                return root
+            return root, ctypes.windll.kernel32.GetDriveTypeW(root) == drive_remote
         except (AttributeError, OSError):
-            pass
-        return None
-    if not sys.platform.startswith("linux"):
-        return None
-    for point, is_network in _current_mounts():
-        if text == point or text.startswith(point.rstrip("/") + "/"):
-            return point if is_network else None
-    return None
+            return root, False
+    if sys.platform == "darwin":
+        parts = text.split("/")
+        if len(parts) > 2 and parts[1] == "Volumes":
+            return "/".join(parts[:3]), False
+    if sys.platform.startswith("linux"):
+        for point, is_network in _current_mounts():
+            if text == point or text.startswith(point.rstrip("/") + "/"):
+                return point, is_network
+    return "/", False
+
+
+def network_drive(path: Union[str, Path]) -> Optional[str]:
+    """The network drive *path* is on, or None."""
+    drive, is_network = drive_of(path)
+    return drive if is_network else None
