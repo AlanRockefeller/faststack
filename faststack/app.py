@@ -4536,12 +4536,22 @@ class AppController(
         count as duplicates too.
         """
         stem = re.sub(r"(?<=.)(?:_duplicate(?:-?\d+)?)+$", "", source.stem)
-        candidate = source.with_name(f"{stem}_duplicate{source.suffix}")
+        # A JPG and a RAW with the same name are taken for one photo, so a name
+        # is free only if no image has it, whatever its extension.
+        taken = {
+            path.stem.casefold()
+            for path in map(Path, os.listdir(source.parent))
+            if path.suffix.lower() in JPG_EXTENSIONS | RAW_EXTENSIONS
+        }
+        name = f"{stem}_duplicate"
         counter = 2
-        while candidate.exists():
-            candidate = source.with_name(f"{stem}_duplicate-{counter}{source.suffix}")
+        while (
+            name.casefold() in taken
+            or source.with_name(f"{name}{source.suffix}").exists()
+        ):
+            name = f"{stem}_duplicate-{counter}"
             counter += 1
-        return candidate
+        return source.with_name(f"{name}{source.suffix}")
 
     def _reindex_after_save(self, saved_path: str) -> bool:
         """Re-derive current_index to point at *saved_path* after a save.
@@ -6555,9 +6565,8 @@ class AppController(
             self.update_status_message("Current image file is missing.")
             return
 
-        duplicate_path = self._duplicate_path_for(source_path)
-
         try:
+            duplicate_path = self._duplicate_path_for(source_path)
             shutil.copy2(source_path, duplicate_path)
             stat = duplicate_path.stat()
         except OSError as exc:
