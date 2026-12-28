@@ -4,9 +4,13 @@ import logging
 import os
 import time
 from bisect import bisect_left
+from collections import deque
+from concurrent.futures import Future
+from concurrent.futures import wait as wait_for_futures
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set
+from typing import Callable, Deque, Dict, List, Optional, Set, Tuple
 
 from PySide6.QtCore import (
     QAbstractListModel,
@@ -30,8 +34,36 @@ from faststack.thumbnail_view.folder_stats import (
     count_images_in_folder,
     read_folder_stats,
 )
+from faststack.util.executors import (
+    DaemonThreadPoolExecutor,
+    create_daemon_threadpool_executor,
+)
 
 log = logging.getLogger(__name__)
+
+# Folder tiles are mostly waiting for the disk or the network, not computing, so
+# this is higher than a CPU-bound pool would want: on an sshfs mount one folder
+# took about 4 seconds, and 16 at once took little longer than one.
+_FOLDER_STATS_WORKERS = 16
+# How long a refresh waits on the UI thread for the folder statistics. A local
+# folder is done within this and appears complete; a network folder shows its
+# tiles at once and the numbers follow.
+_FOLDER_STATS_WAIT_SECONDS = 0.15
+
+# (folder mtime_ns, stats)
+_FolderDetails = Tuple[int, Optional[FolderStats]]
+
+
+def _read_folder_details(folder_path: Path) -> _FolderDetails:
+    """Everything a folder tile needs from disk. Runs on a worker thread."""
+    try:
+        mtime_ns = folder_path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    stats = read_folder_stats(folder_path)
+    if stats is None:
+        stats = count_images_in_folder(folder_path)
+    return mtime_ns, stats
 
 
 # Re-exported: the identity lives next to ImageFile so the folder scan can
@@ -150,6 +182,8 @@ class ThumbnailModel(QAbstractListModel):
     thumbnailReady = Signal(str)
     # Signal emitted when selection changes (for UIState to forward to QML)
     selectionChanged = Signal()
+    # Emitted by a folder statistics worker after queueing its result
+    _folderDetailsReady = Signal()
 
     def __init__(
         self,
@@ -185,6 +219,17 @@ class ThumbnailModel(QAbstractListModel):
         self._id_to_row: Dict[str, int] = {}
         # Normalized-path → row index for O(1) find_image_index() lookups
         self._path_to_row: Dict[str, int] = {}
+
+        # Folder statistics are read by a pool created on first use. The token
+        # changes with every folder scan, so a slow result of an earlier scan
+        # cannot replace a newer one. Workers append to _folder_results.
+        self._folder_executor: Optional[DaemonThreadPoolExecutor] = None
+        self._folder_futures: List[Future] = []
+        self._folder_token = 0
+        self._folder_results: Deque[Tuple[int, Path, _FolderDetails]] = deque()
+        self._folderDetailsReady.connect(
+            self._apply_folder_details, Qt.ConnectionType.QueuedConnection
+        )
 
         # Connect our own signal to handle thumbnail ready events
         self.thumbnailReady.connect(self._on_thumbnail_ready)
@@ -373,30 +418,16 @@ class ThumbnailModel(QAbstractListModel):
                 )
             )
 
-        # Scan for folders
+        # Only the names are read here: listing is one request, but each
+        # folder's statistics take several, which froze the UI for minutes on
+        # a network mount with many subfolders.
         folders: List[ThumbnailEntry] = []
         try:
-            scanned = scandir_unique(self._current_directory)
-            for entry in scanned:
+            for entry in scandir_unique(self._current_directory):
                 if entry.is_dir() and not entry.name.startswith("."):
-                    folder_path = Path(entry.path)
-                    try:
-                        stat_info = entry.stat()
-                        mtime_ns = stat_info.st_mtime_ns
-                    except OSError:
-                        mtime_ns = 0
-
-                    folder_stats = read_folder_stats(folder_path)
-                    if folder_stats is None:
-                        folder_stats = count_images_in_folder(folder_path)
-
                     folders.append(
                         ThumbnailEntry(
-                            path=folder_path,
-                            name=entry.name,
-                            is_folder=True,
-                            folder_stats=folder_stats,
-                            mtime_ns=mtime_ns,
+                            path=Path(entry.path), name=entry.name, is_folder=True
                         )
                     )
         except OSError as e:
@@ -404,8 +435,104 @@ class ThumbnailModel(QAbstractListModel):
 
         # Sort folders alphabetically
         folders.sort(key=lambda e: e.name.lower())
+        self._load_folder_details(folders)
         entries.extend(folders)
         return entries
+
+    def _load_folder_details(self, folders: List[ThumbnailEntry]) -> None:
+        """Fill in what is ready soon; the rest arrives in _apply_folder_details."""
+        self._cancel_folder_details()
+        if not folders:
+            return
+
+        # Until its new numbers arrive, a folder keeps the ones it showed.
+        shown = {e.path: e for e in self._entries if e.is_folder}
+        for entry in folders:
+            old = shown.get(entry.path)
+            if old is not None:
+                entry.folder_stats = old.folder_stats
+                entry.mtime_ns = old.mtime_ns
+
+        if self._folder_executor is None:
+            self._folder_executor = create_daemon_threadpool_executor(
+                max_workers=_FOLDER_STATS_WORKERS, thread_name_prefix="FolderStats"
+            )
+        try:
+            futures = [
+                self._folder_executor.submit(_read_folder_details, entry.path)
+                for entry in folders
+            ]
+        except RuntimeError:
+            log.warning("Folder statistics executor failed (shutting down?)")
+            return
+        self._folder_futures = futures
+        wait_for_futures(futures, timeout=_FOLDER_STATS_WAIT_SECONDS)
+
+        token = self._folder_token
+        for entry, future in zip(folders, futures):
+            if future.done():
+                try:
+                    entry.mtime_ns, entry.folder_stats = future.result()
+                except Exception:
+                    log.exception("Could not read statistics of %s", entry.path)
+            else:
+                future.add_done_callback(
+                    partial(self._on_folder_details_done, token, entry.path)
+                )
+
+    def _cancel_folder_details(self) -> None:
+        """Drop the folder statistics still queued, and ignore those running."""
+        self._folder_token += 1
+        for future in self._folder_futures:
+            future.cancel()
+        self._folder_futures = []
+
+    def _on_folder_details_done(self, token: int, path: Path, future: Future) -> None:
+        """Runs on a worker thread: queue the result for the UI thread."""
+        if future.cancelled():
+            return
+        try:
+            details = future.result()
+        except Exception:
+            log.exception("Could not read statistics of %s", path)
+            return
+        self._folder_results.append((token, path, details))
+        try:
+            self._folderDetailsReady.emit()
+        except RuntimeError:
+            pass  # the model was deleted while the folder was being read
+
+    @Slot()
+    def _apply_folder_details(self) -> None:
+        """Update the folder tiles whose statistics have arrived."""
+        results: Dict[Path, _FolderDetails] = {}
+        while self._folder_results:
+            token, path, details = self._folder_results.popleft()
+            if token == self._folder_token:
+                results[path] = details
+        if not results:
+            return
+        # Look rows up now: some may have been removed since the scan.
+        for row, entry in enumerate(self._entries):
+            if not entry.is_folder or entry.path not in results:
+                continue
+            mtime_ns, stats = results[entry.path]
+            roles = []
+            if stats != entry.folder_stats:
+                entry.folder_stats = stats
+                roles.append(self.FolderStatsRole)
+            if mtime_ns != entry.mtime_ns:
+                entry.mtime_ns = mtime_ns
+                roles += [self.MtimeNsRole, self.ThumbnailSourceRole]
+            if roles:
+                index = self.index(row, 0)
+                self.dataChanged.emit(index, index, roles)
+
+    def shutdown(self) -> None:
+        """Stop reading folder statistics. Does not wait for running reads."""
+        self._cancel_folder_details()
+        if self._folder_executor is not None:
+            self._folder_executor.shutdown(wait=False, cancel_futures=True)
 
     def _add_folders_to_entries(self):
         """Scan for folders and add them to self._entries."""
@@ -877,6 +1004,7 @@ class ThumbnailModel(QAbstractListModel):
         """
         self._base_directory = base_directory.resolve()
         self._current_directory = current_directory.resolve()
+        self._cancel_folder_details()
         had_selection = bool(self._selected_indices)
         self._selected_indices.clear()
         self._last_selected_index = None

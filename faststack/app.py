@@ -12492,6 +12492,8 @@ class AppController(
             "index scan",
             wait=False,
         )
+        if getattr(self, "_thumbnail_model", None):
+            self._thumbnail_model.shutdown()
         self._safe_shutdown_executor(
             getattr(self, "_stack_paint_executor", None),
             "stack paint",

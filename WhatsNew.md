@@ -15,6 +15,7 @@ The highlights of each version. Every change is listed in the
 
 ## Unreleased
 
+- Folders with many subfolders on a network drive open without freezing.
 - Editing feels quicker on computers with many cores: sliders and auto adjust redraw much faster.
 - Ctrl+Z brings the photo back sharp, and out of the batch if editing put it there.
 - Saving an edit keeps ratings, keywords and captions from Lightroom, and the photo's full color detail.
