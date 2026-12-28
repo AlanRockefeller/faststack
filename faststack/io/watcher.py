@@ -198,7 +198,9 @@ class Watcher:
         None so ``is_alive()`` never claims a healthy observer.
         """
         if self.observer and self.observer.is_alive():
-            return True  # Already running
+            if all(emitter.is_alive() for emitter in self.observer.emitters):
+                return True  # Already running
+            self.stop()  # It outlives its watch when the folder is deleted.
 
         if not self.directory.is_dir():
             log.warning(f"Cannot watch non-existent directory: {self.directory}")

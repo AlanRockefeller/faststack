@@ -33,8 +33,11 @@ FOLDER_NAME = "editor_originals"
 # A copy whose JPG the editor has not touched by then is dropped.
 MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 
-# The start-up pass runs on a worker, everything else on the GUI thread.
-_lock = threading.RLock()
+# Folders are settled on workers, everything else runs on the GUI thread. One
+# lock per photo folder, held while its files are looked at: a drive that stopped
+# answering must not hold up photos elsewhere. Never take a second one.
+_folder_locks: dict[str, threading.RLock] = {}
+_folder_locks_guard = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -60,13 +63,18 @@ def _path_key(path: Path) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 
+def _lock_for(jpg: Path) -> threading.RLock:
+    with _folder_locks_guard:
+        return _folder_locks.setdefault(_path_key(jpg.parent), threading.RLock())
+
+
 def hold(jpg: Path) -> Optional[HeldOriginal]:
     """Copy *jpg* to the data folder. None (logged) when that fails."""
     root = _root()
     name = uuid.uuid4().hex
     copy = root / f"{name}{jpg.suffix}"
     record = root / f"{name}.json"
-    with _lock:
+    with _lock_for(jpg):
         try:
             make_private_dir(root)
             stat = jpg.stat()
@@ -111,16 +119,22 @@ def hold(jpg: Path) -> Optional[HeldOriginal]:
 
 def drop(held: HeldOriginal) -> None:
     """Delete a copy that is not needed."""
-    with _lock:
-        # The copy first: a record without a copy is tidied up by _load_all.
-        for path in (held.copy, held.record):
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                log.warning("Could not remove %s", path)
+    with _lock_for(held.jpg):
+        _remove(held)
+
+
+def _remove(held: HeldOriginal) -> None:
+    # The copy first: a record without a copy is tidied up by _load_all.
+    for path in (held.copy, held.record):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            log.warning("Could not remove %s", path)
 
 
 def _load_all() -> list[HeldOriginal]:
+    """Every held copy. Needs no lock: it reads only the data folder, where a
+    copy is there before its record and gone before it."""
     found: list[HeldOriginal] = []
     try:
         records = sorted(_root().glob("*.json"))
@@ -138,13 +152,15 @@ def _load_all() -> list[HeldOriginal]:
                 float(data["held_at"]),
                 data.get("device"),
             )
+        except FileNotFoundError:
+            continue  # dropped meanwhile
         except (OSError, ValueError, KeyError, TypeError):
             log.warning("Unreadable record of an editor original: %s", record)
             continue
         if held.copy.is_file():
             found.append(held)
         else:
-            drop(held)
+            _remove(held)
     return found
 
 
@@ -177,7 +193,7 @@ def _drive_is_connected(held: HeldOriginal) -> bool:
 def find(jpg: Path) -> Optional[HeldOriginal]:
     """The copy of *jpg* as it is now, if one is held: pressing P again uses it."""
     key = _path_key(jpg)
-    with _lock:
+    with _lock_for(jpg):
         for held in _load_all():
             try:
                 if _path_key(held.jpg) == key and _has_same_content(held):
@@ -223,7 +239,7 @@ def put_beside(
     in_use: backups that Ctrl+Z will need, each for its own step."""
     from faststack.imaging.editor import create_backup_file
 
-    with _lock:
+    with _lock_for(held.jpg):
         try:
             backup = _identical_backup(held, in_use)
         except OSError:
@@ -248,16 +264,18 @@ def settle(folder: Optional[Path] = None, *, skip: Collection[Path] = ()) -> int
     """
     folder_key = _path_key(folder) if folder is not None else None
     made = 0
-    with _lock:
-        for held in _load_all():
-            old = time.time() - held.held_at > MAX_AGE_SECONDS
-            if held.copy in skip:
+    for held in _load_all():
+        old = time.time() - held.held_at > MAX_AGE_SECONDS
+        if held.copy in skip:
+            continue
+        if folder_key is None:
+            if not old:
                 continue
-            if folder_key is None:
-                if not old:
-                    continue
-            elif _path_key(held.jpg.parent) != folder_key:
-                continue
+        elif _path_key(held.jpg.parent) != folder_key:
+            continue
+        with _lock_for(held.jpg):
+            if not held.copy.is_file():
+                continue  # finished by another thread since it was listed
             try:
                 if not held.jpg.exists():
                     # Deleted or renamed, or on a drive that is not connected.

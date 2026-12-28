@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -18,6 +18,7 @@ from faststack.io.executable_validator import (
     resolve_app_bundle,
     validate_executable_path,
 )
+from faststack.util.executors import create_daemon_threadpool_executor
 
 log = logging.getLogger(__name__)
 
@@ -151,6 +152,26 @@ def _readable_input(input_path: Path) -> Optional[Path]:
         return None
 
 
+def _readable_inputs(input_files: List[Path]) -> Optional[List[Path]]:
+    """The resolved paths of all files, or None as soon as one is unreadable.
+
+    All at once: on a network drive each file takes several round trips, and
+    the caller is the UI thread. Daemon workers, so that a read still under way
+    after a failure is left behind.
+    """
+    pool = create_daemon_threadpool_executor(
+        min(32, len(input_files)), thread_name_prefix="StackInput"
+    )
+    try:
+        futures = [pool.submit(_readable_input, path) for path in input_files]
+        for future in as_completed(futures):
+            if future.result() is None:
+                return None
+        return [future.result() for future in futures]
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def launch_focus_stacker(
     input_files: List[Path],
     on_exit: Optional[ExitCallback] = None,
@@ -171,13 +192,9 @@ def launch_focus_stacker(
         log.warning("No files selected to open in the focus stacker.")
         return False, None
 
-    # All at once: on a network drive each file takes several round trips, and
-    # the caller is the UI thread.
-    with ThreadPoolExecutor(max_workers=min(32, len(input_files))) as pool:
-        checked = list(pool.map(_readable_input, input_files))
-    if None in checked:
+    validated_files = _readable_inputs(input_files)
+    if validated_files is None:
         return False, None
-    validated_files = [path for path in checked if path is not None]
 
     if _is_openfocus_target(target):
         if target.is_dir() or target.name.casefold() == "main.py":

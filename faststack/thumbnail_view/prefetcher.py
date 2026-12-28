@@ -375,6 +375,9 @@ class ThumbnailPrefetcher:
             rgb_array = self._decode_image(
                 path, size, timer=timer, jpeg_data=preview.jpeg if preview else None
             )
+            if rgb_array is None and preview is not None:
+                preview = None  # damaged; the photo itself may be fine
+                rgb_array = self._decode_image(path, size, timer=timer)
 
             if rgb_array is None:
                 return None

@@ -82,6 +82,8 @@ def is_network_path(path: Union[str, Path]) -> bool:
     """
     text = os.path.abspath(str(path))
     if sys.platform == "win32":
+        if text.casefold().startswith("\\\\?\\unc\\"):
+            return True
         if text.startswith("\\\\"):
             return not text.startswith(("\\\\?\\", "\\\\.\\"))
         try:

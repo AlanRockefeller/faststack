@@ -1030,8 +1030,13 @@ class AppController(
         )
         self._raw_develop_known: Dict[str, bool] = {}
         self._remembered_image_dir: Optional[Path] = None
-        self._raw_develop_check_running = False
+        # Photos being checked. Several at once, so that a check stuck on a
+        # drive that stopped answering does not hold up the next photo's.
+        self._raw_develop_checks: Set[str] = set()
         self._raw_develop_check_pending: Optional[ImageFile] = None
+        self._raw_develop_executor = create_daemon_threadpool_executor(
+            max_workers=self._MAX_RAW_DEVELOP_CHECKS, thread_name_prefix="RawCheck"
+        )
         self._focusStackerFailed.connect(
             self._on_focus_stacker_failed, Qt.ConnectionType.QueuedConnection
         )
@@ -1639,11 +1644,17 @@ class AppController(
         (or queues) a check on a worker, and a changed answer is announced.
         Code that acts on the develop uses is_valid_raw_scene().
         """
-        if self._raw_develop_check_running:
+        self._request_raw_develop_check(image_file)
+        return self._raw_develop_known.get(str(image_file.raw_scene_path), False)
+
+    def _request_raw_develop_check(self, image_file: ImageFile) -> None:
+        if (
+            str(image_file.raw_scene_path) in self._raw_develop_checks
+            or len(self._raw_develop_checks) >= self._MAX_RAW_DEVELOP_CHECKS
+        ):
             self._raw_develop_check_pending = image_file
         else:
             self._start_raw_develop_check(image_file)
-        return self._raw_develop_known.get(str(image_file.raw_scene_path), False)
 
     def _start_raw_develop_check(self, image_file: ImageFile) -> None:
         def _worker() -> None:
@@ -1655,26 +1666,27 @@ class AppController(
             finally:
                 self._rawDevelopChecked.emit(image_file, exists)
 
-        self._raw_develop_check_running = True
+        key = str(image_file.raw_scene_path)
+        self._raw_develop_checks.add(key)
         try:
-            self._exif_executor.submit(_worker)
+            self._raw_develop_executor.submit(_worker)
         except RuntimeError:  # shut down
-            self._raw_develop_check_running = False
+            self._raw_develop_checks.discard(key)
 
     @Slot(object, bool)
     def _on_raw_develop_checked(self, image_file: ImageFile, exists: bool) -> None:
-        self._raw_develop_check_running = False
+        key = str(image_file.raw_scene_path)
+        self._raw_develop_checks.discard(key)
         if self._shutting_down:
             return
         pending, self._raw_develop_check_pending = (
             self._raw_develop_check_pending,
             None,
         )
-        key = str(image_file.raw_scene_path)
         changed = self._raw_develop_known.get(key, False) != exists
         self._raw_develop_known[key] = exists
         if pending is not None:
-            self._start_raw_develop_check(pending)
+            self._request_raw_develop_check(pending)
         if (
             changed
             and self.ui_state
@@ -5915,6 +5927,7 @@ class AppController(
 
     _NAV_RECORDS_MAX = 96
     _NAV_SETTLE_MS = 400
+    _MAX_RAW_DEVELOP_CHECKS = 4
     _NAV_SUMMARY_DEADLINE_MS = 1800
     # Upper bound on how long --loupe startup may throttle speculative decodes.
     # The real release is the first Ready frame; this only guarantees that a
@@ -8074,12 +8087,13 @@ class AppController(
         """
         log.info("Launching focus stacker with %d files.", len(files))
         unique_files = list(dict.fromkeys(files))
-        started = time.monotonic()
 
-        def report_early_failure(returncode: int, last_line: str) -> None:
+        def report_early_failure(
+            returncode: int, last_line: str, ran_seconds: float
+        ) -> None:
             # Worker thread. A successful start only means the process exists:
             # a stacker with a missing library dies a moment later, unseen.
-            if returncode != 0 and time.monotonic() - started < 30:
+            if returncode != 0 and ran_seconds < 30:
                 self._focusStackerFailed.emit(last_line or f"exit status {returncode}")
 
         success, launch = launch_focus_stacker(
@@ -12793,6 +12807,11 @@ class AppController(
         self._safe_shutdown_executor(
             getattr(self, "_index_executor", None),
             "index scan",
+            wait=False,
+        )
+        self._safe_shutdown_executor(
+            getattr(self, "_raw_develop_executor", None),
+            "RAW develop check",
             wait=False,
         )
         self._safe_shutdown_executor(
