@@ -150,6 +150,33 @@ class ImageDirectoryEventHandler(FileSystemEventHandler):
         self.callback(event.src_path)
 
 
+class HeldCallback:
+    """Keeps a watcher's events until release(), then passes them on.
+
+    A folder is watched before it is scanned, and becomes the open folder only
+    later. Its events must reach the controller after that, or they would be
+    spent on the folder still open.
+    """
+
+    def __init__(self, callback):
+        self._callback = callback
+        self._held: Optional[list] = []
+        self._lock = threading.Lock()
+
+    def __call__(self, path=None) -> None:
+        with self._lock:
+            if self._held is not None:
+                self._held.append(path)
+                return
+        self._callback(path)
+
+    def release(self) -> None:
+        with self._lock:
+            held, self._held = self._held or [], None
+        for path in dict.fromkeys(held):
+            self._callback(path)
+
+
 class Watcher:
     """Manages the filesystem observer."""
 
@@ -170,12 +197,12 @@ class Watcher:
         the half-built Observer is torn down, and ``self.observer`` is left
         None so ``is_alive()`` never claims a healthy observer.
         """
+        if self.observer and self.observer.is_alive():
+            return True  # Already running
+
         if not self.directory.is_dir():
             log.warning(f"Cannot watch non-existent directory: {self.directory}")
             return False
-
-        if self.observer and self.observer.is_alive():
-            return True  # Already running
 
         # Create a new observer instance every time, as it cannot be restarted.
         # Construction is inside the try too: selecting a backend can already

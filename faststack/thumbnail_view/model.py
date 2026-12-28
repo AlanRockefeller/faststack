@@ -54,6 +54,15 @@ _FOLDER_STATS_WAIT_SECONDS = 0.15
 _FolderDetails = Tuple[int, Optional[FolderStats]]
 
 
+def list_subfolders(directory: Path) -> List[Tuple[Path, str]]:
+    """(path, name) of the folders the grid shows. Asks the disk."""
+    return [
+        (Path(entry.path), entry.name)
+        for entry in scandir_unique(directory)
+        if entry.is_dir() and not entry.name.startswith(".")
+    ]
+
+
 def _read_folder_details(folder_path: Path) -> _FolderDetails:
     """Everything a folder tile needs from disk. Runs on a worker thread."""
     try:
@@ -219,6 +228,8 @@ class ThumbnailModel(QAbstractListModel):
         self._id_to_row: Dict[str, int] = {}
         # Normalized-path → row index for O(1) find_image_index() lookups
         self._path_to_row: Dict[str, int] = {}
+
+        self._listed_subfolders: Optional[Tuple[Path, List[Tuple[Path, str]]]] = None
 
         # Folder statistics are read by a pool created on first use. The token
         # changes with every folder scan, so a slow result of an earlier scan
@@ -421,23 +432,35 @@ class ThumbnailModel(QAbstractListModel):
         # Only the names are read here: listing is one request, but each
         # folder's statistics take several, which froze the UI for minutes on
         # a network mount with many subfolders.
-        folders: List[ThumbnailEntry] = []
+        listed = self._listed_subfolders
+        self._listed_subfolders = None
         try:
-            for entry in scandir_unique(self._current_directory):
-                if entry.is_dir() and not entry.name.startswith("."):
-                    folders.append(
-                        ThumbnailEntry(
-                            path=Path(entry.path), name=entry.name, is_folder=True
-                        )
-                    )
+            if listed is not None and listed[0] == self._current_directory:
+                subfolders = listed[1]
+            else:
+                subfolders = list_subfolders(self._current_directory)
         except OSError as e:
             log.warning("Error scanning directory %s: %s", self._current_directory, e)
+            subfolders = []
+        folders = [
+            ThumbnailEntry(path=path, name=name, is_folder=True)
+            for path, name in subfolders
+        ]
 
         # Sort folders alphabetically
         folders.sort(key=lambda e: e.name.lower())
         self._load_folder_details(folders)
         entries.extend(folders)
         return entries
+
+    def set_listed_subfolders(
+        self, directory: Path, subfolders: Optional[List[Tuple[Path, str]]]
+    ) -> None:
+        """Hand over a fresh list_subfolders() result for the next scan of
+        *directory*, so that it does not ask the disk. None takes it back."""
+        self._listed_subfolders = (
+            None if subfolders is None else (directory, subfolders)
+        )
 
     def _load_folder_details(self, folders: List[ThumbnailEntry]) -> None:
         """Fill in what is ready soon; the rest arrives in _apply_folder_details."""
