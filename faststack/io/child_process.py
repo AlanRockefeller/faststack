@@ -24,10 +24,14 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 
 from faststack import wayland_drag
 
 log = logging.getLogger(__name__)
+
+# Called on a worker thread with (exit status, last output line or "").
+ExitCallback = Callable[[int, str], None]
 
 # Lines relayed from external tools. setup_logging() pins this logger at INFO
 # so they show by default: they stand in for what the tool used to write
@@ -184,8 +188,10 @@ class ToolOutputRelay:
     read for a short grace period only.
     """
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, on_exit: ExitCallback | None = None):
         self.name = name
+        self._on_exit = on_exit
+        self._last_line = ""
         fd, path = tempfile.mkstemp(prefix="faststack-tool-", suffix=".log")
         self._write_fd: int | None = fd
         self._path: str | None = path
@@ -259,6 +265,8 @@ class ToolOutputRelay:
             if isinstance(returncode, int):
                 level = logging.WARNING if returncode != 0 else logging.INFO
                 tool_log.log(level, "[%s] exited with status %s", self.name, returncode)
+                if self._on_exit is not None:
+                    self._on_exit(returncode, self._last_line)
         except Exception:
             log.debug("Output relay for %s stopped", self.name, exc_info=True)
         finally:
@@ -292,6 +300,7 @@ class ToolOutputRelay:
     def _emit(self, raw: bytes) -> None:
         text = raw.decode("utf-8", "replace").rstrip()
         if text:
+            self._last_line = text.strip()
             tool_log.info("[%s] %s", self.name, text)
 
     def _close_write_end(self) -> None:
@@ -319,7 +328,9 @@ class ToolOutputRelay:
                 pass
 
 
-def launch_with_relayed_output(args, *, name: str, **popen_kwargs) -> subprocess.Popen:
+def launch_with_relayed_output(
+    args, *, name: str, on_exit: ExitCallback | None = None, **popen_kwargs
+) -> subprocess.Popen:
     """Start ``args`` with its stdout/stderr relayed to the log as ``[name]`` lines.
 
     Replaces ``subprocess.Popen(args, shell=False, **child_popen_kwargs())``
@@ -327,9 +338,10 @@ def launch_with_relayed_output(args, *, name: str, **popen_kwargs) -> subprocess
     child and logs its exit status. ``popen_kwargs`` may carry ``cwd``,
     ``stdin``, ``close_fds``, ``creationflags`` and the like, but not
     ``stdout``, ``stderr``, ``env`` or ``shell``. The shell is never used.
+    ``on_exit`` runs on a worker thread once the child has exited.
     """
     try:
-        relay = ToolOutputRelay(name)
+        relay = ToolOutputRelay(name, on_exit)
     except OSError as exc:
         # No usable temp file: the tool matters more than the prefix.
         log.warning(
@@ -340,7 +352,7 @@ def launch_with_relayed_output(args, *, name: str, **popen_kwargs) -> subprocess
         process = subprocess.Popen(
             args, shell=False, **child_popen_kwargs(), **popen_kwargs
         )
-        reap_in_background(process, name)
+        reap_in_background(process, name, on_exit)
         return process
     try:
         process = subprocess.Popen(
@@ -353,7 +365,9 @@ def launch_with_relayed_output(args, *, name: str, **popen_kwargs) -> subprocess
     return process
 
 
-def reap_in_background(process: subprocess.Popen, name: str) -> None:
+def reap_in_background(
+    process: subprocess.Popen, name: str, on_exit: ExitCallback | None = None
+) -> None:
     """Wait for ``process`` on a daemon thread so it never lingers as a zombie.
 
     For children started without an output relay (the relay reaps its own
@@ -367,5 +381,7 @@ def reap_in_background(process: subprocess.Popen, name: str) -> None:
         returncode = process.wait()
         if returncode != 0:
             log.warning("%s exited with status %s", name, returncode)
+        if on_exit is not None:
+            on_exit(returncode, "")
 
     threading.Thread(target=_wait, name=f"reap-{name}", daemon=True).start()

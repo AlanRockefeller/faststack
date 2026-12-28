@@ -637,6 +637,7 @@ class AppController(
     _loupeSourceDecodeReady = Signal(object)  # Held loupe source finished decoding
     _frameSwapObserved = Signal(float)  # render-thread timestamp -> GUI thread
     _cacheWarningRaised = Signal(str)  # cache workers -> GUI status message
+    _focusStackerFailed = Signal(str)  # stacker died at startup: its last output line
     _preloadProgressReady = Signal(object)  # Worker counters -> GUI thread
     _indexScanReady = Signal(object)  # {"epoch", "result"} payload -> GUI thread
     _editorLoadReady = Signal(object)
@@ -993,6 +994,9 @@ class AppController(
         self._eviction_counts: Counter[str] = Counter()
         self._cacheWarningRaised.connect(
             self.update_status_message, Qt.ConnectionType.QueuedConnection
+        )
+        self._focusStackerFailed.connect(
+            self._on_focus_stacker_failed, Qt.ConnectionType.QueuedConnection
         )
         self.display_ready = False  # Track if display size has been reported
         self.pending_prefetch_index: Optional[int] = None  # Deferred prefetch index
@@ -7976,7 +7980,17 @@ class AppController(
         """
         log.info("Launching focus stacker with %d files.", len(files))
         unique_files = list(dict.fromkeys(files))
-        success, launch = launch_focus_stacker(unique_files)
+        started = time.monotonic()
+
+        def report_early_failure(returncode: int, last_line: str) -> None:
+            # Worker thread. A successful start only means the process exists:
+            # a stacker with a missing library dies a moment later, unseen.
+            if returncode != 0 and time.monotonic() - started < 30:
+                self._focusStackerFailed.emit(last_line or f"exit status {returncode}")
+
+        success, launch = launch_focus_stacker(
+            unique_files, on_exit=report_early_failure
+        )
         if success and launch:
             self._track_helicon_launch(launch)
 
@@ -7998,6 +8012,14 @@ class AppController(
             self._metadata_cache_index = (-1, -1)  # Invalidate cache
 
         return success
+
+    @Slot(str)
+    def _on_focus_stacker_failed(self, reason: str) -> None:
+        self.update_status_message(
+            f"The focus stacker closed with an error: {reason[:200]}",
+            timeout=15000,
+            color="#FFD54F",
+        )
 
     def _track_helicon_launch(self, launch: FocusStackerLaunch) -> None:
         """Track a stacker child and retain any Helicon manifest until exit."""

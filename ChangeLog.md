@@ -4,6 +4,7 @@ Todo: More testing Linux / Mac. Create Windows .exe. Write better documentation 
 
 ## Unreleased
 
+- Enter on a stack says so when the focus stacker closes with an error right after starting, and shows its last message, such as a missing Python module. FastStack only said the stack was launched, and nothing appeared.
 - Opening a folder with many subfolders on a network drive (such as sshfs) no longer freezes FastStack until the system says it is not responding. The grid read the photo counts of every subfolder, one after another, before showing anything. The folders now appear first and their counts fill in as they arrive, read 16 at a time.
 - Linux: the file and folder pickers no longer read the files in the folder they show. Qt read the start of every file whose name does not tell its type, hidden ones such as ~/.git-credentials included, to choose an icon, which could set off security software. Such files may now show a generic icon and the type "Unknown". The folder picker shown at startup is now the same one as in Settings.
 - Ctrl+Z on unsaved edits brings the photo back sharp. It came back as the small, soft picture used while browsing, and stayed that way until you moved to another photo. The same happened after discarding unsaved edits to open the photo in the image editor (P), after changing the color mode, the saturation or the decoder preference, and after batch auto levels.

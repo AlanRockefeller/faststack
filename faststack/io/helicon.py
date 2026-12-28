@@ -12,7 +12,7 @@ from typing import List, Optional, Tuple
 
 from faststack.config import config
 from faststack.io.arguments import parse_external_arguments
-from faststack.io.child_process import launch_with_relayed_output
+from faststack.io.child_process import ExitCallback, launch_with_relayed_output
 from faststack.io.executable_validator import (
     resolve_app_bundle,
     validate_executable_path,
@@ -138,6 +138,7 @@ def validate_focus_stacker_path(path: str) -> Tuple[bool, str]:
 
 def launch_focus_stacker(
     input_files: List[Path],
+    on_exit: Optional[ExitCallback] = None,
 ) -> Tuple[bool, Optional[FocusStackerLaunch]]:
     """Launch OpenFocus or Helicon Focus with the provided source images."""
     configured = config.get("helicon", "exe")
@@ -197,6 +198,7 @@ def launch_focus_stacker(
             process = launch_with_relayed_output(
                 args,
                 name="OpenFocus",
+                on_exit=on_exit,
                 cwd=str(working_directory),
                 stdin=subprocess.DEVNULL,
                 close_fds=True,
@@ -248,6 +250,7 @@ def launch_focus_stacker(
         process = launch_with_relayed_output(
             args,
             name="Helicon Focus",
+            on_exit=on_exit,
             stdin=subprocess.DEVNULL,
             close_fds=True,  # Close unused file descriptors
         )
