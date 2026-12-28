@@ -106,7 +106,12 @@ from faststack.io.variants import (
     get_group_key_for_path,
     norm_path,
 )
-from faststack.io.sidecar import SidecarManager, own_writes, written_since
+from faststack.io.sidecar import (
+    SidecarManager,
+    is_being_written,
+    own_writes,
+    written_since,
+)
 from faststack.io.network_fs import drive_of
 from faststack.io.session import SessionRegistry, respawn_for_directory
 from faststack.io.watcher import HeldCallback, Watcher
@@ -371,6 +376,10 @@ def _awb_direction(value: float, pos_label: str, neg_label: str) -> str:
     if abs(value) < _AWB_LABEL_EPS:
         return "neutral"
     return pos_label if value > 0 else neg_label
+
+
+# How long opening a folder waits for a save of its sidecar that is under way.
+_SIDECAR_WRITE_WAIT_SECONDS = 2.0
 
 
 @dataclass
@@ -10001,6 +10010,8 @@ class AppController(
             # photos listed now. Switch when it has closed.
             QTimer.singleShot(100, lambda: self._on_directory_prepared(payload))
             return
+        if self._reload_outdated_sidecar(payload):
+            return  # comes back here when it is done
 
         self._directory_switch_waiting = None
         message, self._directory_switch_message = self._directory_switch_message, None
@@ -10018,6 +10029,50 @@ class AppController(
         self._commit_directory_switch(prepared, update_base)
         if payload["opened"]:
             payload["opened"]()
+
+    def _reload_outdated_sidecar(self, payload: dict) -> bool:
+        """Load a prepared sidecar again, on a worker, if it was written since.
+
+        A save or an undo of a photo there, or the last position, can still be
+        on its way through the manager from the last visit. Waits for it, but
+        not for long: on a drive that stopped answering it never finishes.
+        """
+        prepared = payload["prepared"]
+        if (
+            prepared is None
+            or prepared.sidecar is None
+            or not written_since(prepared.directory, prepared.sidecar_writes)
+        ):
+            return False
+        deadline = payload.setdefault(
+            "sidecar_deadline", time.monotonic() + _SIDECAR_WRITE_WAIT_SECONDS
+        )
+        if is_being_written(prepared.directory) and time.monotonic() >= deadline:
+            return False
+
+        def _worker() -> None:
+            try:
+                while (
+                    is_being_written(prepared.directory)
+                    and time.monotonic() < deadline
+                    and payload["token"] == self._directory_switch_token
+                    and not self._shutting_down
+                ):
+                    time.sleep(0.02)
+                writes = own_writes(prepared.directory)
+                prepared.sidecar = SidecarManager(
+                    prepared.directory, prepared.watcher, debug=_debug_mode
+                )
+                prepared.sidecar_writes = writes
+            except Exception:
+                log.exception("Could not read %s again", prepared.sidecar.path)
+            self._directoryPrepared.emit(payload)
+
+        try:
+            self._directory_pools.get(drive_of(prepared.directory)[0]).submit(_worker)
+        except RuntimeError:  # shut down
+            pass
+        return True
 
     def _discard_prepared_directory(
         self, prepared: Optional[PreparedDirectory]
@@ -10096,12 +10151,9 @@ class AppController(
             prepared.snapshot,
         )
         self._originals_settled_for = target_dir if prepared.originals_settled else None
-        sidecar = prepared.sidecar
-        if sidecar is None or written_since(target_dir, prepared.sidecar_writes):
-            # Not read yet, or written since: a save or an undo of a photo there,
-            # or the last position, through the manager from the last visit.
-            sidecar = SidecarManager(target_dir, self.watcher, debug=_debug_mode)
-        self.sidecar = sidecar
+        self.sidecar = prepared.sidecar or SidecarManager(
+            target_dir, self.watcher, debug=_debug_mode
+        )
         self._adopt_saved_sort_mode()
         self.ui_state.sortModeChanged.emit()
         # Clearing stacks/batches is undone against one folder's sidecar, so

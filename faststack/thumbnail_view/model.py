@@ -23,6 +23,7 @@ from PySide6.QtCore import (
 )
 
 from faststack.io.indexer import DirectoryScanError, find_images
+from faststack.io.network_fs import drive_of
 from faststack.io.utils import (
     compute_path_hash,
     normalize_path_key,
@@ -35,7 +36,7 @@ from faststack.thumbnail_view.folder_stats import (
     read_folder_stats,
 )
 from faststack.util.executors import (
-    DaemonThreadPoolExecutor,
+    DrivePools,
     create_daemon_threadpool_executor,
 )
 
@@ -234,7 +235,11 @@ class ThumbnailModel(QAbstractListModel):
         # Folder statistics are read by a pool created on first use. The token
         # changes with every folder scan, so a slow result of an earlier scan
         # cannot replace a newer one. Workers append to _folder_results.
-        self._folder_executor: Optional[DaemonThreadPoolExecutor] = None
+        self._folder_pools = DrivePools(
+            lambda: create_daemon_threadpool_executor(
+                max_workers=_FOLDER_STATS_WORKERS, thread_name_prefix="FolderStats"
+            )
+        )
         self._folder_futures: List[Future] = []
         self._folder_token = 0
         self._folder_results: Deque[Tuple[int, Path, _FolderDetails]] = deque()
@@ -476,13 +481,11 @@ class ThumbnailModel(QAbstractListModel):
                 entry.folder_stats = old.folder_stats
                 entry.mtime_ns = old.mtime_ns
 
-        if self._folder_executor is None:
-            self._folder_executor = create_daemon_threadpool_executor(
-                max_workers=_FOLDER_STATS_WORKERS, thread_name_prefix="FolderStats"
-            )
         try:
             futures = [
-                self._folder_executor.submit(_read_folder_details, entry.path)
+                self._folder_pools.get(drive_of(entry.path)[0]).submit(
+                    _read_folder_details, entry.path
+                )
                 for entry in folders
             ]
         except RuntimeError:
@@ -554,8 +557,7 @@ class ThumbnailModel(QAbstractListModel):
     def shutdown(self) -> None:
         """Stop reading folder statistics. Does not wait for running reads."""
         self._cancel_folder_details()
-        if self._folder_executor is not None:
-            self._folder_executor.shutdown(wait=False, cancel_futures=True)
+        self._folder_pools.shutdown(wait=False, cancel_futures=True)
 
     def _add_folders_to_entries(self):
         """Scan for folders and add them to self._entries."""

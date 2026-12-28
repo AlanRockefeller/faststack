@@ -616,9 +616,9 @@ def _file_identity(path: Path) -> object:
     return os.path.normcase(os.path.abspath(str(path)))
 
 
-# How many writes of each sidecar this process has (started, finished). A manager
-# can be loaded on a worker while another one still saves to the same file: these
-# say so without asking the disk.
+# How many writes of each sidecar this process has (started, finished); a queued
+# one counts as started. A manager can be loaded on a worker while another one
+# still saves to the same file: these say so without asking the disk.
 _write_counts: dict[str, tuple[int, int]] = {}
 _write_counts_lock = threading.Lock()
 
@@ -640,13 +640,17 @@ def own_writes(directory: Path) -> tuple[int, int]:
         return _write_counts.get(_write_count_key(directory), (0, 0))
 
 
+def is_being_written(directory: Path) -> bool:
+    started, finished = own_writes(directory)
+    return started != finished
+
+
 def written_since(directory: Path, before: tuple[int, int]) -> bool:
     """Whether the sidecar may differ from one loaded after *before* was read.
 
     True during a write as well: the new file is in place before it finishes.
     """
-    started, finished = own_writes(directory)
-    return started != finished or (started, finished) != before
+    return is_being_written(directory) or own_writes(directory) != before
 
 
 class SidecarManager:
@@ -1309,6 +1313,7 @@ class SidecarManager:
             seq = self._latest_save_seq
             payload = _sidecar_to_json(self.data)
             self._dirty = True
+        _count_write(self.directory, started=1)
         return seq, payload
 
     def write_prepared(self, seq: int, ours: dict) -> str:
@@ -1326,6 +1331,12 @@ class SidecarManager:
         - ``"failed"``: I/O error (recorded in ``last_save_error``); the
           caller should retry with ``save()``, which reports it.
         """
+        try:
+            return self._write_prepared(seq, ours)
+        finally:
+            _count_write(self.directory, finished=1)
+
+    def _write_prepared(self, seq: int, ours: dict) -> str:
         with self._save_lock:
             with self._state_lock:
                 if seq != self._latest_save_seq:
