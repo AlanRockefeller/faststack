@@ -1,6 +1,6 @@
 # FastStack
 
-# Version 1.7.2 - December 26, 2026
+# Version 1.7.3 - December 28, 2026
 
 # By Alan Rockefeller
 
@@ -8,13 +8,13 @@ Ultra-fast, caching JPG viewer designed for culling and selecting RAW or JPG fil
 
 This tool is optimized for speed, using `libjpeg-turbo` for decoding, aggressive prefetching, and byte-aware LRU caches to provide a fluid experience when reviewing thousands of images.
 
-## What's New in 1.7.2
+## What's New in 1.7.3
 
-- **Fast browsing you can see:** hold `Shift+Left` or `Shift+Right` and the photos fly past, instead of the picture standing still until you let go.
-- **Windows installer:** adds FastStack to the Start menu without administrator rights, upgrades in place, and uninstalls without touching your settings or photos. The portable ZIP is still there.
-- **iNaturalist upload:** name plants, animals and other life too, not only fungi.
-- **An icon:** on the windows, the taskbar, the shortcuts and the macOS app.
-- **Tour:** a new step shows how to crop.
+- **Slow network drives:** opening a folder, moving between photos and launching a stack no longer freeze the window on drives such as sshfs, and thumbnails of OM System and Olympus photos load with far less data.
+- **Faster editing:** previews are drawn on up to 10 processor cores instead of one. On a 20-core computer, quick auto adjust on a 20 MP photo redraws almost four times faster; edits that were already quick gain less.
+- **Saved edits keep more:** ratings, keywords and captions from Lightroom, and the photo's full color resolution.
+- **Better undo:** `Ctrl+Z` brings the photo back sharp, takes it out of the batch if editing put it there, and stops a permanent delete that is still running.
+- **Safer batches and deletes:** Auto-Level Batch keeps your unsaved edits and touches only the photos in the batch, and permanent delete works when the disk is full (except on FAT, exFAT and some network drives).
 
 Highlights of earlier versions are in [WhatsNew.md](WhatsNew.md), and every change is in the [full changelog](ChangeLog.md).
 

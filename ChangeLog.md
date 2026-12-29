@@ -2,7 +2,7 @@
 
 Todo: More testing Linux / Mac. Create Windows .exe. Write better documentation / help. Add splash screen / icon. Fix raw image support.
 
-## Unreleased
+## 1.7.3 (2026-12-28)
 
 - Opening a folder on a slow network drive (such as sshfs) no longer freezes FastStack until the system says it is not responding. The window waited while the folder was read, and on a busy connection that could take minutes. The folder is now read in the background: the current one stays usable until the new one is ready, the status bar says "Opening ..." if it takes a moment, and clicking another folder meanwhile opens that one instead. A folder that cannot be opened now says why.
 - Grid thumbnails on a network drive (Linux and Windows) load with far less data for JPGs from OM System and Olympus cameras: about 0.4 MB instead of the whole photo, using the 1600x1200 preview the camera stores in the file. For all photos there, two are read at a time, so that they do not hold up everything else on the connection.
