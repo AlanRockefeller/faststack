@@ -21109,6 +21109,12 @@ def main(
             active_watchdog = watchdog.get("timer")
             if active_watchdog is not None:
                 active_watchdog.cancel()
+            # The window goes before the objects it uses. Left to Python's
+            # cleanup the order is chance, and QML that outlives uiState calls
+            # into a deleted object. Qt carries this out before app.exec()
+            # returns, without the GIL, so the render and image threads can
+            # finish what they are doing.
+            engine.deleteLater()
 
     app.aboutToQuit.connect(_shutdown_with_timeout)
 
