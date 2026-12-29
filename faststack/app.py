@@ -4528,19 +4528,30 @@ class AppController(
 
     @staticmethod
     def _duplicate_path_for(source: Path) -> Path:
-        """Return an unused duplicate filename next to source."""
-        first = source.with_name(f"{source.stem}_duplicate{source.suffix}")
-        if not first.exists():
-            return first
+        """Return an unused duplicate filename next to source.
 
+        A duplicate of a duplicate is numbered from the original's name
+        (``x_duplicate``, ``x_duplicate-2``, ``x_duplicate-3``). The names
+        older versions wrote (``x_duplicate2``, ``x_duplicate_duplicate``)
+        count as duplicates too.
+        """
+        stem = re.sub(r"(?<=.)(?:_duplicate(?:-?\d+)?)+$", "", source.stem)
+        # A JPG and a RAW with the same name are taken for one photo, so a name
+        # is free only if no image has it, whatever its extension.
+        taken = {
+            path.stem.casefold()
+            for path in map(Path, os.listdir(source.parent))
+            if path.suffix.lower() in JPG_EXTENSIONS | RAW_EXTENSIONS
+        }
+        name = f"{stem}_duplicate"
         counter = 2
-        while True:
-            candidate = source.with_name(
-                f"{source.stem}_duplicate{counter}{source.suffix}"
-            )
-            if not candidate.exists():
-                return candidate
+        while (
+            name.casefold() in taken
+            or source.with_name(f"{name}{source.suffix}").exists()
+        ):
+            name = f"{stem}_duplicate-{counter}"
             counter += 1
+        return source.with_name(f"{name}{source.suffix}")
 
     def _reindex_after_save(self, saved_path: str) -> bool:
         """Re-derive current_index to point at *saved_path* after a save.
@@ -6554,9 +6565,8 @@ class AppController(
             self.update_status_message("Current image file is missing.")
             return
 
-        duplicate_path = self._duplicate_path_for(source_path)
-
         try:
+            duplicate_path = self._duplicate_path_for(source_path)
             shutil.copy2(source_path, duplicate_path)
             stat = duplicate_path.stat()
         except OSError as exc:

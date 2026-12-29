@@ -33,6 +33,7 @@ Todo: More testing Linux / Mac. Create Windows .exe. Write better documentation 
 - macOS: favorites, uploaded marks and other flags saved by an old FastStack version show again. One JPG was counted as two of the same name, so its old entry was set aside. Folders already opened on a Mac keep the old entry set aside.
 - Lightroom catalog import: photos with capital letters in their names are marked now. The marks were written under names FastStack does not look up on Linux and macOS; if you imported there before, run the import again.
 - Quitting with Ctrl+C in the terminal no longer hangs or crashes now and then. It closed the window in the middle of whatever FastStack was doing at that moment: if a frame was just being drawn, the two waited for each other forever, and during a resize it crashed. It now closes the window the way clicking X does.
+- Actions > Duplicate Image on a photo that is already a duplicate numbers the copy: `photo_duplicate-2.jpg`, `photo_duplicate-3.jpg` and so on, instead of `photo_duplicate_duplicate.jpg`. Further copies of the original are numbered the same way (they were `photo_duplicate2.jpg`). A copy no longer gets a name that a RAW or JPG next to it already has: the two were taken for one photo, so deleting the copy could delete that RAW as well.
 
 ## 1.7.2 (2026-12-26)
 
