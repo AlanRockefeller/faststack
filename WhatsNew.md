@@ -13,6 +13,10 @@ number at release time (build-release.sh checks for it).
 The highlights of each version. Every change is listed in the
 [full changelog](ChangeLog.md).
 
+## Unreleased
+
+- Folders with ratings from older FastStack versions open much faster on a network drive.
+
 ## 1.7.3 (2026-12-28)
 
 - Folders on a network drive open without freezing, and OM System / Olympus thumbnails load faster there.

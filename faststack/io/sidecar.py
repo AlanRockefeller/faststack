@@ -9,12 +9,14 @@ import shutil
 import stat
 import threading
 import time
+import unicodedata
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Iterator, Literal, Optional, Union, overload
 
 from faststack.io.indexer import JPG_EXTENSIONS, RAW_EXTENSIONS
-from faststack.io.utils import atomic_write_text
+from faststack.io.utils import atomic_write_text, scandir_unique
 from faststack.models import EntryMetadata, Sidecar
 
 log = logging.getLogger(__name__)
@@ -599,6 +601,30 @@ def _directory_has_images(directory: Path) -> bool:
     return False
 
 
+def _folded_name(name: str) -> str:
+    """Equal for every spelling of a name that some file system treats as one."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
+
+
+def _jpeg_stem_counts(directory: Path) -> Optional[Counter[str]]:
+    """How many JPEG names *directory* lists per folded stem.
+
+    None when it cannot be listed, so that the caller has to ask per file.
+    """
+    try:
+        names = [entry.name for entry in scandir_unique(directory)]
+    except (FileNotFoundError, NotADirectoryError):
+        return Counter()
+    except OSError as exc:
+        log.debug("Could not list %s for its JPEG names: %s", directory, exc)
+        return None
+    return Counter(
+        _folded_name(path.stem)
+        for path in map(Path, names)
+        if path.suffix.lower() in JPG_EXTENSIONS
+    )
+
+
 def _file_identity(path: Path) -> object:
     """Equal for two names of one file, or None if ``path`` is no file.
 
@@ -686,15 +712,27 @@ class SidecarManager:
             self.save()
 
     def _record_ambiguous_legacy_keys(self) -> bool:
-        """Persist stem-only entries that currently match multiple JPEGs."""
+        """Persist stem-only entries that currently match multiple JPEGs.
+
+        Lists the folder once and looks up only the stems that several JPEGs
+        share. Looking up every entry took 6 round trips each: over 10 seconds
+        for 700 entries on a network drive, each time the folder was opened.
+        """
         recorded = set(self.data.ambiguous_legacy_keys)
         changed = False
+        stem_counts: dict[Path, Optional[Counter[str]]] = {}
         for key in self.data.entries:
             if key in recorded or Path(key).suffix.lower() in KNOWN_IMAGE_EXTENSIONS:
                 continue
             candidate = Path(key)
             if not candidate.is_absolute():
                 candidate = self.directory / candidate
+            parent = candidate.parent
+            if parent not in stem_counts:
+                stem_counts[parent] = _jpeg_stem_counts(parent)
+            counts = stem_counts[parent]
+            if counts is not None and counts[_folded_name(candidate.stem)] < 2:
+                continue
             matches = {
                 _file_identity(candidate.with_suffix(suffix))
                 for extension in JPG_EXTENSIONS
