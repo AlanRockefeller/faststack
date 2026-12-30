@@ -8124,22 +8124,121 @@ class AppController(
         if success and launch:
             self._track_helicon_launch(launch)
 
-            # Record stacking metadata
+            # Record stacking metadata, also for photos the filter hides
+            # (a restack can include them).
             today = date.today().isoformat()
-            for file_path in unique_files:
-                # Find the corresponding image file to get the stem
-                for img_file in self.image_files:
-                    # Match by either RAW pair or JPG path
-                    if img_file.raw_pair == file_path or img_file.path == file_path:
-                        meta = self.sidecar.get_metadata(img_file.path)
-                        meta.stacked = True
-                        meta.stacked_date = today
-                        break
+            image_by_file: Dict[Path, ImageFile] = {}
+            for img_file in [*self.image_files, *self._all_images]:
+                image_by_file.setdefault(img_file.path, img_file)
+                if img_file.raw_pair:
+                    image_by_file.setdefault(img_file.raw_pair, img_file)
+            stacked_images = [image_by_file.get(path) for path in unique_files]
+            for img_file in stacked_images:
+                if img_file is not None:
+                    meta = self.sidecar.get_metadata(img_file.path)
+                    meta.stacked = True
+                    meta.stacked_date = today
+            # Which files went together, for "Restack Current Stack". The inputs
+            # of an in-camera stack usually come from another folder; "Restack
+            # Source RAWs" finds those by itself.
+            if len(unique_files) > 1 and None not in stacked_images:
+                run = [path.name for path in unique_files]
+                with self.sidecar._state_lock:
+                    runs = self.sidecar.data.stack_runs
+                    runs[:] = [old for old in runs if old != run] + [run]
             # In the background: a failure is reported and stays dirty for retry.
             self._queue_sidecar_write()
             self._metadata_cache_index = (-1, -1)  # Invalidate cache
 
         return success
+
+    def _previous_stack_files(self, image: ImageFile) -> tuple[list[Path], int, bool]:
+        """The files *image* was last sent to the focus stacker with.
+
+        Returns (files still in the folder, number of files gone, whether the
+        launch was recorded). Stacks sent before launches were recorded are
+        worked out from the flags: the photos around this one that were stacked
+        on the same day. Two such stacks with no photo between them look like
+        one.
+        """
+        names = {path.name for path in (image.path, image.raw_pair) if path}
+        runs = self.sidecar.data.stack_runs
+        for run in reversed(runs):
+            if names.isdisjoint(run):
+                continue
+            by_name = {
+                path.name: path
+                for img in self._all_images
+                for path in (img.raw_pair, img.path)
+                if path
+            }
+            files = [by_name[name] for name in run if name in by_name]
+            return files, len(run) - len(files), True
+
+        recorded = {name for run in runs for name in run}
+        stacked_date = self.sidecar.get_metadata(image.path).stacked_date
+        images = {}
+        for img in self._all_images:
+            meta = self.sidecar.get_metadata(img.path, create=False, migrate=False)
+            if (
+                meta is not None
+                and meta.stacked
+                and meta.stacked_date == stacked_date
+                and img.path.name not in recorded
+                and (img.raw_pair is None or img.raw_pair.name not in recorded)
+            ):
+                images[self._key(img.path)] = img
+        current_key = self._key(image.path)
+        for group in self._path_groups_in_folder_order(set(images)):
+            members = [images[self._key(path)] for path in group]
+            if any(self._key(path) == current_key for path in group):
+                # RAW when there is one, as Enter does.
+                return [img.raw_pair or img.path for img in members], 0, False
+        return [], 0, False
+
+    @Slot()
+    def restack_current_stack(self) -> None:
+        """Send the stack the current photo belongs to to the stacker again."""
+        if (
+            self._is_grid_view_active
+            or not self.image_files
+            or self.current_index >= len(self.image_files)
+        ):
+            return
+        image = self.image_files[self.current_index]
+        meta = self.sidecar.get_metadata(image.path, create=False)
+        if meta is None or not meta.stacked:
+            self.update_status_message("This photo has not been stacked yet.")
+            return
+        files, gone, recorded = self._previous_stack_files(image)
+        if len(files) < 2:
+            self.update_status_message(
+                "The other photos of this stack are no longer in this folder."
+                if gone
+                else "Can't tell which photos this one was stacked with.",
+                timeout=8000,
+                color="#FFD54F",
+            )
+            return
+        log.info(
+            "Restacking %d files (%s, %d gone): %s",
+            len(files),
+            "recorded launch" if recorded else "worked out from the stacked flags",
+            gone,
+            [path.name for path in files],
+        )
+        if not self._launch_helicon_with_files(files):
+            self.update_status_message("Failed to launch focus stacker.")
+            return
+        self._metadata_cache_index = (-1, -1)
+        self.dataChanged.emit()
+        self.sync_ui_state()
+        message = f"Restacking {len(files)} photos: {files[0].name} to {files[-1].name}"
+        if gone:
+            message += f" ({gone} no longer in this folder)"
+        self.update_status_message(
+            message, timeout=8000, color="#FFD54F" if gone else ""
+        )
 
     @Slot(str)
     def _on_focus_stacker_failed(self, reason: str) -> None:

@@ -15,6 +15,7 @@ The highlights of each version. Every change is listed in the
 
 ## Unreleased
 
+- Restack Current Stack (Actions menu): send a stack you already ran to the focus stacker again.
 - Folders with ratings from older FastStack versions open much faster on a network drive.
 
 ## 1.7.3 (2026-12-28)

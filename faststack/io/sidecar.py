@@ -106,6 +106,7 @@ _FILE_KEY_ORDER = (
     "stacks",
     "stack_paths",
     "stack_order",
+    "stack_runs",
     "ambiguous_legacy_keys",
 )
 
@@ -152,9 +153,30 @@ def _sidecar_file_text(payload: dict) -> str:
     return "{" + ",\n".join(parts) + "}\n"
 
 
+def _clean_stack_runs(value) -> list[list[str]]:
+    """The usable stack runs in a payload value, detached from it."""
+    if not isinstance(value, list):
+        return []
+    return [
+        list(run)
+        for run in value
+        if isinstance(run, list) and run and all(isinstance(n, str) for n in run)
+    ]
+
+
+def _merge_stack_runs(base, ours, theirs) -> list[list[str]]:
+    """Runs are only ever added, so keep those of both writers."""
+    base, ours, theirs = map(_clean_stack_runs, (base, ours, theirs))
+    if ours == base:
+        return theirs
+    if theirs == base:
+        return ours
+    return theirs + [run for run in ours if run not in theirs]
+
+
 def _sidecar_to_json(sidecar: Sidecar) -> dict:
     """Return a detached JSON payload for a sidecar."""
-    return {
+    payload = {
         **copy.deepcopy(sidecar.unknown_fields),
         "version": sidecar.version,
         "last_index": sidecar.last_index,
@@ -168,6 +190,9 @@ def _sidecar_to_json(sidecar: Sidecar) -> dict:
         "stack_order": copy.deepcopy(sidecar.stack_order),
         "ambiguous_legacy_keys": list(sidecar.ambiguous_legacy_keys),
     }
+    if sidecar.stack_runs:
+        payload["stack_runs"] = copy.deepcopy(sidecar.stack_runs)
+    return payload
 
 
 def _sidecar_from_json(data: dict) -> Sidecar:
@@ -200,6 +225,7 @@ def _sidecar_from_json(data: dict) -> Sidecar:
         stacks=copy.deepcopy(data.get("stacks", [])),
         stack_paths=copy.deepcopy(data.get("stack_paths", [])),
         stack_order=copy.deepcopy(data.get("stack_order", [])),
+        stack_runs=_clean_stack_runs(data.get("stack_runs")),
         ambiguous_legacy_keys=[
             key for key in ambiguous_legacy_keys if isinstance(key, str) and key
         ],
@@ -514,6 +540,8 @@ def _merge_sidecar_payloads(base: dict, ours: dict, theirs: dict) -> dict:
                         item for item in source_items if isinstance(item, str) and item
                     )
             value = sorted(provenance)
+        elif key == "stack_runs":
+            value = _merge_stack_runs(base.get(key), ours.get(key), theirs.get(key))
         elif key in {"stacks", "stack_paths", "stack_order"} and stack_merge:
             value = {
                 "stacks": stack_merge[0],
@@ -1030,6 +1058,7 @@ class SidecarManager:
                     self.data.stacks[:] = merged_data.stacks
                     self.data.stack_paths[:] = merged_data.stack_paths
                     self.data.stack_order[:] = merged_data.stack_order
+                    self.data.stack_runs[:] = merged_data.stack_runs
                     self.data.ambiguous_legacy_keys[:] = (
                         merged_data.ambiguous_legacy_keys
                     )

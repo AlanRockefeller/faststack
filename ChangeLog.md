@@ -4,6 +4,7 @@ Todo: More testing Linux / Mac. Create Windows .exe. Write better documentation 
 
 ## Unreleased
 
+- Actions > Restack Current Stack sends the stack that the photo on screen was part of to the focus stacker again: the same files, in the same order. It is greyed out in the thumbnail grid and on photos that were not stacked. FastStack now records in faststack.json which files each launch sent. For stacks sent by an earlier version it takes the neighboring photos that were stacked on the same day, so two such stacks with no photo between them are sent as one.
 - Opening a folder on a network drive (such as sshfs) is much faster when its faststack.json has many old-style entries, written before entries included the file extension. FastStack looked up six possible file names for each entry, one after another, even in a folder without photos: over 10 seconds for 700 entries, on a connection with nothing else to do. It now lists the folder once.
 
 ## 1.7.3 (2026-12-28)

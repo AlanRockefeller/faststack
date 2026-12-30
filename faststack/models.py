@@ -140,6 +140,9 @@ class Sidecar:
     # Stable identities backing ``stacks`` for cross-process merge/remapping.
     stack_paths: List[List[str]] = dataclasses.field(default_factory=list)
     stack_order: List[str] = dataclasses.field(default_factory=list)
+    # File names of each stack sent to the focus stacker, in the order sent,
+    # latest last. "Restack Current Stack" sends the same files again.
+    stack_runs: List[List[str]] = dataclasses.field(default_factory=list)
     # Extensionless metadata from old releases is normally migrated to the
     # concrete JPEG that owns the stem.  If multiple JPEG extensions owned the
     # stem when migration was first attempted, remember that ambiguity so the

@@ -1138,6 +1138,19 @@ ApplicationWindow {
                     defaultTextColor: root.currentTextColor
                     onClicked: { if (root.uiStateRef) root.uiStateRef.launch_helicon(false); actionsMenu.close() }
                 }
+                // Send the stack this photo was part of to the stacker again
+                MenuActionItem {
+                    width: 220
+                    text: "Restack Current Stack"
+                    enabled: root.uiStateRef ? (!root.uiStateRef.isGridViewActive && root.uiStateRef.isStacked) : false
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
+                    onClicked: {
+                        if (root.controllerRef) root.controllerRef.restack_current_stack()
+                        actionsMenu.close()
+                    }
+                }
                 MenuActionItem {
                     width: 220
                     text: "iNaturalist upload"
