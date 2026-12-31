@@ -125,6 +125,8 @@ class EntryMetadata:
     # The colour chart photo W took this JPG's white balance from, if any.
     # "-" (NO_COLOR_CHART) once Auto took it off: the next W goes without it.
     color_chart: Optional[str] = None
+    # The JPG is as W developed it from the RAW, apart from the edits in edit_state.
+    raw_developed: bool = False
     # Fields of this entry that this version does not know, as read. They are
     # written back, so an older FastStack does not erase a newer one's data.
     unknown_fields: Dict[str, Any] = dataclasses.field(default_factory=dict)

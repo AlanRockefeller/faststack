@@ -12504,6 +12504,7 @@ class AppController(
             )
             if self.image_editor:
                 self.image_editor.reset_edits()
+            self._restore_removed_color_chart()
             if hasattr(self.ui_state, "reset_editor_state"):
                 self.ui_state.reset_editor_state()
             # The editor session stays loaded, so re-baseline instead of
@@ -13638,7 +13639,7 @@ class AppController(
         """Mark an image as edited and return the pre-save metadata snapshot.
 
         ``color_chart`` names the chart photo a JPG was rebuilt from its RAW
-        with; "" clears it, None leaves it.
+        with, "" is a rebuild without a chart; None leaves it.
 
         ``mark_edited=False`` only stores the edit state: a RAW mode recipe
         lives in the developed JPG's entry, and the photo is what was edited.
@@ -13657,6 +13658,7 @@ class AppController(
             new_meta["edited_date"] = datetime.now().strftime("%Y-%m-%d")
         if color_chart is not None:
             new_meta["color_chart"] = color_chart or None
+            new_meta["raw_developed"] = True
         if saved_edit_state is not None:
             current_edit_state = new_meta.get("edit_state")
             if (
@@ -13759,6 +13761,7 @@ class AppController(
         restored_edited_date = snapshot.get("edited_date") if snapshot else None
         restored_edit_state = snapshot.get("edit_state") if snapshot else None
         restored_color_chart = snapshot.get("color_chart") if snapshot else None
+        restored_developed = bool(snapshot and snapshot.get("raw_developed"))
         changed = False
 
         with sidecar._state_lock:
@@ -13780,6 +13783,9 @@ class AppController(
                 changed = True
             if current_meta.color_chart != restored_color_chart:
                 current_meta.color_chart = restored_color_chart
+                changed = True
+            if current_meta.raw_developed != restored_developed:
+                current_meta.raw_developed = restored_developed
                 changed = True
 
             if snapshot is None:
@@ -15957,6 +15963,7 @@ class AppController(
             self._clear_crop_mode_snapshot()
 
         self.image_editor.reset_edits()
+        self._restore_removed_color_chart()
         self._clear_active_auto_adjust_state(
             "editor parameters reset",
             clear_editor=False,

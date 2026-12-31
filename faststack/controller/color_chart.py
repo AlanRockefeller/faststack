@@ -155,6 +155,8 @@ class ColorChartMixin:
     def _init_color_chart(self) -> None:
         from faststack.util.executors import create_daemon_threadpool_executor
 
+        # (editor session, photo, chart) of a chart that Auto took off.
+        self._removed_color_chart: Optional[tuple[Optional[str], Path, str]] = None
         self._color_chart_executor = create_daemon_threadpool_executor(
             max_workers=1, thread_name_prefix="ColorChart"
         )
@@ -343,6 +345,9 @@ class ColorChartMixin:
         if meta is not None and meta.color_chart:
             # A recipe without edits is not saved, so it is noted here that W
             # is to develop this JPG without the chart.
+            if meta.color_chart != NO_COLOR_CHART:
+                session = self.image_editor.session_id
+                self._removed_color_chart = (session, photo, meta.color_chart)
             meta.color_chart = NO_COLOR_CHART
             self._queue_sidecar_write()
         if kick_preview:
@@ -350,6 +355,18 @@ class ColorChartMixin:
         message = "AWB: no correction needed; the color chart is no longer used"
         self.update_status_message(message)
         return message
+
+    def _restore_removed_color_chart(self) -> None:
+        """The edits were reset or discarded, and Auto's removal with them."""
+        removed, self._removed_color_chart = self._removed_color_chart, None
+        if removed is None or removed[0] != self.image_editor.session_id:
+            return
+        _session, photo, tag = removed
+        meta = self.sidecar.get_metadata(photo, create=False)
+        # W may have developed the JPG without the chart since.
+        if meta is not None and meta.color_chart == NO_COLOR_CHART:
+            meta.color_chart = tag
+            self._queue_sidecar_write()
 
     # -- Apply Color Chart to Batch ------------------------------------------------
 
@@ -506,10 +523,7 @@ class ColorChartMixin:
             meta = self.sidecar.get_metadata(photo, create=False)
             # Edited before recipes were kept, or in another program. A JPG
             # that W made is marked edited too, but holds nothing to lose.
-            return bool(
-                getattr(meta, "edited", False)
-                and not getattr(meta, "color_chart", None)
-            )
+            return meta is not None and meta.edited and not meta.raw_developed
         edits = state.get("edits")
         return has_edits(edits) if isinstance(edits, dict) else True
 

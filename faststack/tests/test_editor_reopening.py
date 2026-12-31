@@ -450,6 +450,7 @@ class TestEditorReopening(unittest.TestCase):
                 "todo_date": None,
                 "batch": False,
                 "color_chart": None,
+                "raw_developed": False,
             },
         )
         self.assertIs(action_data["sidecar"], origin_sidecar)

@@ -393,6 +393,7 @@ class ImageEditorHandoffMixin:
         )
         if self.image_editor:
             self.image_editor.reset_edits()
+        self._restore_removed_color_chart()
         if hasattr(self.ui_state, "reset_editor_state"):
             self.ui_state.reset_editor_state()
 
@@ -898,6 +899,7 @@ class ImageEditorHandoffMixin:
             meta = self.sidecar.get_metadata(image_file.path)
             meta.edited = True
             meta.edited_date = today
+            meta.raw_developed = False
             metadata_saved = self._persist_sidecar()
             self._metadata_cache_index = (-1, -1)
             self.dataChanged.emit()

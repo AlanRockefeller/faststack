@@ -72,6 +72,8 @@ class QuickStackJob:
     future: Any = None
     process: Any = None  # set by _run_openfocus()
     work_dir: Optional[Path] = None
+    # Set when quitting stops waiting for it: it must not appear any more.
+    abandoned: threading.Event = field(default_factory=threading.Event)
     # Once saved: (the file to edit, the JPG for the photo list).
     made: Optional[tuple[Path, Path]] = None
 
@@ -96,11 +98,18 @@ def _result_stem(last_frame: Path) -> str:
     return stem
 
 
-def _put_in_folder(made: Path, target: Path, mtime_ns: Optional[int] = None) -> None:
+def _put_in_folder(
+    made: Path,
+    target: Path,
+    abandoned: threading.Event,
+    mtime_ns: Optional[int] = None,
+) -> None:
     """Copy a finished file into the photo folder; it appears there whole, with
-    its file date."""
+    its file date, or not at all once ``abandoned`` is set."""
 
     def still_free() -> None:
+        if abandoned.is_set():
+            raise stack_versions.StackingCancelled()
         if target.exists():
             raise RuntimeError(f"{target.name} already exists")
 
@@ -179,8 +188,10 @@ class QuickStackMixin:
         for job in jobs:
             try:
                 job.future.exception(timeout=_SAVE_WAIT_SECONDS)
-            except (CancelledError, TimeoutError):
-                pass  # never started, or a drive that does not answer
+            except CancelledError:
+                pass  # never started
+            except TimeoutError:
+                job.abandoned.set()  # a drive that is slow or does not answer
             if job.made:
                 self._record_quick_stack(job, notify=False)
             else:
@@ -302,9 +313,9 @@ class QuickStackMixin:
         output = job.directory / f"{stem}.tif" if from_raw else jpg
         # The TIFF first: once the JPG is listed, both are there.
         if from_raw:
-            _put_in_folder(stacked, output)
+            _put_in_folder(stacked, output, job.abandoned)
         try:
-            _put_in_folder(made_jpg, jpg, taken_ns)
+            _put_in_folder(made_jpg, jpg, job.abandoned, taken_ns)
         except Exception:
             if from_raw:
                 output.unlink(missing_ok=True)
