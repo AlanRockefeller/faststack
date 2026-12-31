@@ -826,6 +826,7 @@ class UIState(QObject):
     # Improve Stack
     stackVersionsChanged = Signal()
     stackVersionsStatusChanged = Signal()
+    quickStackStatusChanged = Signal()
 
     tourVisibleChanged = Signal()
 
@@ -833,6 +834,7 @@ class UIState(QObject):
         super().__init__()
         self.app_controller = app_controller
         self._stack_versions_status = ""
+        self._quick_stack_status = ""
         # Shown on a new install until it is finished or closed.
         self._tour_visible = not config.getboolean("core", "tour_seen", fallback=True)
         # Both follow the photo on screen.
@@ -2984,6 +2986,17 @@ class UIState(QObject):
         if self._stack_versions_status != new_value:
             self._stack_versions_status = new_value
             self.stackVersionsStatusChanged.emit()
+
+    @Property(str, notify=quickStackStatusChanged)
+    def quickStackStatus(self) -> str:
+        """What Shift+Enter's stacking is doing; "" when idle."""
+        return self._quick_stack_status
+
+    @quickStackStatus.setter
+    def quickStackStatus(self, new_value: str):
+        if self._quick_stack_status != new_value:
+            self._quick_stack_status = new_value
+            self.quickStackStatusChanged.emit()
 
     # --- New-user tour (TourCard.qml) ---
 

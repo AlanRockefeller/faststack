@@ -570,6 +570,7 @@ from faststack.controller.depth_select import DepthSelectMixin
 from faststack.controller.fast_scan import FastScanMixin
 from faststack.controller.loupe_display import LoupeDisplayMixin
 from faststack.controller.navigation import NavigationMixin
+from faststack.controller.quick_stack import QuickStackMixin
 from faststack.controller.raw_white_balance import RawWhiteBalanceMixin
 from faststack.controller.save_pipeline import SavePipelineMixin
 from faststack.controller.stack_versions import StackVersionsMixin
@@ -589,6 +590,7 @@ class AppController(
     ColorChartMixin,
     ClipboardImageMixin,
     StackVersionsMixin,
+    QuickStackMixin,
     QObject,
 ):
     dataChanged = Signal()  # New signal for general data changes
@@ -647,6 +649,8 @@ class AppController(
     _stackVersionsProgress = Signal(object)  # Improve Stack: (photo, method)
     _stackVersionsFinished = Signal(object)  # Improve Stack: one photo done
     _stackPickStaged = Signal(object)  # Improve Stack: picked files copied
+    _quickStackStarted = Signal(object)  # Shift+Enter: a stack's turn came
+    _quickStackFinished = Signal(object)  # Shift+Enter: one stack done
     _haloInstallProgress = Signal(object)  # Halo removal: download progress
     _haloInstallDone = Signal(object)  # Halo removal: download finished/failed
     _depthResultReady = Signal(object)  # Background selection: the depth map
@@ -1277,6 +1281,7 @@ class AppController(
         self._init_clipboard_image()
         # Improve Stack (faststack/controller/stack_versions.py).
         self._init_stack_versions()
+        self._init_quick_stack()
         self.is_zoomed = False  # Track zoom state for high-res loading logic
 
         # Connect model selection changes to UIState for QML property notification
@@ -3221,7 +3226,11 @@ class AppController(
                     Qt.Key_Delete,
                     Qt.Key_Backspace,  # Delete handled by QML with cursor context
                 }
-                if key in grid_keys:
+                # Shift+Enter stacks here too; Enter opens the photo.
+                stacks_now = key in (Qt.Key_Return, Qt.Key_Enter) and (
+                    event.modifiers() & ~Qt.KeypadModifier == Qt.ShiftModifier
+                )
+                if key in grid_keys and not stacks_now:
                     return False  # Let QML handle it
 
             if event.key() in (Qt.Key_Left, Qt.Key_Right):
@@ -4188,6 +4197,7 @@ class AppController(
                 "Image editor edit reloaded and added to batch",
                 timeout=5000,
             )
+        self._show_finished_quick_stack()
 
         # More changes arrived (or were throttled) during this scan — go again.
         if self._index_rescan_needed:
@@ -7982,6 +7992,12 @@ class AppController(
     @Slot(bool)
     def launch_helicon(self, use_raw: bool = True):
         """Launch the focus stacker with defined stacks, preferring RAW if asked."""
+        self._run_defined_stacks(use_raw, self._launch_helicon_with_files)
+
+    def _run_defined_stacks(
+        self, use_raw: bool, launch: Callable[[List[Path]], bool]
+    ) -> None:
+        """Hand each defined stack's files to ``launch`` and clear those it took."""
         semantic_stack_groups = (
             self._filter_identity_snapshot["stack_groups"]
             if self._filter_enabled and self._filter_identity_snapshot is not None
@@ -8043,7 +8059,7 @@ class AppController(
                     and len(files_to_process) == expected_count
                     and unique_count == expected_count
                 ):
-                    success = self._launch_helicon_with_files(files_to_process)
+                    success = launch(files_to_process)
                     if success:
                         launched += 1
                     else:
@@ -8085,7 +8101,7 @@ class AppController(
                 else:
                     stack_state_saved = self.clear_all_stacks(background=True)
                 if not stack_state_saved:
-                    return False
+                    return
 
             hidden_count = len(hidden_semantic_groups)
             if hidden_count:
@@ -8147,34 +8163,37 @@ class AppController(
         )
         if success and launch:
             self._track_helicon_launch(launch)
-
-            # Record stacking metadata, also for photos the filter hides
-            # (a restack can include them).
-            today = date.today().isoformat()
-            image_by_file: Dict[Path, ImageFile] = {}
-            for img_file in [*self.image_files, *self._all_images]:
-                image_by_file.setdefault(img_file.path, img_file)
-                if img_file.raw_pair:
-                    image_by_file.setdefault(img_file.raw_pair, img_file)
-            stacked_images = [image_by_file.get(path) for path in unique_files]
-            for img_file in stacked_images:
-                if img_file is not None:
-                    meta = self.sidecar.get_metadata(img_file.path)
-                    meta.stacked = True
-                    meta.stacked_date = today
-            # Which files went together, for "Restack Current Stack". The inputs
-            # of an in-camera stack usually come from another folder; "Restack
-            # Source RAWs" finds those by itself.
-            if len(unique_files) > 1 and None not in stacked_images:
-                run = [path.name for path in unique_files]
-                with self.sidecar._state_lock:
-                    runs = self.sidecar.data.stack_runs
-                    runs[:] = [old for old in runs if old != run] + [run]
-            # In the background: a failure is reported and stays dirty for retry.
-            self._queue_sidecar_write()
-            self._metadata_cache_index = (-1, -1)  # Invalidate cache
+            self._record_stack_run(unique_files)
 
         return success
+
+    def _record_stack_run(self, unique_files: List[Path]) -> None:
+        """Mark the photos of these files as stacked, and as one stack."""
+        # Record stacking metadata, also for photos the filter hides
+        # (a restack can include them).
+        today = date.today().isoformat()
+        image_by_file: Dict[Path, ImageFile] = {}
+        for img_file in [*self.image_files, *self._all_images]:
+            image_by_file.setdefault(img_file.path, img_file)
+            if img_file.raw_pair:
+                image_by_file.setdefault(img_file.raw_pair, img_file)
+        stacked_images = [image_by_file.get(path) for path in unique_files]
+        for img_file in stacked_images:
+            if img_file is not None:
+                meta = self.sidecar.get_metadata(img_file.path)
+                meta.stacked = True
+                meta.stacked_date = today
+        # Which files went together, for "Restack Current Stack". The inputs
+        # of an in-camera stack usually come from another folder; "Restack
+        # Source RAWs" finds those by itself.
+        if len(unique_files) > 1 and None not in stacked_images:
+            run = [path.name for path in unique_files]
+            with self.sidecar._state_lock:
+                runs = self.sidecar.data.stack_runs
+                runs[:] = [old for old in runs if old != run] + [run]
+        # In the background: a failure is reported and stays dirty for retry.
+        self._queue_sidecar_write()
+        self._metadata_cache_index = (-1, -1)  # Invalidate cache
 
     def _previous_stack_files(self, image: ImageFile) -> tuple[list[Path], int, bool]:
         """The files *image* was last sent to the focus stacker with.
@@ -13029,6 +13048,7 @@ class AppController(
         self._shutdown_color_chart()
         self._shutdown_clipboard_image()
         self._shutdown_stack_versions()
+        self._shutdown_quick_stack()
         # wait=True ensures pending saves/deletes complete to avoid data loss/corruption
         self._safe_shutdown_executor(
             self._save_executor, "save", wait=True, cancel_futures=False

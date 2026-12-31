@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from faststack.config import DEFAULT_CONFIG, config, detect_image_editor_path
+from faststack.controller.quick_stack import stacked_tiff_for
 from faststack.io.arguments import parse_external_arguments
 from faststack.io.child_process import launch_with_relayed_output
 from faststack.io.executable_validator import validate_executable_path
@@ -635,6 +636,39 @@ class ImageEditorHandoffMixin:
         self._edit_in_image_editor(confirm_unsaved=confirm_unsaved)
         return True
 
+    def _open_result_in_image_editor(self, path: Path, jpg_path: Path) -> str:
+        """Open a file FastStack just made. Returns "" or what went wrong.
+
+        jpg_path is the photo list's JPG of it: when the editor saves over that,
+        FastStack reloads it and puts back EXIF the editor dropped, as after P.
+        """
+        editor = self._resolve_image_editor_path()
+        if not editor:
+            return "No image editor found: set the Image Editor path in Settings."
+        is_valid, error_msg = validate_executable_path(
+            editor, app_type="image_editor", allow_custom_paths=True
+        )
+        if not is_valid:
+            return f"Image editor validation failed: {error_msg}"
+        try:
+            arguments = parse_external_arguments(config.get("photoshop", "args") or "")
+        except ValueError as exc:
+            log.error("Invalid image editor args format: %s", exc)
+            return "Invalid image editor arguments configured."
+        self._track_photoshop_handoff(jpg_path)
+        self._track_exif_restore(jpg_path, path)
+        try:
+            launch_with_relayed_output(
+                [editor, *arguments, str(path)],
+                name=Path(editor).stem,
+                stdin=subprocess.DEVNULL,
+                close_fds=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.exception("Error launching image editor")
+            return f"Failed to open the image editor: {exc}"
+        return ""
+
     def _edit_in_image_editor(self, *, confirm_unsaved: bool) -> None:
         if not self.image_files:
             self.update_status_message("No image to edit.")
@@ -678,9 +712,14 @@ class ImageEditorHandoffMixin:
                 if raw_path is not None:
                     break
 
+        stacked_tiff = stacked_tiff_for(jpg_path)
         if raw_path and raw_path.exists():
             current_image_path = raw_path
             log.info("Using RAW file for image editor: %s", raw_path)
+        elif stacked_tiff is not None:
+            # A RAW stack made with Shift+Enter: the JPG is only its preview.
+            current_image_path = stacked_tiff
+            log.info("Using stacked TIFF for image editor: %s", stacked_tiff)
         else:
             current_image_path = jpg_path
             log.info(
@@ -701,7 +740,11 @@ class ImageEditorHandoffMixin:
         # RAW for RAW-only entries, whose same-stem JPG does not exist yet.
         editor_name = Path(photoshop_exe).name.lower()
         is_gimp = editor_name.startswith("gimp") or editor_name.startswith("org.gimp.")
-        if is_gimp and current_image_path != jpg_path and jpg_path.is_file():
+        if (
+            is_gimp
+            and current_image_path not in (jpg_path, stacked_tiff)
+            and jpg_path.is_file()
+        ):
             current_image_path = jpg_path
             log.info("Using JPG file for GIMP: %s", current_image_path)
 

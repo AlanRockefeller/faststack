@@ -15,6 +15,7 @@ The highlights of each version. Every change is listed in the
 
 ## Unreleased
 
+- Shift+Enter stacks your marked photos with OpenFocus and opens the result in your image editor.
 - Picking a grey spot for white balance now gives the right color in the whole photo, not only there.
 - Photographed a ColorChecker? The new Chart button sets white balance from it, for a whole batch too.
 - Rebuild Batch From RAW: new JPGs from the RAWs, using the color chart if you applied one.

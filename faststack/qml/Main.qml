@@ -1138,6 +1138,13 @@ ApplicationWindow {
                     defaultTextColor: root.currentTextColor
                     onClicked: { if (root.uiStateRef) root.uiStateRef.launch_helicon(false); actionsMenu.close() }
                 }
+                MenuActionItem {
+                    width: 220
+                    text: "Stack and Edit (Shift+Enter)"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: { if (root.controllerRef) root.controllerRef.stack_and_edit(); actionsMenu.close() }
+                }
                 // Send the stack this photo was part of to the stacker again
                 MenuActionItem {
                     width: 220
@@ -2414,6 +2421,36 @@ ApplicationWindow {
                 }
             }
 
+            // Shift+Enter's stacking, with a button to stop it.
+            Row {
+                visible: root.uiStateRef ? root.uiStateRef.quickStackStatus !== "" : false
+                spacing: 6
+                Layout.rightMargin: 10
+
+                Label {
+                    text: root.uiStateRef ? root.uiStateRef.quickStackStatus : ""
+                    color: "#4FC3F7"
+                    font.pixelSize: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+                Text {
+                    text: "✕"
+                    color: root.currentTextColor
+                    font.pixelSize: 14
+                    anchors.verticalCenter: parent.verticalCenter
+                    MouseArea {
+                        id: stopQuickStackArea
+                        anchors.fill: parent
+                        anchors.margins: -5
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: if (root.controllerRef) root.controllerRef.cancel_quick_stacks()
+                    }
+                    ToolTip.visible: stopQuickStackArea.containsMouse
+                    ToolTip.text: "Stop stacking"
+                }
+            }
+
             Label {
                 id: statusMessageLabel
                 text: root.uiStateRef ? root.uiStateRef.statusMessage : ""
@@ -2702,6 +2739,7 @@ ApplicationWindow {
                           "&nbsp;&nbsp;&nbsp;&nbsp;Esc: Cancel crop<br><br>" +
                           "<b>Other Actions:</b><br>" +
                           "&nbsp;&nbsp;Enter: Launch Focus Stacker<br>" +
+                          "&nbsp;&nbsp;Shift+Enter: Stack in the background with OpenFocus, then open the result in the image editor<br>" +
                           "&nbsp;&nbsp;P: Edit in image editor (Photoshop/GIMP)<br>" +
                           "&nbsp;&nbsp;R: Open the paired RAW in RawTherapee<br>" +
                           "&nbsp;&nbsp;H: Toggle histogram window<br>" +
