@@ -11,7 +11,9 @@ faststack/controller/stack_versions.py for that).
 The RAW version is stacked from the RAW frames at 16 bits. OpenFocus renders
 RAWs flat and dark next to the camera, so the look of the camera's own stack
 is measured (the same fit RAW mode uses, see raw_look) and stored with it: the
-result is an ordinary scene develop that RAW mode can edit.
+result is an ordinary scene develop that RAW mode can edit. The RAW stack is
+asked for in Adobe RGB: some versions of OpenFocus put a tone curve of their own
+into sRGB output, and nothing in the file says so.
 """
 
 from __future__ import annotations
@@ -53,6 +55,18 @@ _UNFINISHED_AGE_SECONDS = 24 * 60 * 60
 _JPEG_QUALITY = 97
 _MATCH_LONG_EDGE = 1800
 _LOOK_LONG_EDGE = 1200
+
+# How OpenFocus writes Adobe RGB (a plain power curve), and linear Adobe RGB to
+# linear sRGB; both have a D65 white.
+_ADOBE_GAMMA = 2.2
+_ADOBE_TO_SRGB = np.array(
+    [
+        [1.39835574, -0.39835574, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -0.04292898, 1.04292898],
+    ],
+    dtype=np.float32,
+)
 
 
 class StackingCancelled(Exception):
@@ -272,11 +286,12 @@ def camera_in_frame(
     )
 
 
-def _rec709_decode(codes: np.ndarray) -> np.ndarray:
-    """OpenFocus's RAW rendering (the usual 2.222/4.5 curve) as linear light."""
-    low = codes / 4.5
-    high = np.power((np.maximum(codes, 0.0) + 0.099) / 1.099, 1.0 / 0.45)
-    return np.where(codes < 0.081, low, high).astype(np.float32)
+def _adobe_decode(codes: np.ndarray) -> np.ndarray:
+    """OpenFocus's Adobe RGB output (0-1) as linear sRGB light. Colours outside
+    sRGB come out below zero, as in RAW mode's own develops."""
+    import cv2
+
+    return cv2.transform(np.power(codes, np.float32(_ADOBE_GAMMA)), _ADOBE_TO_SRGB)
 
 
 def fit_camera_look(
@@ -317,6 +332,8 @@ def fit_camera_look(
 def openfocus_args(
     method: StackMethod, frames: list[Path], output: Path, temp_dir: Path
 ) -> list[str]:
+    # What _finish_raw decodes. OpenFocus before 2.1.3 refuses the option.
+    color_space = ["--raw-color-space", "adobe"] if method.from_raw else []
     return [
         "-i",
         *(str(path) for path in frames),
@@ -330,6 +347,7 @@ def openfocus_args(
         str(temp_dir),
         "--resource-preference",
         "responsive",
+        *color_space,
     ]
 
 
@@ -458,7 +476,7 @@ def _finish_raw(
     matrix = match_frame(camera, np.rint(codes * 255.0).astype(np.uint8))
     if matrix is None:
         raise RuntimeError("the RAW stack could not be matched to the camera's")
-    scene, look, summary = fit_camera_look(_rec709_decode(codes), camera, matrix)
+    scene, look, summary = fit_camera_look(_adobe_decode(codes), camera, matrix)
     del codes
     log.info("Stack versions: RAW look fitted: %s", summary)
     raw_scene.write_scene_tiff(
