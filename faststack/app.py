@@ -19958,8 +19958,12 @@ class AppController(
 
         # No-change detection
         if abs(by_value) < _AWB_NOOP_EPS and abs(mg_value) < _AWB_NOOP_EPS:
-            self.update_status_message("AWB: no correction needed (already neutral)")
-            return None
+            removed = self._remove_color_chart(kick_preview)
+            if removed is None:
+                self.update_status_message(
+                    "AWB: no correction needed (already neutral)"
+                )
+            return removed
 
         # This estimate was tuned for gains on the JPG's own values.
         self.image_editor.set_white_balance(by_value, mg_value, plain=True)
@@ -20021,8 +20025,12 @@ class AppController(
 
         # No-change detection — see _AWB_NOOP_EPS definition for rationale
         if abs(by_value) < _AWB_NOOP_EPS and abs(mg_value) < _AWB_NOOP_EPS:
-            self.update_status_message("AWB: no correction needed (already neutral)")
-            return None
+            removed = self._remove_color_chart(kick_preview)
+            if removed is None:
+                self.update_status_message(
+                    "AWB: no correction needed (already neutral)"
+                )
+            return removed
 
         self.image_editor.set_white_balance(by_value, mg_value)
 

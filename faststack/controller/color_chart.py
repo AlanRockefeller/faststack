@@ -326,7 +326,30 @@ class ColorChartMixin:
         # The recipe says nothing: W may have developed the JPG for a chart.
         meta = self.sidecar.get_metadata(photo, create=False)
         tag = getattr(meta, "color_chart", None)
-        return tag if isinstance(tag, str) else ""
+        return tag if isinstance(tag, str) and tag != NO_COLOR_CHART else ""
+
+    def _remove_color_chart(self, kick_preview: bool) -> Optional[str]:
+        """Auto found nothing to correct: take a chart's white balance off the
+        photo in the editor. Returns the message, or None if it has no chart."""
+        if not self.image_files:
+            return None
+        photo = self.image_files[self.current_index].path
+        if not self._raw_awb_editor_holds(photo) or not self._chart_tag_of(photo):
+            return None
+        self.image_editor.set_white_balance(0.0, 0.0)
+        self.ui_state.white_balance_by = 0.0
+        self.ui_state.white_balance_mg = 0.0
+        meta = self.sidecar.get_metadata(photo, create=False)
+        if meta is not None and meta.color_chart:
+            # A recipe without edits is not saved, so it is noted here that W
+            # is to develop this JPG without the chart.
+            meta.color_chart = NO_COLOR_CHART
+            self._queue_sidecar_write()
+        if kick_preview:
+            self._kick_preview_worker()
+        message = "AWB: no correction needed; the color chart is no longer used"
+        self.update_status_message(message)
+        return message
 
     # -- Apply Color Chart to Batch ------------------------------------------------
 

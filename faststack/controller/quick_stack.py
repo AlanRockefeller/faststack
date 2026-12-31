@@ -27,6 +27,7 @@ import re
 import shutil
 import threading
 import uuid
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -39,6 +40,7 @@ from faststack.imaging.editor import _safe_replace
 from faststack.io.exif_restore import build_payload, donor_tags
 from faststack.io.helicon import openfocus_cli_command
 from faststack.io.indexer import RAW_EXTENSIONS
+from faststack.io.sidecar import SidecarManager
 from faststack.io.utils import make_private_dir
 
 log = logging.getLogger(__name__)
@@ -48,6 +50,8 @@ log = logging.getLogger(__name__)
 RESULT_TAG = "OpenFocusB_R8_S4"
 _METHOD = stack_versions.StackMethod("openfocus_b", "B", "openfocus_b")
 _RESULT_STEM_RE = re.compile(rf"_{RESULT_TAG}(?:-\d+)?$")
+# Quitting waits this long for a result that is just being saved.
+_SAVE_WAIT_SECONDS = 10
 
 
 @dataclass
@@ -64,10 +68,12 @@ class QuickStackJob:
     files: list[Path]  # what OpenFocus gets
     photos: list[Path]  # the list entries they belong to
     directory: Path
-    sidecar: Any
     run: QuickStackRun
+    future: Any = None
     process: Any = None  # set by _run_openfocus()
     work_dir: Optional[Path] = None
+    # Once saved: (the file to edit, the JPG for the photo list).
+    made: Optional[tuple[Path, Path]] = None
 
 
 def stacked_tiff_for(jpg_path: Path) -> Optional[Path]:
@@ -158,7 +164,8 @@ class QuickStackMixin:
         self._quickStackFinished.connect(self._on_quick_stack_finished, queued)
 
     def _shutdown_quick_stack(self) -> None:
-        """Stop OpenFocus and put the unfinished stacks back for next time."""
+        """Stop OpenFocus, record a stack that was just saved, and put the
+        unfinished ones back for next time."""
         jobs = getattr(self, "_quick_stack_jobs", None)
         if jobs is None:
             return
@@ -170,7 +177,14 @@ class QuickStackMixin:
             self._quick_stack_executor, "quick stack", wait=False
         )
         for job in jobs:
-            self._put_back_quick_stack(job, notify=False)
+            try:
+                job.future.exception(timeout=_SAVE_WAIT_SECONDS)
+            except (CancelledError, TimeoutError):
+                pass  # never started, or a drive that does not answer
+            if job.made:
+                self._record_quick_stack(job, notify=False)
+            else:
+                self._put_back_quick_stack(job, notify=False)
             if job.work_dir is not None:
                 shutil.rmtree(job.work_dir, ignore_errors=True)
         jobs.clear()
@@ -226,10 +240,10 @@ class QuickStackMixin:
                 by_file.setdefault(image.raw_pair, image.path)
         photos = [by_file.get(path, path) for path in files]
         run = self._quick_stack_run
-        job = QuickStackJob(files, photos, self.image_dir, self.sidecar, run)
+        job = QuickStackJob(files, photos, self.image_dir, run)
         run.total += 1
         self._quick_stack_jobs.append(job)
-        self._quick_stack_executor.submit(self._run_quick_stack_job, job)
+        job.future = self._quick_stack_executor.submit(self._run_quick_stack_job, job)
 
     @Slot()
     def cancel_quick_stacks(self) -> None:
@@ -248,7 +262,7 @@ class QuickStackMixin:
             if cancel.is_set():
                 raise stack_versions.StackingCancelled()
             self._emit_stack_signal(self._quickStackStarted, job)
-            payload["output"], payload["jpg"] = self._make_quick_stack(job)
+            job.made = self._make_quick_stack(job)
         except stack_versions.StackingCancelled:
             payload["cancelled"] = True
         except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -324,9 +338,9 @@ class QuickStackMixin:
         self._quick_stack_jobs.remove(job)
         job.run.done += 1
         self._show_quick_stack_progress()
-        if "output" in payload:
-            self._record_quick_stack(job)
-            self._open_quick_stack(job, payload["output"], payload["jpg"])
+        if job.made:
+            recorded = self._record_quick_stack(job)
+            self._open_quick_stack(job, *job.made, recorded=recorded)
             return
         put_back = self._put_back_quick_stack(job)
         if payload.get("cancelled"):
@@ -347,38 +361,57 @@ class QuickStackMixin:
     def _quick_stack_folder_is_open(self, job: QuickStackJob) -> bool:
         return self._key(job.directory) == self._key(self.image_dir)
 
-    def _record_quick_stack(self, job: QuickStackJob) -> None:
-        """The job's photos have been stacked together."""
+    def _record_quick_stack(self, job: QuickStackJob, *, notify: bool = True) -> bool:
+        """The job's photos have been stacked together. False when that could
+        not be saved."""
         if not self._quick_stack_folder_is_open(job):
-            self._mark_stacked(job.sidecar, job.photos, job.files)
-            self._persist_sidecar(job.sidecar, notify=False)
-            return
+            # As the folder is now: it may have been open again since.
+            sidecar = SidecarManager(job.directory, None)
+            self._mark_stacked(sidecar, job.photos, job.files)
+            return self._persist_sidecar(sidecar, notify=False)
         self._mark_stacked(self.sidecar, job.photos, job.files)
+        if not notify:
+            return self._persist_sidecar(notify=False)
         self._queue_sidecar_write()
         self._metadata_cache_index = (-1, -1)
         self.dataChanged.emit()
         self.sync_ui_state()
+        return True
 
     def _put_back_quick_stack(self, job: QuickStackJob, *, notify: bool = True) -> bool:
-        """Mark the job's stack again. False when that did not work."""
+        """Mark the job's stack again. False when that did not work: its photos
+        are not next to each other any more, or belong or are next to a stack
+        marked since. Opening the folder would drop all of its stacks then."""
         if not self._quick_stack_folder_is_open(job):
-            if not job.sidecar.mark_stack(job.photos):
-                log.warning(
-                    "Could not mark the stack %s to %s again",
-                    job.files[0],
-                    job.files[-1],
-                )
-                return False
-            return self._persist_sidecar(job.sidecar, notify=False)
+            sidecar = SidecarManager(job.directory, None)
+            return sidecar.mark_stack(job.photos) and self._persist_sidecar(
+                sidecar, notify=False
+            )
 
-        snapshot = self._filter_identity_snapshot
-        if self._filter_enabled and snapshot is not None:
-            snapshot["stack_groups"].append(list(job.photos))
-        members = {i for start, end in self.stacks for i in range(start, end + 1)}
-        for start, end in self._rebuild_ranges_from_paths([job.photos]):
-            # Unless they were marked again meanwhile.
-            if members.isdisjoint(range(start, end + 1)):
-                self.stacks.append([start, end])
+        snapshot = self._filter_identity_snapshot if self._filter_enabled else None
+        if snapshot is not None:
+            images = self._sorted_all_images_for_identity()
+            groups = snapshot["stack_groups"]
+        else:
+            images = self.image_files
+            groups = self._resolve_ranges_to_paths(self.stacks)
+        order = {self._key(image.path): i for i, image in enumerate(images)}
+        marked = self._rebuild_ranges_from_paths_map(groups, order)
+        ranges = self._rebuild_ranges_from_paths_map([job.photos], order)
+        if len(ranges) != 1:
+            return False
+        start, end = ranges[0]
+        if [start, end] in marked:
+            return True  # marked again meanwhile
+        if (
+            start == end
+            or self._stack_identity_projection_blocked
+            or any(a <= end + 1 and start <= b + 1 for a, b in marked)
+        ):
+            return False
+        if snapshot is not None:
+            groups.append(list(job.photos))
+        self.stacks.extend(self._rebuild_ranges_from_paths([job.photos]))
         self.stacks.sort()
         self._persist_stack_state(background=notify)
         self._metadata_cache_index = (-1, -1)
@@ -388,18 +421,25 @@ class QuickStackMixin:
             self.sync_ui_state()
         return True
 
-    def _open_quick_stack(self, job: QuickStackJob, output: Path, jpg: Path) -> None:
+    def _open_quick_stack(
+        self, job: QuickStackJob, output: Path, jpg: Path, *, recorded: bool
+    ) -> None:
         log.info("Stacked %d photos as %s", len(job.files), output)
         # Before the editor takes the focus: some Wayland compositors accept a
         # clipboard only from the focused window.
         self._cancel_pending_clipboard_image()
         QApplication.clipboard().setText(str(output))
         error = self._open_result_in_image_editor(output, jpg)
+        message = f"Stacked as {output.name}; path copied. "
+        message += error or "Opened in the image editor."
+        if not recorded:
+            message += (
+                f" Its photos could not be flagged as stacked in {job.directory.name}."
+            )
         self.update_status_message(
-            f"Stacked as {output.name}; path copied. "
-            + (error or "Opened in the image editor."),
+            message,
             timeout=10000,
-            color="#FFD54F" if error else "",
+            color="#FFD54F" if error or not recorded else "",
         )
         if self._key(job.directory) != self._key(self.image_dir):
             return

@@ -123,6 +123,7 @@ class EntryMetadata:
     todo_date: Optional[str] = None
     batch: bool = False
     # The colour chart photo W took this JPG's white balance from, if any.
+    # "-" (NO_COLOR_CHART) once Auto took it off: the next W goes without it.
     color_chart: Optional[str] = None
     # Fields of this entry that this version does not know, as read. They are
     # written back, so an older FastStack does not erase a newer one's data.

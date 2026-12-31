@@ -112,9 +112,8 @@ _SCENE_SHADOWS_BOOST = 2.0
 # Recipe entries that change no pixels unless another one does.
 _NOT_PIXEL_KEYS = ("tone_curve_version", "white_balance_curve", "white_balance_chart")
 
-# "white_balance_chart" of a white balance that is not a color chart's: set with
-# Pick or Auto, or put back to zero. An empty one says nothing about charts, and
-# a JPG that W developed for a chart then still counts as that chart's.
+# "white_balance_chart" of a white balance set with Pick or Auto. An empty one says
+# nothing about charts: a JPG that W developed for a chart still has its light.
 NO_COLOR_CHART = "-"
 
 _SRGB_ICC_BYTES: Optional[bytes] = None
@@ -4866,7 +4865,7 @@ class ImageEditor:
                     self.current_edits["white_balance_by"]
                     or self.current_edits["white_balance_mg"]
                 ):
-                    self.current_edits["white_balance_chart"] = NO_COLOR_CHART
+                    self.current_edits["white_balance_chart"] = ""
                 self._edits_rev += 1
                 return True
             return False
