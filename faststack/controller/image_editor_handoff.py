@@ -30,6 +30,7 @@ from faststack.io.executable_validator import validate_executable_path
 from faststack.io.exif_restore import DonorTags, donor_tags, frame_of, restore_exif
 from faststack.io import editor_originals
 from faststack.io.indexer import RAW_EXTENSIONS
+from faststack.io.sidecar import SidecarManager
 
 log = logging.getLogger(__name__)
 
@@ -640,8 +641,9 @@ class ImageEditorHandoffMixin:
     def _open_result_in_image_editor(self, path: Path, jpg_path: Path) -> str:
         """Open a file FastStack just made. Returns "" or what went wrong.
 
-        jpg_path is the photo list's JPG of it: when the editor saves over that,
-        FastStack reloads it and puts back EXIF the editor dropped, as after P.
+        jpg_path is the photo list's JPG of it. As after P it counts as edited,
+        and when the editor saves over it, FastStack reloads it, keeps the
+        original as a backup and puts back EXIF the editor dropped.
         """
         editor = self._resolve_image_editor_path()
         if not editor:
@@ -656,8 +658,15 @@ class ImageEditorHandoffMixin:
         except ValueError as exc:
             log.error("Invalid image editor args format: %s", exc)
             return "Invalid image editor arguments configured."
-        self._track_photoshop_handoff(jpg_path)
-        self._track_exif_restore(jpg_path, path)
+        folder_is_open = self._key(jpg_path.parent) == self._key(self.image_dir)
+        sidecar = (
+            self.sidecar if folder_is_open else SidecarManager(jpg_path.parent, None)
+        )
+        metadata_before = self._capture_metadata_snapshot(sidecar, jpg_path)
+        baseline = self._file_state_fingerprint(jpg_path)
+        original = editor_originals.hold(jpg_path)
+        if original is None:
+            return "It could not be backed up, so the image editor was not opened."
         try:
             launch_with_relayed_output(
                 [editor, *arguments, str(path)],
@@ -667,8 +676,32 @@ class ImageEditorHandoffMixin:
             )
         except (OSError, subprocess.SubprocessError) as exc:
             log.exception("Error launching image editor")
+            editor_originals.drop(original)
             return f"Failed to open the image editor: {exc}"
+        self._track_photoshop_handoff(
+            jpg_path,
+            original=original,
+            metadata_path=jpg_path,
+            metadata_before=metadata_before,
+            baseline_fingerprint=baseline,
+        )
+        self._track_exif_restore(jpg_path, path)
+        self._mark_handed_to_image_editor(sidecar, jpg_path)
+        if folder_is_open:
+            self._queue_sidecar_write()
+            self._metadata_cache_index = (-1, -1)
+            self.dataChanged.emit()
+            self.sync_ui_state()
+        else:
+            self._persist_sidecar(sidecar, notify=False)
         return ""
+
+    @staticmethod
+    def _mark_handed_to_image_editor(sidecar: SidecarManager, photo: Path) -> None:
+        meta = sidecar.get_metadata(photo)
+        meta.edited = True
+        meta.edited_date = datetime.now().strftime("%Y-%m-%d")
+        meta.raw_developed = False
 
     def _edit_in_image_editor(self, *, confirm_unsaved: bool) -> None:
         if not self.image_files:
@@ -895,11 +928,7 @@ class ImageEditorHandoffMixin:
             )
 
             # Mark as edited on successful launch
-            today = datetime.now().strftime("%Y-%m-%d")
-            meta = self.sidecar.get_metadata(image_file.path)
-            meta.edited = True
-            meta.edited_date = today
-            meta.raw_developed = False
+            self._mark_handed_to_image_editor(self.sidecar, image_file.path)
             metadata_saved = self._persist_sidecar()
             self._metadata_cache_index = (-1, -1)
             self.dataChanged.emit()

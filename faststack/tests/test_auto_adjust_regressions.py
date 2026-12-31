@@ -207,6 +207,7 @@ def test_undo_flushes_pending_auto_adjust_save_before_reporting_nothing_to_undo(
         _post_undo_refresh_and_select=Mock(),
         sidecar=object(),
         _is_current_live_edit_session_dirty=Mock(return_value=False),
+        _undo_color_chart_removal=Mock(return_value=False),
     )
 
     def flush_pending():

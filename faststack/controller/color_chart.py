@@ -19,6 +19,7 @@ controller instance.
 """
 
 import logging
+import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -151,12 +152,12 @@ class ColorChartMixin:
     # The chart read last, for Apply Color Chart to Batch.
     _active_chart: Optional[ChartReading] = None
     _raw_rebuild: Optional[_RawRebuild] = None
+    # (editor session, photo, chart, time) of a chart that Auto took off.
+    _removed_color_chart: Optional[tuple[Optional[str], Path, str, float]] = None
 
     def _init_color_chart(self) -> None:
         from faststack.util.executors import create_daemon_threadpool_executor
 
-        # (editor session, photo, chart) of a chart that Auto took off.
-        self._removed_color_chart: Optional[tuple[Optional[str], Path, str]] = None
         self._color_chart_executor = create_daemon_threadpool_executor(
             max_workers=1, thread_name_prefix="ColorChart"
         )
@@ -347,7 +348,12 @@ class ColorChartMixin:
             # is to develop this JPG without the chart.
             if meta.color_chart != NO_COLOR_CHART:
                 session = self.image_editor.session_id
-                self._removed_color_chart = (session, photo, meta.color_chart)
+                self._removed_color_chart = (
+                    session,
+                    photo,
+                    meta.color_chart,
+                    time.time(),
+                )
             meta.color_chart = NO_COLOR_CHART
             self._queue_sidecar_write()
         if kick_preview:
@@ -356,17 +362,35 @@ class ColorChartMixin:
         self.update_status_message(message)
         return message
 
-    def _restore_removed_color_chart(self) -> None:
+    def _restore_removed_color_chart(self) -> bool:
         """The edits were reset or discarded, and Auto's removal with them."""
         removed, self._removed_color_chart = self._removed_color_chart, None
         if removed is None or removed[0] != self.image_editor.session_id:
-            return
-        _session, photo, tag = removed
+            return False
+        _session, photo, tag, _when = removed
         meta = self.sidecar.get_metadata(photo, create=False)
         # W may have developed the JPG without the chart since.
-        if meta is not None and meta.color_chart == NO_COLOR_CHART:
-            meta.color_chart = tag
-            self._queue_sidecar_write()
+        if meta is None or meta.color_chart != NO_COLOR_CHART:
+            return False
+        meta.color_chart = tag
+        self._queue_sidecar_write()
+        return True
+
+    def _undo_color_chart_removal(self) -> bool:
+        """Ctrl+Z when Auto taking a chart off is the last thing done and the
+        photo has no unsaved edits, so there is nothing else to revert."""
+        removed = self._removed_color_chart
+        if (
+            removed is None
+            or self._current_image_path_key() != self._key(removed[1])
+            or (self.undo_history and self.undo_history[-1][2] > removed[3])
+            or self._current_live_session_has_meaningful_edits()  # being saved
+            or not self._restore_removed_color_chart()
+        ):
+            return False
+        self.image_editor.set_edit_param("white_balance_chart", "")
+        self.update_status_message("The color chart is used again")
+        return True
 
     # -- Apply Color Chart to Batch ------------------------------------------------
 

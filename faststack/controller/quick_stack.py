@@ -74,7 +74,9 @@ class QuickStackJob:
     work_dir: Optional[Path] = None
     # Set when quitting stops waiting for it: it must not appear any more.
     abandoned: threading.Event = field(default_factory=threading.Event)
-    # Once saved: (the file to edit, the JPG for the photo list).
+    # The names of (the file to edit, the JPG for the photo list), and the same
+    # once both are saved.
+    target: Optional[tuple[Path, Path]] = None
     made: Optional[tuple[Path, Path]] = None
 
 
@@ -108,10 +110,11 @@ def _put_in_folder(
     its file date, or not at all once ``abandoned`` is set."""
 
     def still_free() -> None:
-        if abandoned.is_set():
-            raise stack_versions.StackingCancelled()
         if target.exists():
             raise RuntimeError(f"{target.name} already exists")
+        # Last: looking at a slow drive can take longer than quitting waits.
+        if abandoned.is_set():
+            raise stack_versions.StackingCancelled()
 
     # Not an image extension: neither the watcher nor a scan picks it up.
     part = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.part")
@@ -192,6 +195,10 @@ class QuickStackMixin:
                 pass  # never started
             except TimeoutError:
                 job.abandoned.set()  # a drive that is slow or does not answer
+                # The JPG comes last. If it is there, only the drive's
+                # confirmation is missing.
+                if job.target and job.target[1].exists():
+                    job.made = job.target
             if job.made:
                 self._record_quick_stack(job, notify=False)
             else:
@@ -311,6 +318,7 @@ class QuickStackMixin:
         stem = _result_stem(job.files[-1])
         jpg = job.directory / f"{stem}.jpg"
         output = job.directory / f"{stem}.tif" if from_raw else jpg
+        job.target = (output, jpg)
         # The TIFF first: once the JPG is listed, both are there.
         if from_raw:
             _put_in_folder(stacked, output, job.abandoned)

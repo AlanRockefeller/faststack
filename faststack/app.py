@@ -12536,6 +12536,9 @@ class AppController(
                 self.update_status_message("Undid unsaved edits")
             return
 
+        if self._undo_color_chart_removal():
+            return
+
         if not self.undo_history:
             self.update_status_message("Nothing to undo.")
             return
