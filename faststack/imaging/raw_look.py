@@ -48,6 +48,19 @@ _TOP_SLOPE_MAX = 1.0
 _GENTLE_FROM = 0.3  # display light above which a curve may be made gentler
 _GENTLE_SLOPE = 1.2
 
+# How a camera's JPG rolls off to white: sRGB codes, and the neutral RAW light
+# they stand for in stops from where the sensor clips. Used above the tones a
+# photo has (_with_camera_top). Measured on 24 OM-1 photos, ISO 200 to 6400.
+_ROLL_OFF_CODES = (
+    20, 30, 40, 55, 70, 90, 110, 125, 140, 160, 175, 190, 205, 220, 230, 240,
+    245, 250, 255,
+)  # fmt: skip
+_ROLL_OFF_STOPS = (
+    -6.79, -6.1, -5.7, -5.13, -4.72, -4.28, -3.91, -3.66, -3.4, -3.01, -2.7,
+    -2.37, -2.02, -1.6, -1.22, -0.77, -0.5, -0.2, 0.0,
+)  # fmt: skip
+_JOIN_QUANTILE = 0.99  # of the JPG's values: too few above it to trust the fit
+
 _LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
 
 
@@ -369,6 +382,7 @@ def fit_look(
     *,
     source: str = "jpg",
     border: float = 0.05,
+    raw_white: Optional[float] = None,
 ) -> LookFit:
     """Fit gains and a shared tone curve that make scene look like
     reference_srgb.
@@ -377,7 +391,9 @@ def fit_look(
     reference_srgb the camera JPG as sRGB codes in [0, 1], same framing and
     size (resize both first; a few pixels of misalignment are tolerated).
     border is the fraction trimmed off each edge, where the camera's and the
-    developer's lens corrections disagree most.
+    developer's lens corrections disagree most. raw_white is the scene value a
+    neutral has where the sensor clips; with it, the curve above the photo's
+    own tones follows the camera's usual roll-off instead of a guess.
 
     Falls back to the default curve (and unit gains) when the frame holds
     too little to fit.
@@ -493,6 +509,10 @@ def fit_look(
         log.info("RAW look: error %.2f, with a gentler top %.2f", now, then)
         if then <= 1.05 * now:
             look, scale = _white_at_one(gentle, scale)
+    if raw_white is not None:
+        white_light = raw_white * float(_LUMA @ matrix @ (gains * scale))
+        join = float(np.quantile(ref_lin, _JOIN_QUANTILE))
+        look, scale = _white_at_one(_with_camera_top(look, white_light, join), scale)
     if error is not None:
         error = float(_misses(sat_test, look).mean() * 255)
     return LookFit(
@@ -506,6 +526,44 @@ def _white_at_one(look: RawLook, scale: float) -> tuple[RawLook, float]:
     white = look.white_point()
     factor = 1.0 / white if white > 0 and math.isfinite(white) else 1.0
     return look.scaled(factor), scale * factor
+
+
+def _with_camera_top(look: RawLook, white_light: float, join: float) -> RawLook:
+    """look up to display value join, then the camera's roll-off to white.
+
+    A photo without bright parts says nothing about the top of the curve.
+    Carried on as it was, the curve reached white up to 1.5 stops too early,
+    which showed as blown highlights once Exposure was raised. white_light is
+    the scene value of a neutral where the sensor clips, and there the
+    camera's JPG gets to white too. look is returned as it is when join lies
+    outside the measured roll-off or already sits too close to white.
+    """
+    stops = np.asarray(_ROLL_OFF_STOPS)
+    codes = np.asarray(_ROLL_OFF_CODES, dtype=np.float32) / np.float32(255.0)
+    log_y = np.log2(srgb_decode_extended(codes).astype(np.float64))
+    join = min(join, look.y[-1])
+    if white_light <= 0.0 or not 2.0 ** log_y[0] < join < 2.0 ** log_y[-1]:
+        return look
+    usual = float(np.interp(math.log2(join), log_y, stops))
+    x_join = math.log2(float(look.inverse(np.array([join]))[0]))
+    # The photo's own curve may sit a little beside the usual one: close the
+    # gap gradually, so that there is no step and white stays where it is.
+    gap = x_join - math.log2(white_light) - usual
+    room = stops[-1] - usual
+    if gap > 0.7 * room:
+        return look
+    s = np.linspace(usual, stops[-1], 24)[1:]
+    x = s + gap * (stops[-1] - s) / room + math.log2(white_light)
+    y = 2.0 ** np.interp(s, stops, log_y)
+    lx = np.asarray(look.log2_x)
+    below = lx < x_join - 1e-3
+    return RawLook(
+        (*look.log2_x[: int(below.sum())], x_join, *(float(v) for v in x)),
+        (*look.y[: int(below.sum())], join, *(float(v) for v in y)),
+        _TOP_SLOPE_MIN,
+        look.source,
+        look.saturation,
+    )
 
 
 def _lab(codes: np.ndarray) -> np.ndarray:
