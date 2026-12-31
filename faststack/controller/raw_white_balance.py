@@ -55,6 +55,7 @@ from faststack.controller.color_chart import chart_strength
 from faststack.imaging import raw_chart, raw_scene
 from faststack.imaging.color_chart import light_to_keep
 from faststack.imaging.editor import ImageEditor, _safe_replace, create_backup_file
+from faststack.imaging.local_adjust import has_white_balance
 from faststack.imaging.mask_engine import LayerDensityCache
 from faststack.imaging.optional_deps import get_cv2
 from faststack.imaging.raw_scene import with_camera_lens
@@ -683,8 +684,8 @@ class RawWhiteBalanceMixin:
             if chart_raw is None:
                 self.update_status_message(
                     f"W needs the RAW of the color chart photo {Path(tag).name}, "
-                    "which is missing. For automatic white balance set Temp and "
-                    "Tint to 0 first.",
+                    "which is missing. For automatic white balance press Auto "
+                    "(compact editor, COLOR) first.",
                     timeout=9000,
                 )
                 return False
@@ -1212,6 +1213,11 @@ class RawWhiteBalanceMixin:
             editor.current_mtime = fresh.current_mtime
             editor.source_filepath = jpg_path
             editor._source_exif_bytes = fresh._source_exif_bytes
+            # White balance set from here on uses the new JPG's curve, as it
+            # would after opening the photo again; one already set keeps its own.
+            editor.photo_curve = fresh.photo_curve
+            if not has_white_balance(editor.current_edits):
+                editor.current_edits["white_balance_curve"] = fresh.photo_curve
             # Halo and depth results belong to the old pixels; they are
             # worked out again (below) for the layers that need them.
             editor._halo_results = {}

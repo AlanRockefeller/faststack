@@ -162,6 +162,17 @@ def layers_use_keys(edits: Dict[str, Any], keys: Iterable[str]) -> bool:
     return any(keys.intersection(layer["recipe"]) for layer in effective_layers(edits))
 
 
+def has_white_balance(edits: Dict[str, Any]) -> bool:
+    """Whether Temp or Tint is set for the photo or on any layer. Hidden layers
+    count: they can be shown again."""
+    keys = ("white_balance_by", "white_balance_mg")
+    return any(edits.get(key) for key in keys) or any(
+        (layer.get("recipe") or {}).get(key)
+        for layer in edits.get("local_layers") or ()
+        for key in keys
+    )
+
+
 # ---------------------------------------------------------------------------
 # Per-render parameter maps
 # ---------------------------------------------------------------------------

@@ -165,13 +165,24 @@ def _clean_stack_runs(value) -> list[list[str]]:
 
 
 def _merge_stack_runs(base, ours, theirs) -> list[list[str]]:
-    """Runs are only ever added, so keep those of both writers."""
+    """Keep the runs of both writers, the latest last.
+
+    Stacking the same files again moves their run to the end, so what counts as
+    ours is everything after the runs still in base order.
+    """
     base, ours, theirs = map(_clean_stack_runs, (base, ours, theirs))
     if ours == base:
         return theirs
     if theirs == base:
         return ours
-    return theirs + [run for run in ours if run not in theirs]
+    in_base = iter(base)
+    kept = 0
+    while kept < len(ours) and ours[kept] in in_base:
+        kept += 1
+    recent = ours[kept:]
+    return [
+        run for run in theirs if run not in recent and (run in ours or run not in base)
+    ] + recent
 
 
 def _sidecar_to_json(sidecar: Sidecar) -> dict:
@@ -1198,6 +1209,25 @@ class SidecarManager:
                 meta = EntryMetadata()
                 self.data.entries[stable_key] = meta
         return meta
+
+    def mark_stack(self, photos: list[Path]) -> bool:
+        """Mark photos as a stack in a folder that is not open; the caller
+        saves. False when that would not load again: the photos are no longer
+        next to each other, or belong or are next to another marked stack."""
+        keys = [self.metadata_key_for_path(photo) for photo in photos]
+        with self._state_lock:
+            data = self.data
+            if any(set(keys) == set(group) for group in data.stack_paths):
+                return True
+            if len(data.stacks) != len(data.stack_paths) or not set(keys) <= set(
+                data.stack_order
+            ):
+                return False
+            marked = _project_stack_groups([*data.stack_paths, keys], data.stack_order)
+            if marked is None or len(marked[0]) != len(data.stack_paths) + 1:
+                return False
+            data.stacks[:], data.stack_paths[:] = marked
+        return True
 
     def metadata_key_for_path(self, image_path: Union[str, Path]) -> str:
         """Return the stable sidecar key for a concrete image path."""

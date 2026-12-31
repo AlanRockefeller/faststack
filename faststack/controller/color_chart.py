@@ -22,7 +22,7 @@ import logging
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 from PySide6.QtCore import Qt, Slot
@@ -42,6 +42,7 @@ from faststack.imaging.color_chart import (
     light_to_keep,
     read_greys,
 )
+from faststack.imaging.editor import _NOT_PIXEL_KEYS, NO_COLOR_CHART
 from faststack.imaging.optional_deps import get_cv2
 from faststack.imaging.wb_curve import Knots
 from faststack.imaging.wb_pick import balance_for_neutral
@@ -81,6 +82,7 @@ class _ChartSearch:
 
     token: int
     session_id: Optional[str]
+    image: Any  # the editor's pixels, which W can replace within a session
     photo: Path
     reading: Optional[ChartReading] = None
     error: str = ""
@@ -185,7 +187,9 @@ class ColorChartMixin:
         editor = self.image_editor
         photo = Path(self.image_files[self.current_index].path)
         self._color_chart_token += 1
-        search = _ChartSearch(self._color_chart_token, editor.session_id, photo)
+        search = _ChartSearch(
+            self._color_chart_token, editor.session_id, editor.original_image, photo
+        )
         notes = read_camera_notes(editor.original_image.getexif())
         self.update_status_message("Looking for the color chart...", timeout=_MESSAGE_MS)
 
@@ -214,10 +218,14 @@ class ColorChartMixin:
         if search.token != self._color_chart_token:
             return  # pressed again meanwhile
         reading = search.reading
-        if self.image_editor.session_id != search.session_id:
+        if (
+            self.image_editor.session_id != search.session_id
+            or self.image_editor.original_image is not search.image
+        ):
             # The photo was left, or its pixels replaced.
             self.update_status_message(
-                f"{search.photo.name} was closed before its color chart was read"
+                f"{search.photo.name} was closed or replaced before its color "
+                "chart was read"
             )
             return
         if search.error:
@@ -281,12 +289,20 @@ class ColorChartMixin:
         if not photo.is_absolute():
             photo = Path(self.image_dir) / photo
         index = self._visible_index_for_path(photo)
-        if index is not None and self.image_files[index].raw_path is not None:
-            raw = Path(self.image_files[index].raw_path)
+        if index is not None:
+            listed = self.image_files[index]
+        else:  # perhaps hidden by a filter
+            key = self._key(photo)
+            listed = next(
+                (image for image in self._all_images if self._key(image.path) == key),
+                None,
+            )
+        if listed is not None and listed.raw_path is not None:
+            raw = Path(listed.raw_path)
             return raw if raw.is_file() else None
         if photo.suffix.lower() in RAW_EXTENSIONS:
             return photo if photo.is_file() else None
-        # Another folder, or hidden by a filter.
+        # Another folder.
         for suffix in sorted(RAW_EXTENSIONS):
             for spelling in (suffix.upper(), suffix):
                 raw = photo.with_suffix(spelling)
@@ -297,29 +313,17 @@ class ColorChartMixin:
     def _chart_tag_of(self, photo: Path) -> str:
         """The chart whose white balance the photo has, or ""."""
 
-        def from_edits(edits) -> str:
-            if not isinstance(edits, dict):
-                return ""
-            try:
-                active = max(
-                    abs(float(edits.get("white_balance_by") or 0.0)),
-                    abs(float(edits.get("white_balance_mg") or 0.0)),
-                )
-            except (TypeError, ValueError):
-                return ""
-            # Temp and Tint back at zero: the chart was taken off again.
-            tag = edits.get("white_balance_chart")
-            return str(tag) if tag and active > 0.001 else ""
-
         if self._current_image_path_key() == self._key(
             photo
         ) and self._raw_awb_editor_holds(photo):
-            tag = from_edits(self.image_editor.current_edits)
+            edits = self.image_editor.current_edits
         else:
             state = self._get_sidecar_edit_state(photo)
-            tag = from_edits(state.get("edits")) if state else ""
+            edits = state.get("edits") if state else None
+        tag = edits.get("white_balance_chart") if isinstance(edits, dict) else None
         if tag:
-            return tag
+            return "" if tag == NO_COLOR_CHART else str(tag)
+        # The recipe says nothing: W may have developed the JPG for a chart.
         meta = self.sidecar.get_metadata(photo, create=False)
         tag = getattr(meta, "color_chart", None)
         return tag if isinstance(tag, str) else ""
@@ -451,7 +455,29 @@ class ColorChartMixin:
         return "\n\n".join(lines)
 
     def _loses_edits_to_rebuild(self, photo: Path) -> bool:
-        """Whether the photo has edits besides the chart's white balance."""
+        """Whether the photo has edits, saved or not, other than a white balance
+        that a chart sets again."""
+        ignored = set(_NOT_PIXEL_KEYS)
+        if self._chart_tag_of(photo):
+            ignored.update(("white_balance_by", "white_balance_mg"))
+
+        def has_edits(edits: dict) -> bool:
+            for key, value in edits.items():
+                if key in ignored:
+                    continue
+                if isinstance(value, (int, float)):
+                    if abs(value) > 0.001:
+                        return True
+                elif value:
+                    return True
+            return False
+
+        if (
+            self._raw_awb_editor_holds(photo)
+            and self._raw_awb_current_session_dirty(photo)
+            and has_edits(self.image_editor.current_edits)
+        ):
+            return True
         state = self._get_sidecar_edit_state(photo)
         if state is None:
             meta = self.sidecar.get_metadata(photo, create=False)
@@ -462,17 +488,7 @@ class ColorChartMixin:
                 and not getattr(meta, "color_chart", None)
             )
         edits = state.get("edits")
-        if not isinstance(edits, dict):
-            return True
-        for key, value in edits.items():
-            if key == "tone_curve_version" or key.startswith("white_balance_"):
-                continue
-            if isinstance(value, (int, float)):
-                if abs(value) > 0.001:
-                    return True
-            elif value:
-                return True
-        return False
+        return has_edits(edits) if isinstance(edits, dict) else True
 
     @Slot()
     def rebuild_batch_from_raw(self) -> None:

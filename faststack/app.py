@@ -160,7 +160,7 @@ from faststack.imaging.editor import (
 from faststack.imaging.local_adjust import (
     LOCAL_ADJUST_KEYS,
     effective_layers,
-    layers_use_keys,
+    has_white_balance,
     normalize_local_layers,
     normalize_recipe,
 )
@@ -5390,11 +5390,7 @@ class AppController(
                 )
         # White balance keeps the camera curve it was made with, so the photo
         # looks as it did; recipes from before the curve have none.
-        if (
-            edits["white_balance_by"]
-            or edits["white_balance_mg"]
-            or layers_use_keys(edits, ("white_balance_by", "white_balance_mg"))
-        ):
+        if has_white_balance(edits):
             knots = serialized.get("white_balance_curve")
             edits["white_balance_curve"] = parse_knots(knots or ())
             if knots and edits["white_balance_curve"] is None:
@@ -8169,31 +8165,40 @@ class AppController(
 
     def _record_stack_run(self, unique_files: List[Path]) -> None:
         """Mark the photos of these files as stacked, and as one stack."""
-        # Record stacking metadata, also for photos the filter hides
-        # (a restack can include them).
-        today = date.today().isoformat()
+        # Also for photos the filter hides (a restack can include them).
         image_by_file: Dict[Path, ImageFile] = {}
         for img_file in [*self.image_files, *self._all_images]:
             image_by_file.setdefault(img_file.path, img_file)
             if img_file.raw_pair:
                 image_by_file.setdefault(img_file.raw_pair, img_file)
         stacked_images = [image_by_file.get(path) for path in unique_files]
-        for img_file in stacked_images:
-            if img_file is not None:
-                meta = self.sidecar.get_metadata(img_file.path)
-                meta.stacked = True
-                meta.stacked_date = today
-        # Which files went together, for "Restack Current Stack". The inputs
-        # of an in-camera stack usually come from another folder; "Restack
-        # Source RAWs" finds those by itself.
-        if len(unique_files) > 1 and None not in stacked_images:
-            run = [path.name for path in unique_files]
-            with self.sidecar._state_lock:
-                runs = self.sidecar.data.stack_runs
-                runs[:] = [old for old in runs if old != run] + [run]
+        # The inputs of an in-camera stack usually come from another folder;
+        # "Restack Source RAWs" finds those by itself.
+        self._mark_stacked(
+            self.sidecar,
+            [image.path for image in stacked_images if image is not None],
+            unique_files if None not in stacked_images else [],
+        )
         # In the background: a failure is reported and stays dirty for retry.
         self._queue_sidecar_write()
         self._metadata_cache_index = (-1, -1)  # Invalidate cache
+
+    @staticmethod
+    def _mark_stacked(
+        sidecar: SidecarManager, photos: List[Path], files: List[Path]
+    ) -> None:
+        """Flag photos as stacked today, and note which files went together, for
+        "Restack Current Stack". Does not write the sidecar."""
+        today = date.today().isoformat()
+        for photo in photos:
+            meta = sidecar.get_metadata(photo)
+            meta.stacked = True
+            meta.stacked_date = today
+        if len(files) > 1:
+            run = [path.name for path in files]
+            with sidecar._state_lock:
+                runs = sidecar.data.stack_runs
+                runs[:] = [old for old in runs if old != run] + [run]
 
     def _previous_stack_files(self, image: ImageFile) -> tuple[list[Path], int, bool]:
         """The files *image* was last sent to the focus stacker with.

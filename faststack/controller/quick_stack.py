@@ -15,7 +15,8 @@ When a stack is done its file's path is on the clipboard, the image editor has
 it open, and the loupe shows it, listed right after the stack's last photo.
 
 The stacks are cleared when the run starts, as Enter does. One that fails, is
-stopped, or is cut short by quitting is put back.
+stopped, or is cut short by quitting is marked again. The photos count as
+stacked once their result is saved, so there is nothing else to undo.
 """
 
 from __future__ import annotations
@@ -64,7 +65,6 @@ class QuickStackJob:
     photos: list[Path]  # the list entries they belong to
     directory: Path
     sidecar: Any
-    flags_before: dict[Path, tuple[bool, Optional[str]]]
     run: QuickStackRun
     process: Any = None  # set by _run_openfocus()
     work_dir: Optional[Path] = None
@@ -90,8 +90,9 @@ def _result_stem(last_frame: Path) -> str:
     return stem
 
 
-def _put_in_folder(made: Path, target: Path) -> None:
-    """Copy a finished file into the photo folder; it appears there whole."""
+def _put_in_folder(made: Path, target: Path, mtime_ns: Optional[int] = None) -> None:
+    """Copy a finished file into the photo folder; it appears there whole, with
+    its file date."""
 
     def still_free() -> None:
         if target.exists():
@@ -101,6 +102,8 @@ def _put_in_folder(made: Path, target: Path) -> None:
     part = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.part")
     try:
         shutil.copyfile(made, part)
+        if mtime_ns is not None:
+            os.utime(part, ns=(mtime_ns, mtime_ns))
         _safe_replace(part, target, check=still_free)
     finally:
         part.unlink(missing_ok=True)
@@ -222,15 +225,8 @@ class QuickStackMixin:
             if image.raw_pair:
                 by_file.setdefault(image.raw_pair, image.path)
         photos = [by_file.get(path, path) for path in files]
-        flags_before = {}
-        for photo in photos:
-            meta = self.sidecar.get_metadata(photo)
-            flags_before[photo] = (meta.stacked, meta.stacked_date)
         run = self._quick_stack_run
-        job = QuickStackJob(
-            files, photos, self.image_dir, self.sidecar, flags_before, run
-        )
-        self._record_stack_run(files)
+        job = QuickStackJob(files, photos, self.image_dir, self.sidecar, run)
         run.total += 1
         self._quick_stack_jobs.append(job)
         self._quick_stack_executor.submit(self._run_quick_stack_job, job)
@@ -294,9 +290,7 @@ class QuickStackMixin:
         if from_raw:
             _put_in_folder(stacked, output)
         try:
-            os.utime(made_jpg, ns=(taken_ns, taken_ns))
-            _put_in_folder(made_jpg, jpg)
-            os.utime(jpg, ns=(taken_ns, taken_ns))
+            _put_in_folder(made_jpg, jpg, taken_ns)
         except Exception:
             if from_raw:
                 output.unlink(missing_ok=True)
@@ -331,6 +325,7 @@ class QuickStackMixin:
         job.run.done += 1
         self._show_quick_stack_progress()
         if "output" in payload:
+            self._record_quick_stack(job)
             self._open_quick_stack(job, payload["output"], payload["jpg"])
             return
         put_back = self._put_back_quick_stack(job)
@@ -338,30 +333,43 @@ class QuickStackMixin:
             message = "Stacking stopped"
         else:
             message = f"Stacking failed: {payload['error'][:200]}"
-        message += (
-            "; the stack is marked again."
-            if put_back
-            else f". The stack was {job.files[0].name} to {job.files[-1].name} "
-            f"in {job.directory.name}."
-        )
+        if not put_back:
+            message += (
+                f". The stack was {job.files[0].name} to {job.files[-1].name} "
+                f"in {job.directory.name}."
+            )
+        elif self._quick_stack_folder_is_open(job):
+            message += "; the stack is marked again."
+        else:
+            message += f"; the stack is marked again in {job.directory.name}."
         self.update_status_message(message, timeout=15000, color="#FFD54F")
 
+    def _quick_stack_folder_is_open(self, job: QuickStackJob) -> bool:
+        return self._key(job.directory) == self._key(self.image_dir)
+
+    def _record_quick_stack(self, job: QuickStackJob) -> None:
+        """The job's photos have been stacked together."""
+        if not self._quick_stack_folder_is_open(job):
+            self._mark_stacked(job.sidecar, job.photos, job.files)
+            self._persist_sidecar(job.sidecar, notify=False)
+            return
+        self._mark_stacked(self.sidecar, job.photos, job.files)
+        self._queue_sidecar_write()
+        self._metadata_cache_index = (-1, -1)
+        self.dataChanged.emit()
+        self.sync_ui_state()
+
     def _put_back_quick_stack(self, job: QuickStackJob, *, notify: bool = True) -> bool:
-        """Undo what starting the job did. False when its folder is not open."""
-        here = self._key(job.directory) == self._key(self.image_dir)
-        sidecar = self.sidecar if here else job.sidecar
-        names = [path.name for path in job.files]
-        with sidecar._state_lock:
-            runs = sidecar.data.stack_runs
-            runs[:] = [run for run in runs if run != names]
-        for photo, (stacked, stacked_date) in job.flags_before.items():
-            meta = sidecar.get_metadata(photo, create=False)
-            if meta is not None:
-                meta.stacked = stacked
-                meta.stacked_date = stacked_date
-        if not here:
-            self._persist_sidecar(sidecar, notify=False)
-            return False
+        """Mark the job's stack again. False when that did not work."""
+        if not self._quick_stack_folder_is_open(job):
+            if not job.sidecar.mark_stack(job.photos):
+                log.warning(
+                    "Could not mark the stack %s to %s again",
+                    job.files[0],
+                    job.files[-1],
+                )
+                return False
+            return self._persist_sidecar(job.sidecar, notify=False)
 
         snapshot = self._filter_identity_snapshot
         if self._filter_enabled and snapshot is not None:

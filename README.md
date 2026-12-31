@@ -325,7 +325,7 @@ typical camera curve.
 
 `W` keeps using the chart on a photo it was applied to, and needs the chart
 photo's RAW to still be there. For automatic white balance, undo with `Ctrl+Z`,
-or set Temp and Tint to 0 first.
+or press **Auto** in the COLOR section before `W`.
 
 ### Editing the RAW
 

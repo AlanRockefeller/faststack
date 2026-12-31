@@ -112,6 +112,11 @@ _SCENE_SHADOWS_BOOST = 2.0
 # Recipe entries that change no pixels unless another one does.
 _NOT_PIXEL_KEYS = ("tone_curve_version", "white_balance_curve", "white_balance_chart")
 
+# "white_balance_chart" of a white balance that is not a color chart's: set with
+# Pick or Auto, or put back to zero. An empty one says nothing about charts, and
+# a JPG that W developed for a chart then still counts as that chart's.
+NO_COLOR_CHART = "-"
+
 _SRGB_ICC_BYTES: Optional[bytes] = None
 
 
@@ -4772,7 +4777,8 @@ class ImageEditor:
         They fit the light behind the photo's own tone curve, so the recipe
         takes that curve too (Temp / Tint moved by hand keep the recipe's).
         ``curve`` replaces the photo's curve, when a chart just measured it;
-        ``chart`` names the chart photo. ``plain`` leaves the curve out.
+        ``chart`` names the chart photo; without one the recipe says that no
+        chart was used. ``plain`` leaves the curve out.
         """
         with self._lock:
             self.tone_curve_version(self.current_edits)
@@ -4782,7 +4788,7 @@ class ImageEditor:
                 "white_balance_by": float(by),
                 "white_balance_mg": float(mg),
                 "white_balance_curve": None if plain else self.photo_curve,
-                "white_balance_chart": chart,
+                "white_balance_chart": chart or NO_COLOR_CHART,
             }
             if all(self.current_edits.get(key) == value for key, value in new.items()):
                 return False
@@ -4856,6 +4862,11 @@ class ImageEditor:
                         return False
 
                 self.current_edits[key] = value
+                if key in ("white_balance_by", "white_balance_mg") and not (
+                    self.current_edits["white_balance_by"]
+                    or self.current_edits["white_balance_mg"]
+                ):
+                    self.current_edits["white_balance_chart"] = NO_COLOR_CHART
                 self._edits_rev += 1
                 return True
             return False

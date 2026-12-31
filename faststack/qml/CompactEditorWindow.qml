@@ -2244,7 +2244,7 @@ Window {
                 readonly property int buttonWidth: compactEditor.narrowLayout ? 26 : 36
                 Layout.fillWidth: true
                 Layout.topMargin: 2
-                spacing: 4
+                spacing: compactEditor.narrowLayout ? 3 : 4
 
                 Text {
                     text: "COLOR"
@@ -2252,9 +2252,12 @@ Window {
                     font.weight: Font.DemiBold
                     font.letterSpacing: 1.0
                     color: "#9a9795"
+                    // Shortened when a wide font leaves no room beside the
+                    // buttons (Windows, with the scroll bar showing).
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                 }
-
-                Item { Layout.fillWidth: true }
 
                 Button {
                     id: autoWbBtn

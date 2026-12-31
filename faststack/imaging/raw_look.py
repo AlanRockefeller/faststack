@@ -329,7 +329,8 @@ class LookFit:
         level = self.matrix.sum(axis=1)  # what the matrix makes of a grey
         if not np.all(level > 0.0):
             return replace(self, gains=(1.0, 1.0, 1.0), matrix=np.eye(3))
-        luminance = float(level @ (0.2126, 0.7152, 0.0722))
+        given = self.matrix @ np.asarray(self.gains, dtype=np.float64)
+        luminance = float(given @ (0.2126, 0.7152, 0.0722))
         return replace(
             self,
             gains=(1.0, 1.0, 1.0),
