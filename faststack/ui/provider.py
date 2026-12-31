@@ -813,6 +813,8 @@ class UIState(QObject):
     isSavingChanged = Signal(bool)  # Signal for save operation in progress
     batchAutoLevelsProgressChanged = Signal()
     batchAutoLevelsActiveChanged = Signal()
+    rawRebuildActiveChanged = Signal()
+    colorChartChanged = Signal()
     autoAddEditedToBatchChanged = Signal()
 
     updateNoticeChanged = Signal()  # Unobtrusive update banner state
@@ -2088,6 +2090,22 @@ class UIState(QObject):
     @Property(bool, notify=batchAutoLevelsActiveChanged)
     def batchAutoLevelsActive(self) -> bool:
         return self._batch_al_active
+
+    @Property(str, notify=batchAutoLevelsActiveChanged)
+    def batchAutoLevelsTitle(self) -> str:
+        """What the running batch edit does (auto levels, or another)."""
+        label = getattr(self.app_controller, "_batch_al_label", "Batch auto levels")
+        return str(label).title()
+
+    @Property(bool, notify=colorChartChanged)
+    def hasColorChart(self) -> bool:
+        """A color chart was read since FastStack started."""
+        return getattr(self.app_controller, "_active_chart", None) is not None
+
+    @Property(bool, notify=rawRebuildActiveChanged)
+    def rawRebuildActive(self) -> bool:
+        """Rebuild Batch From RAW is running."""
+        return getattr(self.app_controller, "_raw_rebuild", None) is not None
 
     @Property(int, notify=batchAutoLevelsProgressChanged)
     def batchAutoLevelsCurrent(self) -> int:

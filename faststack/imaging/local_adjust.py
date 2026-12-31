@@ -41,6 +41,7 @@ from faststack.imaging.depth_select import (
 )
 from faststack.imaging.mask import MaskData
 from faststack.imaging.mask_engine import LayerDensityCache, rasterize_layer_density
+from faststack.imaging.wb_curve import WhiteBalanceCurve
 
 log = logging.getLogger(__name__)
 
@@ -311,38 +312,74 @@ def _wb_gains_map(by: np.ndarray, mg: np.ndarray) -> np.ndarray:
     return np.stack((r / norm, g / norm, b / norm), axis=-1).astype(np.float32)
 
 
-def local_linear_gain_ratio(
+def _local_wb_ratio(
     edits: Dict[str, Any], local: LocalAdjustments
 ) -> Optional[np.ndarray]:
-    """Per-pixel gain to multiply onto the ROI after global WB + exposure.
-
-    WB and exposure are pure per-channel gains, so the local result is the
-    global one times ``gain(global + delta) / gain(global)``.
-    """
+    """Per-pixel channel gains of local over global white balance, or None."""
     from faststack.imaging.editor import _normalized_wb_gains
 
-    ratio = None
-    if local.has_any(("white_balance_by", "white_balance_mg")):
-        g_by = float(edits.get("white_balance_by", 0.0))
-        g_mg = float(edits.get("white_balance_mg", 0.0))
-        total = _wb_gains_map(
-            local.value("white_balance_by", g_by) * 0.5,
-            local.value("white_balance_mg", g_mg) * 0.5,
+    if not local.has_any(("white_balance_by", "white_balance_mg")):
+        return None
+    g_by = float(edits.get("white_balance_by", 0.0))
+    g_mg = float(edits.get("white_balance_mg", 0.0))
+    total = _wb_gains_map(
+        local.value("white_balance_by", g_by) * 0.5,
+        local.value("white_balance_mg", g_mg) * 0.5,
+    )
+    if abs(g_by * 0.5) > 0.001 or abs(g_mg * 0.5) > 0.001:
+        applied = np.asarray(
+            _normalized_wb_gains(g_by * 0.5, g_mg * 0.5), dtype=np.float32
         )
-        if abs(g_by * 0.5) > 0.001 or abs(g_mg * 0.5) > 0.001:
-            applied = np.asarray(
-                _normalized_wb_gains(g_by * 0.5, g_mg * 0.5), dtype=np.float32
-            )
-            total /= applied
-        ratio = total
-    if "exposure" in local.maps:
-        g_exp = float(edits.get("exposure", 0.0))
-        exp_ratio = np.exp2(local.value("exposure", g_exp))
-        if abs(g_exp) > 0.001:
-            exp_ratio /= np.float32(2.0**g_exp)
-        exp_ratio = exp_ratio[..., None].astype(np.float32, copy=False)
-        ratio = exp_ratio if ratio is None else ratio * exp_ratio
-    return ratio
+        total /= applied
+    return total
+
+
+def _local_exposure_ratio(
+    edits: Dict[str, Any], local: LocalAdjustments
+) -> Optional[np.ndarray]:
+    """Per-pixel gain of local over global exposure, (H, W, 1), or None."""
+    if "exposure" not in local.maps:
+        return None
+    g_exp = float(edits.get("exposure", 0.0))
+    ratio = np.exp2(local.value("exposure", g_exp))
+    if abs(g_exp) > 0.001:
+        ratio /= np.float32(2.0**g_exp)
+    return ratio[..., None].astype(np.float32, copy=False)
+
+
+def apply_local_gains(
+    arr: np.ndarray,
+    edits: Dict[str, Any],
+    local: LocalAdjustments,
+    wb_curve: Optional[WhiteBalanceCurve],
+) -> None:
+    """Local WB and exposure on ``arr``, which has the global ones (in place).
+
+    Both are pure per-channel gains, so the local result is the global one
+    times ``gain(global + delta) / gain(global)``. White balance multiplies
+    the light behind the camera's curve, ``wb_curve``; exposure what is shown.
+    """
+    wb_ratio = _local_wb_ratio(edits, local)
+    exposure_ratio = _local_exposure_ratio(edits, local)
+    roi = arr[local.roi]
+    if wb_ratio is not None and wb_curve is not None:
+        # Only painted pixels: the way there and back rounds a little.
+        painted = np.zeros(roi.shape[:2], dtype=bool)
+        for key in ("white_balance_by", "white_balance_mg"):
+            if key in local.maps:
+                painted |= local.maps[key] != 0.0
+        exposure = float(edits.get("exposure", 0.0))
+        gain = np.float32(2.0**exposure if abs(exposure) > 0.001 else 1.0)
+        scene = wb_curve.image_to_scene(roi[painted] / gain)
+        scene *= wb_ratio[painted]
+        roi[painted] = wb_curve.image_to_display(scene) * gain
+        wb_ratio = None
+    if wb_ratio is not None and exposure_ratio is not None:
+        roi *= wb_ratio * exposure_ratio
+    elif wb_ratio is not None:
+        roi *= wb_ratio
+    elif exposure_ratio is not None:
+        roi *= exposure_ratio
 
 
 def apply_local_shadows(arr: np.ndarray, shadows: np.ndarray) -> np.ndarray:

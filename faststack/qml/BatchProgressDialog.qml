@@ -4,7 +4,7 @@ import QtQuick.Controls.Material 2.15
 
 Dialog {
     id: batchProgressDialog
-    title: "Batch Auto Levels"
+    title: uiStateRef ? uiStateRef.batchAutoLevelsTitle : ""
     modal: true
     standardButtons: Dialog.NoButton
     closePolicy: Popup.NoAutoClose

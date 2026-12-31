@@ -228,7 +228,7 @@ faststack "C:\path\to\photos"
 - `Ctrl+Z`: Undo. If the current image has unsaved live edits (quick auto adjust, crop, editor sliders), the first press discards those; otherwise it undoes the last saved action (delete, saved edit, or clearing stacks/batches). A photo that was added to the batch because you edited it leaves the batch when its edits are undone, unless you also put it in the batch yourself
 - `A`: Quick auto white balance (live session; saved on navigation, drag, or Ctrl+S)
 - `Ctrl+Shift+B`: Quick auto white balance (alternate)
-- `W`: RAW white balance. Develops the paired RAW with `rawtherapee-cli` using automatic white balance and saves it over the JPG (the camera JPG is kept as `-backup.jpg`; `Ctrl+Z` puts it back). For casts too strong for `A`, such as flash shots. Unsaved edits are saved first; edits made while it runs are applied to the new JPG. Blown highlights get a second render with highlight compression. A green meter on the right of the status bar shows its progress
+- `W`: RAW white balance. Develops the paired RAW with `rawtherapee-cli` using automatic white balance and saves it over the JPG (the camera JPG is kept as `-backup.jpg`; `Ctrl+Z` puts it back). On a photo that a color chart was applied to, it uses the chart's light instead. For casts too strong for `A`, such as flash shots. Unsaved edits are saved first; edits made while it runs are applied to the new JPG. Blown highlights get a second render with highlight compression. A green meter on the right of the status bar shows its progress
 - `l`: Quick auto levels + vibrance (live session; saved on navigation, drag, or Ctrl+S)
 - `L`: Quick auto white balance + auto levels + vibrance (live session; saved on navigation, drag, or Ctrl+S)
 - `-`: Darken the current auto-adjust highlights/whites by 14 points in the live session
@@ -287,10 +287,44 @@ histogram (overlay or per-channel R/G/B) and grouped adjustments:
   are set so that spot comes out neutral, replacing their previous values.
   Avoid blown-out highlights: a spot that is mostly clipped (or black) is
   refused and you can click again. `Esc` or a right click cancels.
+- **Chart** (next to Pick) finds a 24-patch ColorChecker in the photo and sets
+  Temp and Tint from its greys. See below.
 
 Drag a slider to adjust it. **Double-click a slider** (or click its numeric
 value) to reset that one control to 0. **Reset** clears every adjustment back
 to the original.
+
+### White balance from a color chart
+
+Photograph a ColorChecker in the light you are working in, with all 24 patches
+visible and in focus, then:
+
+1. Open that photo and click **Chart** in the compact editor's Color section.
+2. Put the photos taken in the same light in the batch and choose **Actions >
+   Apply Color Chart to Batch**. It changes only their white balance.
+3. Optional: **Actions > Rebuild Batch From RAW** makes new JPGs from the RAWs
+   (needs RawTherapee), developed for the chart's light. This corrects strong
+   casts better than editing the JPG. The new JPGs do not have the old ones'
+   edits or crops. `W` does the same for one photo.
+
+The chart is right only for the light it stood in. Photos taken in different
+light, such as in the shade or with flash, need their own chart photo.
+
+The chart's greys do not end up exactly neutral, on purpose. Taking all the blue
+out of a photo made in the shade looks too warm, so Chart, the batch and `W`
+take out all of a green or magenta cast but only 30% of the blue. To change
+that, set `chart_strength` under `[awb]` in `faststack.ini` while FastStack is
+closed: `1` makes the greys neutral, `0` leaves the blue as the camera had it.
+**Pick** always makes the spot you click neutral.
+
+FastStack also measures the camera's tone curve from the chart and keeps it for
+that camera and picture mode (`camera_curves.json` in the app data folder).
+Pick, Auto, Temp and Tint use it on photos edited later; without one they use a
+typical camera curve.
+
+`W` keeps using the chart on a photo it was applied to, and needs the chart
+photo's RAW to still be there. For automatic white balance, undo with `Ctrl+Z`,
+or set Temp and Tint to 0 first.
 
 ### Editing the RAW
 

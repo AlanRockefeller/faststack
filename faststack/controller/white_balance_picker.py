@@ -14,9 +14,11 @@ controller instance.
 
 import logging
 from pathlib import Path
+from typing import Optional
 
 from PySide6.QtCore import Qt, Slot
 
+from faststack.imaging.wb_curve import Knots, get_curve
 from faststack.imaging.wb_pick import (
     PICK_CLIPPED,
     PICK_DARK,
@@ -126,7 +128,8 @@ class WhiteBalancePickerMixin:
         if pixels is None:
             self.update_status_message(_PICK_OUTSIDE_MESSAGE, timeout=_PICK_MESSAGE_MS)
             return
-        pick = solve_white_balance(pixels)
+        knots = self.image_editor.photo_curve
+        pick = solve_white_balance(pixels, get_curve(knots) if knots else None)
         if pick.error is not None:
             # Stay in the picker: the next click is another try.
             self.update_status_message(
@@ -160,24 +163,31 @@ class WhiteBalancePickerMixin:
         self.update_status_message(message)
 
     def _apply_picked_white_balance(self, pick: WhiteBalancePick) -> None:
+        self._apply_measured_white_balance(
+            pick.by, pick.mg, "white balance picked from a spot"
+        )
+
+    def _apply_measured_white_balance(
+        self,
+        by: float,
+        mg: float,
+        reason: str,
+        *,
+        curve: Optional[Knots] = None,
+        chart: str = "",
+    ) -> None:
         """Set Temp and Tint together, then render once.
 
         Two set_edit_parameter calls would each start a preview render, and
         the first would show the photo with only Temp changed.
         """
         editor = self.image_editor
-        changed = False
-        for key, value in (
-            ("white_balance_by", pick.by),
-            ("white_balance_mg", pick.mg),
-        ):
-            changed = editor.set_edit_param(key, value) or changed
+        changed = editor.set_white_balance(by, mg, curve=curve, chart=chart)
+        for key, value in (("white_balance_by", by), ("white_balance_mg", mg)):
             setattr(self.ui_state, key, float(editor.get_edit_value(key, value)))
         if not changed:
             return
-        self._clear_active_auto_adjust_state(
-            "white balance picked from a spot", clear_editor=False
-        )
+        self._clear_active_auto_adjust_state(reason, clear_editor=False)
         self._kick_preview_worker()
         self.update_histogram()
         if editor.current_filepath:

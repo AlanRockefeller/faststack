@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional, Sequence
 
 import numpy as np
@@ -322,6 +322,19 @@ class LookFit:
         full = (self.matrix * scale[None, :]).astype(np.float32)
         for top in range(0, scene.shape[0], 512):
             scene[top : top + 512] = scene[top : top + 512] @ full.T
+
+    def keeping_neutral(self) -> "LookFit":
+        """This fit without the reference's white balance: a grey of the
+        scene stays grey, at the brightness the fit gives it."""
+        level = self.matrix.sum(axis=1)  # what the matrix makes of a grey
+        if not np.all(level > 0.0):
+            return replace(self, gains=(1.0, 1.0, 1.0), matrix=np.eye(3))
+        luminance = float(level @ (0.2126, 0.7152, 0.0722))
+        return replace(
+            self,
+            gains=(1.0, 1.0, 1.0),
+            matrix=self.matrix * (luminance / level)[:, None],
+        )
 
 
 def _blocks(arr: np.ndarray, size: int) -> np.ndarray:

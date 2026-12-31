@@ -2239,6 +2239,9 @@ Window {
 
             // --- COLOR Section ---
             RowLayout {
+                id: colorHeader
+                // Three buttons beside the title: slimmer when space is short.
+                readonly property int buttonWidth: compactEditor.narrowLayout ? 26 : 36
                 Layout.fillWidth: true
                 Layout.topMargin: 2
                 spacing: 4
@@ -2256,13 +2259,13 @@ Window {
                 Button {
                     id: autoWbBtn
                     visible: !compactEditor.recipeMode  // auto tools act on the global edit
-                    implicitWidth: 36; implicitHeight: 16
+                    implicitWidth: colorHeader.buttonWidth; implicitHeight: 16
                     // Draw the box over the whole clickable area (Material insets
                     // it 6px top and bottom, leaving a 4px sliver) and centre the
                     // label in it (Material's verticalPadding outranks padding).
                     topInset: 0; bottomInset: 0
                     verticalPadding: 0
-                    Layout.minimumWidth: 36; Layout.preferredWidth: 36; Layout.maximumWidth: 36
+                    Layout.minimumWidth: colorHeader.buttonWidth; Layout.preferredWidth: colorHeader.buttonWidth; Layout.maximumWidth: colorHeader.buttonWidth
                     Layout.minimumHeight: 16; Layout.preferredHeight: 16; Layout.maximumHeight: 16
                     enabled: !compactEditor.cropActive
                     padding: 0
@@ -2290,11 +2293,11 @@ Window {
                 Button {
                     id: pickWbBtn
                     visible: !compactEditor.recipeMode  // sets the global edit, like Auto
-                    implicitWidth: 36; implicitHeight: 16
+                    implicitWidth: colorHeader.buttonWidth; implicitHeight: 16
                     // Same box as Auto (see autoLevelsBtn for the insets).
                     topInset: 0; bottomInset: 0
                     verticalPadding: 0
-                    Layout.minimumWidth: 36; Layout.preferredWidth: 36; Layout.maximumWidth: 36
+                    Layout.minimumWidth: colorHeader.buttonWidth; Layout.preferredWidth: colorHeader.buttonWidth; Layout.maximumWidth: colorHeader.buttonWidth
                     Layout.minimumHeight: 16; Layout.preferredHeight: 16; Layout.maximumHeight: 16
                     enabled: !compactEditor.cropActive
                     padding: 0
@@ -2324,6 +2327,42 @@ Window {
                                : (pickWbBtn.hovered ? "#30ffffff" : "#18ffffff")
                         border.color: compactEditor.wbPicking ? "transparent" : "#3a3a3a"
                         border.width: 1
+                    }
+                }
+
+                // White balance from a ColorChecker in the photo.
+                Button {
+                    id: chartWbBtn
+                    visible: !compactEditor.recipeMode  // sets the global edit, like Auto
+                    implicitWidth: colorHeader.buttonWidth; implicitHeight: 16
+                    // Same box as Auto (see autoLevelsBtn for the insets).
+                    topInset: 0; bottomInset: 0
+                    verticalPadding: 0
+                    Layout.minimumWidth: colorHeader.buttonWidth; Layout.preferredWidth: colorHeader.buttonWidth; Layout.maximumWidth: colorHeader.buttonWidth
+                    Layout.minimumHeight: 16; Layout.preferredHeight: 16; Layout.maximumHeight: 16
+                    enabled: !compactEditor.cropActive
+                    padding: 0
+                    flat: true
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 500
+                    ToolTip.text: "Find the color chart (ColorChecker) in this photo and set white balance from its greys. "
+                                  + "Then Actions > Apply Color Chart to Batch corrects photos taken in the same light"
+                    onClicked: {
+                        compactEditor.ensureEditorLoaded("color-chart")
+                        if (compactEditor.controllerRef) compactEditor.controllerRef.use_color_chart()
+                        compactEditor.focusKeyboardHandler()
+                    }
+                    contentItem: Text {
+                        text: "Chart"
+                        font.pixelSize: 8
+                        color: chartWbBtn.hovered ? "#e8e6e3" : "#9a9795"
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle {
+                        radius: 2
+                        color: chartWbBtn.hovered ? "#30ffffff" : "#18ffffff"
+                        border.color: "#3a3a3a"; border.width: 1
                     }
                 }
             }

@@ -15,6 +15,9 @@ The highlights of each version. Every change is listed in the
 
 ## Unreleased
 
+- Picking a grey spot for white balance now gives the right color in the whole photo, not only there.
+- Photographed a ColorChecker? The new Chart button sets white balance from it, for a whole batch too.
+- Rebuild Batch From RAW: new JPGs from the RAWs, using the color chart if you applied one.
 - Restack Current Stack (Actions menu): send a stack you already ran to the focus stacker again.
 - RAW editing: raising Exposure keeps detail in bright areas instead of blowing them out too early.
 - Folders with ratings from older FastStack versions open much faster on a network drive.

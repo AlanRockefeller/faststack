@@ -122,6 +122,8 @@ class EntryMetadata:
     todo: bool = False
     todo_date: Optional[str] = None
     batch: bool = False
+    # The colour chart photo W took this JPG's white balance from, if any.
+    color_chart: Optional[str] = None
     # Fields of this entry that this version does not know, as read. They are
     # written back, so an older FastStack does not erase a newer one's data.
     unknown_fields: Dict[str, Any] = dataclasses.field(default_factory=dict)

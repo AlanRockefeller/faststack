@@ -662,3 +662,33 @@ def finish_scene_develop(
         },
     )
     return summary
+
+
+def finish_balanced_develop(
+    rt_output: Path, camera_jpg: Path, work_dir: Path
+) -> tuple[np.ndarray, RawLook, dict]:
+    """A scene develop that RawTherapee already gave the right white balance
+    (raw_chart.py), with the frame, tones and saturation of camera_jpg but not
+    its white balance: (scene, look, summary for the log)."""
+    aligned = align_to_jpg(read_rawtherapee_float(rt_output), camera_jpg, work_dir)
+    scene = aligned["scene"]
+    summary: dict[str, Any] = {k: aligned[k] for k in ("angle", "crop", "whole_frame")}
+    fit = LookFit(RawLook.default(), (1.0, 1.0, 1.0), 1.0, 0, None)
+    detail: Optional[tuple] = None
+    if aligned["whole_frame"]:
+        try:
+            reference = _load_reference_rgb(camera_jpg)
+            same_size = reference.shape[:2] == scene.shape[:2]
+            if not same_size:
+                reference = _resize(reference, (scene.shape[1], scene.shape[0]))
+            fit = fit_to_reference(scene, reference, "jpg").keeping_neutral()
+            fit.bake(scene)
+            if same_size:
+                detail = fit_detail(scene, fit.look, reference)
+        except Exception:
+            log.exception("Balanced develop: matching %s's tones failed", camera_jpg)
+    else:
+        log.info("Balanced develop: %s is cropped; default tones", camera_jpg)
+    apply_detail(scene, detail or DEFAULT_STRENGTHS)
+    summary.update(source=fit.look.source, blocks=fit.blocks, detail=detail)
+    return scene, fit.look, summary
