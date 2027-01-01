@@ -692,8 +692,11 @@ class ImageEditorHandoffMixin:
             self._metadata_cache_index = (-1, -1)
             self.dataChanged.emit()
             self.sync_ui_state()
-        else:
-            self._persist_sidecar(sidecar, notify=False)
+        elif not self._persist_sidecar(sidecar, notify=False):
+            return (
+                "Opened in the image editor, but it could not be marked as edited "
+                f"in {jpg_path.parent.name}."
+            )
         return ""
 
     @staticmethod

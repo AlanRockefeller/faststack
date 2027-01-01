@@ -611,6 +611,7 @@ def _safe_replace(
     target_path: Path,
     *,
     check: Optional[Callable[[], None]] = None,
+    renamed: Optional[Callable[[], None]] = None,
 ) -> None:
     """Durably and atomically replace target with tmp.
 
@@ -621,7 +622,8 @@ def _safe_replace(
 
     ``check`` runs immediately before each rename attempt (after the flush and
     any retry delay); it raises to abort with the target left untouched. It
-    must not raise OSError, which is retried.
+    must not raise OSError, which is retried. ``renamed`` runs as soon as the
+    target is replaced, before the directory is flushed, which can take long.
     """
     # Strict: a write-back error must fail the save rather than replace the
     # original with data that never reached the disk.
@@ -631,6 +633,8 @@ def _safe_replace(
             check()
         try:
             os.replace(str(tmp_path), str(target_path))
+            if renamed is not None:
+                renamed()
             fsync_directory(Path(target_path).parent)
             return
         except OSError:

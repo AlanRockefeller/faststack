@@ -30,7 +30,7 @@ import uuid
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from PySide6.QtCore import Qt, Slot
 from PySide6.QtWidgets import QApplication
@@ -74,9 +74,7 @@ class QuickStackJob:
     work_dir: Optional[Path] = None
     # Set when quitting stops waiting for it: it must not appear any more.
     abandoned: threading.Event = field(default_factory=threading.Event)
-    # The names of (the file to edit, the JPG for the photo list), and the same
-    # once both are saved.
-    target: Optional[tuple[Path, Path]] = None
+    # Once both are in the folder: (the file to edit, the JPG for the photo list).
     made: Optional[tuple[Path, Path]] = None
 
 
@@ -105,9 +103,11 @@ def _put_in_folder(
     target: Path,
     abandoned: threading.Event,
     mtime_ns: Optional[int] = None,
+    renamed: Optional[Callable[[], None]] = None,
 ) -> None:
     """Copy a finished file into the photo folder; it appears there whole, with
-    its file date, or not at all once ``abandoned`` is set."""
+    its file date, or not at all once ``abandoned`` is set. ``renamed`` is called
+    as soon as it is there."""
 
     def still_free() -> None:
         if target.exists():
@@ -122,9 +122,10 @@ def _put_in_folder(
         shutil.copyfile(made, part)
         if mtime_ns is not None:
             os.utime(part, ns=(mtime_ns, mtime_ns))
-        _safe_replace(part, target, check=still_free)
-    finally:
+        _safe_replace(part, target, check=still_free, renamed=renamed)
+    except BaseException:
         part.unlink(missing_ok=True)
+        raise
 
 
 def _write_jpg(stacked: Path, jpg: Path, frames: list[Path], photos: list[Path]) -> None:
@@ -195,10 +196,6 @@ class QuickStackMixin:
                 pass  # never started
             except TimeoutError:
                 job.abandoned.set()  # a drive that is slow or does not answer
-                # The JPG comes last. If it is there, only the drive's
-                # confirmation is missing.
-                if job.target and job.target[1].exists():
-                    job.made = job.target
             if job.made:
                 self._record_quick_stack(job, notify=False)
             else:
@@ -280,7 +277,7 @@ class QuickStackMixin:
             if cancel.is_set():
                 raise stack_versions.StackingCancelled()
             self._emit_stack_signal(self._quickStackStarted, job)
-            job.made = self._make_quick_stack(job)
+            self._make_quick_stack(job)
         except stack_versions.StackingCancelled:
             payload["cancelled"] = True
         except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -291,8 +288,7 @@ class QuickStackMixin:
                 shutil.rmtree(job.work_dir, ignore_errors=True)
         self._emit_stack_signal(self._quickStackFinished, payload)
 
-    def _make_quick_stack(self, job: QuickStackJob) -> tuple[Path, Path]:
-        """Returns (the file to edit, the JPG for the photo list)."""
+    def _make_quick_stack(self, job: QuickStackJob) -> None:
         root = self._stack_versions_root
         make_private_dir(root)
         if shutil.disk_usage(root).free < stack_versions.MIN_FREE_BYTES:
@@ -318,17 +314,21 @@ class QuickStackMixin:
         stem = _result_stem(job.files[-1])
         jpg = job.directory / f"{stem}.jpg"
         output = job.directory / f"{stem}.tif" if from_raw else jpg
-        job.target = (output, jpg)
+
+        def saved() -> None:
+            # Now, not when the drive has confirmed it: quitting may not wait
+            # that long.
+            job.made = (output, jpg)
+
         # The TIFF first: once the JPG is listed, both are there.
         if from_raw:
             _put_in_folder(stacked, output, job.abandoned)
         try:
-            _put_in_folder(made_jpg, jpg, job.abandoned, taken_ns)
+            _put_in_folder(made_jpg, jpg, job.abandoned, taken_ns, saved)
         except Exception:
             if from_raw:
                 output.unlink(missing_ok=True)
             raise
-        return output, jpg
 
     # -- Results (Qt thread) ---------------------------------------------------
 
