@@ -449,6 +449,8 @@ class TestEditorReopening(unittest.TestCase):
                 "todo": False,
                 "todo_date": None,
                 "batch": False,
+                "color_chart": None,
+                "raw_developed": False,
             },
         )
         self.assertIs(action_data["sidecar"], origin_sidecar)
@@ -613,11 +615,8 @@ class TestEditorReopening(unittest.TestCase):
                     message = self.controller.auto_white_balance_lab()
 
         self.assertIn("AWB:", message)
-        self.controller.image_editor.set_edit_param.assert_any_call(
-            "white_balance_by", 0.25
-        )
-        self.controller.image_editor.set_edit_param.assert_any_call(
-            "white_balance_mg", -0.1
+        self.controller.image_editor.set_white_balance.assert_called_once_with(
+            0.25, -0.1
         )
 
     def test_quick_awb_loads_viewed_developed_variant(self):

@@ -2,10 +2,15 @@
 
 The user clicks a spot that should be white or grey: a grey card, a white
 wall, a colourless stone. The spot's average colour in the source image,
-before white balance and in linear light (where ``_apply_edits`` applies its
-white balance gains), gives the gains that make the spot neutral. They are
+before white balance, gives the gains that make the spot neutral. They are
 returned as the Temp (B/Y) and Tint (G/M) slider values that
 ``_normalized_wb_gains`` turns back into those gains.
+
+The gains belong to the light that was in front of the camera, so a camera
+JPG's colours are first taken back through the camera's tone curve
+(wb_curve.py). Solved on the JPG's own values, the answer depends on how
+bright the spot is: the curve's contrast makes the same cast look stronger in
+a dark grey than in a light one.
 
 The result is absolute: it replaces the sliders' values rather than adding to
 them, so clicking the same spot again gives the same answer. The editor
@@ -23,6 +28,7 @@ import numpy as np
 from PIL import Image
 
 from faststack.imaging.math_utils import _srgb_to_linear
+from faststack.imaging.wb_curve import WhiteBalanceCurve
 
 # Spot radius, as a fraction of the uncropped image diagonal (the brushes'
 # unit, so the ring on screen is drawn the same way). A grey spot is usually
@@ -140,13 +146,12 @@ def _as_unit_rgb(patch: np.ndarray) -> np.ndarray:
     return patch.astype(np.float32, copy=False)
 
 
-def solve_white_balance(srgb: np.ndarray) -> WhiteBalancePick:
-    """Temp / Tint slider values that make these sRGB pixels neutral.
+def balance_for_neutral(r: float, g: float, b: float) -> Tuple[float, float, bool]:
+    """(Temp, Tint, whether they hit their limits) that turn a colour grey.
 
-    Clipped and near-black pixels are left out. With
-    ``_normalized_wb_gains``' gains (red ``1 + by/2``, blue ``1 - by/2``,
-    green ``1 - mg/2``, before the common luminance scale), the spot's mean
-    linear colour (R, G, B) comes out neutral when
+    With ``_normalized_wb_gains``' gains (red ``1 + by/2``, blue ``1 - by/2``,
+    green ``1 - mg/2``, before the common luminance scale), the light
+    (R, G, B) comes out neutral when
 
         by = 2 (B - R) / (B + R)                  (red and blue equal)
         mg = 2 (1 - RB' / G)                      (green equal to them)
@@ -154,6 +159,23 @@ def solve_white_balance(srgb: np.ndarray) -> WhiteBalancePick:
     where RB' is the corrected red / blue level, ``2RB / (R + B)``. When the
     cast is stronger than Temp reaches, Temp stops at its end and green is
     matched to the mean of the red and blue it leaves.
+    """
+    by_exact = 2.0 * (b - r) / (b + r)
+    by = min(1.0, max(-1.0, by_exact))
+    half = 0.5 * by
+    red_blue = 0.5 * ((1.0 + half) * r + (1.0 - half) * b)
+    mg_exact = 2.0 * (1.0 - red_blue / g)
+    mg = min(1.0, max(-1.0, mg_exact))
+    return by, mg, by != by_exact or mg != mg_exact
+
+
+def solve_white_balance(
+    srgb: np.ndarray, curve: Optional[WhiteBalanceCurve] = None
+) -> WhiteBalancePick:
+    """Temp / Tint slider values that make these sRGB pixels neutral.
+
+    ``curve`` is the camera curve white balance goes through (None: plain
+    gains on linear light). Clipped and near-black pixels are left out.
     """
     pixels = np.asarray(srgb, dtype=np.float32).reshape(-1, 3)
     total = len(pixels)
@@ -176,20 +198,17 @@ def solve_white_balance(srgb: np.ndarray) -> WhiteBalancePick:
         return WhiteBalancePick(error=reason, pixels=count)
 
     linear = _srgb_to_linear(pixels[usable].astype(np.float64))
+    if curve is not None:
+        linear = curve.to_scene(linear)
     r, g, b = (float(c) for c in linear.mean(axis=0))
     if min(r, g, b) <= 1e-6:
         return WhiteBalancePick(error=PICK_DARK, pixels=count)
 
-    by_exact = 2.0 * (b - r) / (b + r)
-    by = min(1.0, max(-1.0, by_exact))
-    half = 0.5 * by
-    red_blue = 0.5 * ((1.0 + half) * r + (1.0 - half) * b)
-    mg_exact = 2.0 * (1.0 - red_blue / g)
-    mg = min(1.0, max(-1.0, mg_exact))
+    by, mg, clamped = balance_for_neutral(r, g, b)
     return WhiteBalancePick(
         by=by,
         mg=mg,
-        clamped=(by != by_exact or mg != mg_exact),
+        clamped=clamped,
         mean_linear=(r, g, b),
         pixels=count,
     )

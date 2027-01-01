@@ -27,12 +27,12 @@ from faststack.imaging.local_adjust import (
     LOCAL_GAIN_KEYS,
     LOCAL_LINEAR_KEYS,
     LOCAL_SRGB_KEYS,
+    apply_local_gains,
     apply_local_shadows,
     apply_local_srgb_block,
     build_local_adjustments,
     effective_layers,
     layers_use_keys,
-    local_linear_gain_ratio,
 )
 from faststack.imaging.mask import MaskData
 from faststack.imaging.mask_engine import LayerDensityCache
@@ -71,6 +71,15 @@ from faststack.imaging.stack_paint import (
     stack_layers,
     warp_source_to_base,
 )
+from faststack.imaging.camera_curves import curve_for_exif
+from faststack.imaging.wb_curve import (
+    DEFAULT_CURVE,
+    Knots,
+    balanced_code_table,
+    balancing_decoder,
+    curve_of,
+    get_curve,
+)
 from faststack.imaging.wb_pick import read_disc
 from faststack.imaging import raw_highlights, raw_scene
 from faststack.imaging.raw_look import RawLook, compress_gamut, srgb_encode_extended
@@ -99,6 +108,13 @@ _LIVE_SCENE_LOOK: Any = object()
 # RAW mode (scene develops) only: Shadows lifts up to this many times the
 # JPEG gain (the RAW holds clean shadow detail an 8-bit JPEG does not).
 _SCENE_SHADOWS_BOOST = 2.0
+
+# Recipe entries that change no pixels unless another one does.
+_NOT_PIXEL_KEYS = ("tone_curve_version", "white_balance_curve", "white_balance_chart")
+
+# "white_balance_chart" of a white balance set with Pick or Auto. An empty one says
+# nothing about charts: a JPG that W developed for a chart still has its light.
+NO_COLOR_CHART = "-"
 
 _SRGB_ICC_BYTES: Optional[bytes] = None
 
@@ -595,6 +611,7 @@ def _safe_replace(
     target_path: Path,
     *,
     check: Optional[Callable[[], None]] = None,
+    renamed: Optional[Callable[[], None]] = None,
 ) -> None:
     """Durably and atomically replace target with tmp.
 
@@ -605,7 +622,8 @@ def _safe_replace(
 
     ``check`` runs immediately before each rename attempt (after the flush and
     any retry delay); it raises to abort with the target left untouched. It
-    must not raise OSError, which is retried.
+    must not raise OSError, which is retried. ``renamed`` runs as soon as the
+    target is replaced, before the directory is flushed, which can take long.
     """
     # Strict: a write-back error must fail the save rather than replace the
     # original with data that never reached the disk.
@@ -615,6 +633,8 @@ def _safe_replace(
             check()
         try:
             os.replace(str(tmp_path), str(target_path))
+            if renamed is not None:
+                renamed()
             fsync_directory(Path(target_path).parent)
             return
         except OSError:
@@ -1359,6 +1379,10 @@ class ImageEditor:
         self.preview_master_box: Tuple[int, int] = DEFAULT_PREVIEW_MASTER_BOX
         self._preview_master_generation = 0
 
+        # The tone curve new white balance on the loaded photo goes through
+        # (see wb_curve.py); None for a scene develop. Set by load_image.
+        self.photo_curve: Optional[Knots] = DEFAULT_CURVE
+
         # Stores the currently applied edits (used for preview)
         self.current_edits: Dict[str, Any] = self._initial_edits()
         self.current_filepath: Optional[Path] = None
@@ -1402,7 +1426,7 @@ class ImageEditor:
         self._cached_u8_lut: Optional[Tuple[Tuple[float, float, bool], List[int]]] = (
             None
         )
-        self._cached_u8_wb_lut: Optional[Tuple[Tuple[float, float], List[int]]] = None
+        self._cached_u8_wb_lut: Optional[Tuple[tuple, List[int]]] = None
 
         # Dodge & burn: stroke masks keyed by local layer id (the recipes
         # live in current_edits["local_layers"]) and the preview thread's
@@ -1513,6 +1537,11 @@ class ImageEditor:
             "saturation": 0.0,
             "white_balance_by": 0.0,  # Blue/Yellow (Cool/Warm)
             "white_balance_mg": 0.0,  # Magenta/Green (Tint)
+            # Knots of the camera curve white balance goes through; None:
+            # plain gains, as in recipes from before it existed (wb_curve.py).
+            "white_balance_curve": self.photo_curve,
+            # The colour chart photo the white balance came from, if any.
+            "white_balance_chart": "",
             "crop_box": None,  # Normalized box after 90-degree rotation.
             "sharpness": 0.0,
             "rotation": 0,
@@ -2076,6 +2105,12 @@ class ImageEditor:
                 preview *= np.float32(1.0 / 255.0)
                 return preview
 
+            loaded_curve = None
+            if loaded_scene_look is None:
+                loaded_curve = curve_for_exif(
+                    lambda: jpeg_meta_exif or loaded_original.getexif()
+                )
+
             while True:
                 with self._lock:
                     preview_box = self.preview_master_box
@@ -2088,6 +2123,7 @@ class ImageEditor:
                 with self._lock:
                     if preview_generation != self._preview_master_generation:
                         continue
+                    self.photo_curve = loaded_curve
                     self.current_filepath = load_filepath
                     self.source_filepath = load_filepath
                     self.session_id = uuid.uuid4().hex
@@ -2690,12 +2726,25 @@ class ImageEditor:
             # times faster on full-resolution exports.
             # The exact path is two OpenCV calls that thread themselves; only
             # the general table lookup gains from row bands on an export.
+            by = edits.get("white_balance_by", 0.0) * 0.5
+            mg = edits.get("white_balance_mg", 0.0) * 0.5
+            wb_gains = None
+            if abs(by) > 0.001 or abs(mg) > 0.001:
+                wb_gains = _normalized_wb_gains(by, mg)
+            # A camera JPG is balanced through the camera's tone curve, which
+            # a scene develop (scene light already) does not have.
+            wb_curve = curve_of(edits) if scene_look is None else None
             if scene_look is None:
-                arr = _cancellable_rows(
-                    _srgb_u8_exact_to_linear if exact_u8 else _srgb_to_linear_fast,
-                    arr,
-                    parallel_export=not exact_u8,
-                )
+                if wb_gains is not None and wb_curve is not None:
+                    # Step 6 is part of this decode: both are per-channel
+                    # functions of the sRGB value.
+                    decode = balancing_decoder(edits, wb_gains, exact_u8=exact_u8)
+                    wb_gains = None
+                elif exact_u8:
+                    decode = _srgb_u8_exact_to_linear
+                else:
+                    decode = _srgb_to_linear_fast
+                arr = _cancellable_rows(decode, arr, parallel_export=not exact_u8)
             elif np.may_share_memory(arr, img_arr) and protect_input:
                 # Already linear; white balance below scales it in place.
                 arr = arr.copy()
@@ -2703,10 +2752,8 @@ class ImageEditor:
             _check_cancelled()
 
             # 6. White Balance (Multipliers in Linear Space)
-            by = edits.get("white_balance_by", 0.0) * 0.5
-            mg = edits.get("white_balance_mg", 0.0) * 0.5
-            if abs(by) > 0.001 or abs(mg) > 0.001:
-                r_gain, g_gain, b_gain = _normalized_wb_gains(by, mg)
+            if wb_gains is not None:
+                r_gain, g_gain, b_gain = wb_gains
                 arr[:, :, 0] *= r_gain
                 arr[:, :, 1] *= g_gain
                 arr[:, :, 2] *= b_gain
@@ -2800,12 +2847,11 @@ class ImageEditor:
                     self._last_highlight_state = analysis_state
 
             # 6-7 (local). WB and exposure are pure gains, so painted pixels
-            # just take the ratio to the global gain. Applied after the
-            # highlight analysis so its cache stays valid across strokes.
+            # just take the ratio to the global gain (WB in scene light, as
+            # above). Applied after the highlight analysis so its cache stays
+            # valid across strokes.
             if local is not None and local.has_any(LOCAL_GAIN_KEYS):
-                ratio = local_linear_gain_ratio(edits, local)
-                if ratio is not None:
-                    arr[local.roi] *= ratio
+                apply_local_gains(arr, edits, local, wb_curve)
 
             shadows_slider = shadows  # before the RAW boost below
             # 7b. RAW scene develop: the look turns scene light into display
@@ -4004,6 +4050,10 @@ class ImageEditor:
         sample_srgb = srgb[selected]
         sample_weights = weights[selected].astype(np.float32, copy=False)
         sample_linear = _srgb_to_linear(sample_srgb).astype(np.float32, copy=False)
+        # Measured in the light white balance is applied to.
+        curve = get_curve(self.photo_curve) if self.photo_curve else None
+        if curve is not None:
+            sample_linear = curve.image_to_scene(sample_linear)
         if not np.isfinite(sample_linear).all():
             return None
 
@@ -4027,6 +4077,8 @@ class ImageEditor:
         by_sog: Optional[float] = None
         mg_sog: Optional[float] = None
         broad_linear = _srgb_to_linear(srgb[broad_mask]).astype(np.float32, copy=False)
+        if curve is not None:
+            broad_linear = curve.image_to_scene(broad_linear)
         if broad_linear.shape[0] >= 128 and np.isfinite(broad_linear).all():
             p_norm = 6.0
             sog = np.power(
@@ -4119,7 +4171,7 @@ class ImageEditor:
         """
         # Parameters that affect the image BEFORE highlight recovery:
         # bit_depth (implicit), crop_box, rotation, straighten_angle,
-        # white_balance_by, white_balance_mg, exposure.
+        # white_balance_by, white_balance_mg, white_balance_curve, exposure.
         # Note: 'highlights' and 'shadows' are applied IN this step, so they don't affect input.
         keys = [
             "crop_box",
@@ -4127,6 +4179,7 @@ class ImageEditor:
             "straighten_angle",
             "white_balance_by",
             "white_balance_mg",
+            "white_balance_curve",
             "exposure",
         ]
 
@@ -4170,6 +4223,7 @@ class ImageEditor:
             "straighten_angle",
             "white_balance_by",
             "white_balance_mg",
+            "white_balance_curve",
         ]
 
         def _freeze(v):
@@ -4712,6 +4766,39 @@ class ImageEditor:
             self._cached_preview = None
             self._cached_rev = -1
 
+    def set_white_balance(
+        self,
+        by: float,
+        mg: float,
+        *,
+        curve: Optional[Knots] = None,
+        chart: str = "",
+        plain: bool = False,
+    ) -> bool:
+        """Set a Temp and Tint measured on this photo, as one edit.
+
+        They fit the light behind the photo's own tone curve, so the recipe
+        takes that curve too (Temp / Tint moved by hand keep the recipe's).
+        ``curve`` replaces the photo's curve, when a chart just measured it;
+        ``chart`` names the chart photo; without one the recipe says that no
+        chart was used. ``plain`` leaves the curve out.
+        """
+        with self._lock:
+            self.tone_curve_version(self.current_edits)
+            if curve is not None and self._scene_look is None:
+                self.photo_curve = curve
+            new = {
+                "white_balance_by": float(by),
+                "white_balance_mg": float(mg),
+                "white_balance_curve": None if plain else self.photo_curve,
+                "white_balance_chart": chart or NO_COLOR_CHART,
+            }
+            if all(self.current_edits.get(key) == value for key, value in new.items()):
+                return False
+            self.current_edits.update(new)
+            self._edits_rev += 1
+            return True
+
     def set_edit_param(self, key: str, value: Any) -> bool:
         """Update a single edit parameter."""
         with self._lock:
@@ -4778,6 +4865,11 @@ class ImageEditor:
                         return False
 
                 self.current_edits[key] = value
+                if key in ("white_balance_by", "white_balance_mg") and not (
+                    self.current_edits["white_balance_by"]
+                    or self.current_edits["white_balance_mg"]
+                ):
+                    self.current_edits["white_balance_chart"] = ""
                 self._edits_rev += 1
                 return True
             return False
@@ -5940,7 +6032,7 @@ class ImageEditor:
             edits = self.current_edits.copy()
 
         for key, default in self._initial_edits().items():
-            if key in ("blacks", "whites", "tone_curve_version"):
+            if key in ("blacks", "whites", *_NOT_PIXEL_KEYS):
                 continue
             val = edits.get(key, default)
             if isinstance(default, float):
@@ -6041,7 +6133,7 @@ class ImageEditor:
             edits = self.current_edits.copy()
 
         for key, default in self._initial_edits().items():
-            if key in ("white_balance_by", "white_balance_mg", "tone_curve_version"):
+            if key in ("white_balance_by", "white_balance_mg", *_NOT_PIXEL_KEYS):
                 continue
             val = edits.get(key, default)
             if isinstance(default, float):
@@ -6067,7 +6159,12 @@ class ImageEditor:
         if _debug:
             t0 = time.perf_counter()
 
-        cache_key = (round(by, 3), round(mg, 3))
+        curve = curve_of(edits)
+        cache_key = (
+            round(by, 3),
+            round(mg, 3),
+            None if curve is None else tuple(edits["white_balance_curve"]),
+        )
         with self._lock:
             cached = self._cached_u8_wb_lut
             if cached is not None and cached[0] == cache_key:
@@ -6082,11 +6179,15 @@ class ImageEditor:
             g_gain = max(0.0, g_gain)
             b_gain = max(0.0, b_gain)
 
-            lut = np.arange(256, dtype=np.float32) / 255.0
-            lut_linear = _srgb_to_linear(lut)
-            lut_r = np.clip(_linear_to_srgb(lut_linear * r_gain), 0.0, 1.0)
-            lut_g = np.clip(_linear_to_srgb(lut_linear * g_gain), 0.0, 1.0)
-            lut_b = np.clip(_linear_to_srgb(lut_linear * b_gain), 0.0, 1.0)
+            if curve is not None:
+                balanced = balanced_code_table(edits, (r_gain, g_gain, b_gain))
+                lut_r, lut_g, lut_b = np.clip(_linear_to_srgb(balanced), 0.0, 1.0).T
+            else:
+                lut = np.arange(256, dtype=np.float32) / 255.0
+                lut_linear = _srgb_to_linear(lut)
+                lut_r = np.clip(_linear_to_srgb(lut_linear * r_gain), 0.0, 1.0)
+                lut_g = np.clip(_linear_to_srgb(lut_linear * g_gain), 0.0, 1.0)
+                lut_b = np.clip(_linear_to_srgb(lut_linear * b_gain), 0.0, 1.0)
             lut_rgb = (
                 np.rint(lut_r * 255.0).astype(np.uint8).tolist()
                 + np.rint(lut_g * 255.0).astype(np.uint8).tolist()

@@ -750,6 +750,9 @@ DEFAULT_CONFIG = {
         "luma_upper_bound": "220",
         "rgb_lower_bound": "5",
         "rgb_upper_bound": "250",
+        # How much of the light's blue (or yellow) a color chart takes out:
+        # 1 makes its greys neutral, 0 leaves the camera's balance.
+        "chart_strength": "0.3",
     },
     "rawtherapee": {
         "exe": DEFAULT_RT_PATH,

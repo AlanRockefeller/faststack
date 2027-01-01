@@ -934,7 +934,7 @@ def test_saved_recipe_is_hidden_in_memory_only(qt_app, tmp_path):
     # so a crash while RawTherapee works loses nothing.
     assert controller.raw_awb_recipe_hidden(key) is True
     controller._persist_sidecar.assert_not_called()
-    controller.sidecar.get_metadata.assert_not_called()
+    controller.sidecar.update_metadata.assert_not_called()
     gate.set()
     _wait(controller)
     assert controller.raw_awb_recipe_hidden(key) is False

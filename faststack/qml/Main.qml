@@ -1140,6 +1140,26 @@ ApplicationWindow {
                 }
                 MenuActionItem {
                     width: 220
+                    text: "Stack and Edit (Shift+Enter)"
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: { if (root.controllerRef) root.controllerRef.stack_and_edit(); actionsMenu.close() }
+                }
+                // Send the stack this photo was part of to the stacker again
+                MenuActionItem {
+                    width: 220
+                    text: "Restack Current Stack"
+                    enabled: root.uiStateRef ? (!root.uiStateRef.isGridViewActive && root.uiStateRef.isStacked) : false
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
+                    onClicked: {
+                        if (root.controllerRef) root.controllerRef.restack_current_stack()
+                        actionsMenu.close()
+                    }
+                }
+                MenuActionItem {
+                    width: 220
                     text: "iNaturalist upload"
                     enabled: root.uiStateRef ? root.uiStateRef.imageCount > 0 : false
                     hoverFillColor: root.menuHoverColor
@@ -1377,6 +1397,39 @@ ApplicationWindow {
                     onClicked: {
                         if (root.uiStateRef) root.uiStateRef.batchAutoLevels()
                         actionsMenu.close()
+                    }
+                }
+                // For photos taken in the light of the ColorChecker that the
+                // compact editor's Chart read last (controller/color_chart.py)
+                MenuActionItem {
+                    width: 220
+                    visible: root.uiStateRef ? root.uiStateRef.hasColorChart : false
+                    text: "Apply Color Chart to Batch"
+                    enabled: root.uiStateRef ? root.uiStateRef.hasBatch : false
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    disabledTextColor: root.isDarkTheme ? "#666666" : "#999999"
+                    onClicked: {
+                        actionsMenu.close()
+                        if (root.controllerRef) root.controllerRef.apply_color_chart_to_batch()
+                    }
+                }
+                // W on every photo of the batch
+                MenuActionItem {
+                    id: rawRebuildItem
+                    readonly property bool running: root.uiStateRef ? root.uiStateRef.rawRebuildActive : false
+                    width: 220
+                    visible: running || (root.uiStateRef ? root.uiStateRef.hasBatch : false)
+                    text: running ? "Stop Rebuilding From RAW" : "Rebuild Batch From RAW..."
+                    hoverFillColor: root.menuHoverColor
+                    defaultTextColor: root.currentTextColor
+                    onClicked: {
+                        actionsMenu.close()
+                        var question = root.controllerRef ? root.controllerRef.raw_rebuild_question() : ""
+                        if (question) {
+                            rawRebuildDialog.question = question
+                            root.openDialogSafely(rawRebuildDialog)
+                        }
                     }
                 }
                 MenuActionItem {
@@ -2368,6 +2421,36 @@ ApplicationWindow {
                 }
             }
 
+            // Shift+Enter's stacking, with a button to stop it.
+            Row {
+                visible: root.uiStateRef ? root.uiStateRef.quickStackStatus !== "" : false
+                spacing: 6
+                Layout.rightMargin: 10
+
+                Label {
+                    text: root.uiStateRef ? root.uiStateRef.quickStackStatus : ""
+                    color: "#4FC3F7"
+                    font.pixelSize: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+                Text {
+                    text: "✕"
+                    color: root.currentTextColor
+                    font.pixelSize: 14
+                    anchors.verticalCenter: parent.verticalCenter
+                    MouseArea {
+                        id: stopQuickStackArea
+                        anchors.fill: parent
+                        anchors.margins: -5
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: if (root.controllerRef) root.controllerRef.cancel_quick_stacks()
+                    }
+                    ToolTip.visible: stopQuickStackArea.containsMouse
+                    ToolTip.text: "Stop stacking"
+                }
+            }
+
             Label {
                 id: statusMessageLabel
                 text: root.uiStateRef ? root.uiStateRef.statusMessage : ""
@@ -2634,7 +2717,7 @@ ApplicationWindow {
                           "&nbsp;&nbsp;&nbsp;&nbsp;S: Save&nbsp;&nbsp;E / Esc: Close&nbsp;&nbsp;O: Crop<br>" +
                           "&nbsp;&nbsp;&nbsp;&nbsp;B, F, D, I, etc. work as in the main view<br>" +
                           "&nbsp;&nbsp;A: Quick auto white balance (live)<br>" +
-                          "&nbsp;&nbsp;W: Redo the JPG from its RAW with RawTherapee auto white balance and highlight recovery (for flash shots; Ctrl+Z restores)<br>" +
+                          "&nbsp;&nbsp;W: Redo the JPG from its RAW with RawTherapee auto white balance and highlight recovery (for flash shots; Ctrl+Z restores). On a photo the color chart was applied to, W uses the chart<br>" +
                           "&nbsp;&nbsp;l: Quick auto levels + vibrance (live)<br>" +
                           "&nbsp;&nbsp;L: Quick auto white balance + auto levels + vibrance (live)<br>" +
                           "&nbsp;&nbsp;-: Darken current auto-adjust highlights/whites (live)<br>" +
@@ -2648,12 +2731,15 @@ ApplicationWindow {
                           "&nbsp;&nbsp;&nbsp;&nbsp;M: Toggle mask overlay&nbsp;&nbsp;Hold Ctrl: Show overlay&nbsp;&nbsp;Esc: Leave brush<br>" +
                           "&nbsp;&nbsp;Pick (compact editor, COLOR): Click a white or grey spot to set white balance<br>" +
                           "&nbsp;&nbsp;&nbsp;&nbsp;[ / ]: Spot size&nbsp;&nbsp;Space+drag: Pan&nbsp;&nbsp;Esc or right-click: Cancel<br>" +
+                          "&nbsp;&nbsp;Chart (compact editor, COLOR): Find the ColorChecker in the photo and set white balance from it<br>" +
+                          "&nbsp;&nbsp;&nbsp;&nbsp;Actions menu: apply it to the batch, or rebuild the batch from RAW<br>" +
                           "&nbsp;&nbsp;O (or right-click): Toggle crop mode<br>" +
                           "&nbsp;&nbsp;&nbsp;&nbsp;Aspect Ratio panel: pick a ratio, toggle the grid, or Rotate<br>" +
                           "&nbsp;&nbsp;&nbsp;&nbsp;Enter: Apply crop to live session<br>" +
                           "&nbsp;&nbsp;&nbsp;&nbsp;Esc: Cancel crop<br><br>" +
                           "<b>Other Actions:</b><br>" +
                           "&nbsp;&nbsp;Enter: Launch Focus Stacker<br>" +
+                          "&nbsp;&nbsp;Shift+Enter: Stack in the background with OpenFocus, then open the result in the image editor<br>" +
                           "&nbsp;&nbsp;P: Edit in image editor (Photoshop/GIMP)<br>" +
                           "&nbsp;&nbsp;R: Open the paired RAW in RawTherapee<br>" +
                           "&nbsp;&nbsp;H: Toggle histogram window<br>" +
@@ -3100,6 +3186,34 @@ ApplicationWindow {
         }
 
         onAccepted: if (root.uiStateRef) root.uiStateRef.clear_all_batches()
+    }
+
+    Dialog {
+        id: rawRebuildDialog
+        title: "Rebuild Batch From RAW"
+        modal: true
+        x: (parent.width - width) / 2
+        y: (parent.height - height) / 2
+        width: Math.min(480, parent.width * 0.9)
+        standardButtons: Dialog.Yes | Dialog.No
+
+        property string question: ""
+
+        onAboutToShow: if (root.controllerRef) root.controllerRef.dialog_opened("qml-raw-rebuild")
+        onClosed: if (root.controllerRef) root.controllerRef.dialog_closed("qml-raw-rebuild")
+        Component.onDestruction: if (root.controllerRef) root.controllerRef.dialog_closed("qml-raw-rebuild")
+
+        // See unsavedCloseDialog for why this is a layout.
+        ColumnLayout {
+            width: parent.width
+            Label {
+                Layout.fillWidth: true
+                text: rawRebuildDialog.question
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        onAccepted: if (root.controllerRef) root.controllerRef.rebuild_batch_from_raw()
     }
 
     Dialog {

@@ -160,6 +160,7 @@ from faststack.imaging.editor import (
 from faststack.imaging.local_adjust import (
     LOCAL_ADJUST_KEYS,
     effective_layers,
+    has_white_balance,
     normalize_local_layers,
     normalize_recipe,
 )
@@ -170,6 +171,7 @@ from faststack.imaging.mask_engine import (
     rasterize_layer_density,
 )
 from faststack.imaging.metadata import get_exif_data
+from faststack.imaging.wb_curve import DEFAULT_CURVE, parse_knots
 from faststack.imaging.optional_deps import get_cv2
 from faststack.imaging.halo_fix import halo_layers, is_halo_layer
 from faststack.imaging.depth_select import depth_layer_density, is_depth_layer
@@ -561,12 +563,14 @@ from faststack.controller.image_editor_handoff import (
     ImageEditorHandoffMixin,
     PhotoshopHandoffState,
 )
+from faststack.controller.color_chart import ColorChartMixin
 from faststack.controller.clipboard_image import ClipboardImageMixin
 from faststack.controller.halo_removal import HaloRemovalMixin
 from faststack.controller.depth_select import DepthSelectMixin
 from faststack.controller.fast_scan import FastScanMixin
 from faststack.controller.loupe_display import LoupeDisplayMixin
 from faststack.controller.navigation import NavigationMixin
+from faststack.controller.quick_stack import QuickStackMixin
 from faststack.controller.raw_white_balance import RawWhiteBalanceMixin
 from faststack.controller.save_pipeline import SavePipelineMixin
 from faststack.controller.stack_versions import StackVersionsMixin
@@ -583,8 +587,10 @@ class AppController(
     RawWhiteBalanceMixin,
     DepthSelectMixin,
     WhiteBalancePickerMixin,
+    ColorChartMixin,
     ClipboardImageMixin,
     StackVersionsMixin,
+    QuickStackMixin,
     QObject,
 ):
     dataChanged = Signal()  # New signal for general data changes
@@ -626,6 +632,7 @@ class AppController(
     _rawDevelopmentFinished = Signal(object)
     _rawWhiteBalanceFinished = Signal(object)  # W: RawTherapee auto-WB JPG
     _rawWhiteBalanceProgress = Signal(object)  # W: stage updates for the meter
+    _colorChartReady = Signal(object)  # Use Color Chart: what the worker found
     _saveFinished = Signal(
         object
     )  # Signal for save completion (result or error from background)
@@ -642,6 +649,8 @@ class AppController(
     _stackVersionsProgress = Signal(object)  # Improve Stack: (photo, method)
     _stackVersionsFinished = Signal(object)  # Improve Stack: one photo done
     _stackPickStaged = Signal(object)  # Improve Stack: picked files copied
+    _quickStackStarted = Signal(object)  # Shift+Enter: a stack's turn came
+    _quickStackFinished = Signal(object)  # Shift+Enter: one stack done
     _haloInstallProgress = Signal(object)  # Halo removal: download progress
     _haloInstallDone = Signal(object)  # Halo removal: download finished/failed
     _depthResultReady = Signal(object)  # Background selection: the depth map
@@ -909,6 +918,9 @@ class AppController(
         self._last_rendered_preview_index: int = -1
         self._last_rendered_preview_gen: int = -1
         self._batch_al_paths: list = []
+        self._batch_al_label = "Batch auto levels"
+        self._batch_al_apply: Callable[[int], bool] = self._apply_auto_levels_at_index
+        self._batch_al_remarks: Optional[Callable[[], str]] = None
         self._batch_al_pos: int = 0
         self._batch_al_processed: int = 0
         self._batch_al_missing: int = 0
@@ -1261,12 +1273,15 @@ class AppController(
         # W: re-render the JPG from its RAW with auto white balance
         # (faststack/controller/raw_white_balance.py).
         self._init_raw_white_balance()
+        # White balance from a colour chart (faststack/controller/color_chart.py).
+        self._init_color_chart()
         # Background selection by depth (faststack/controller/depth_select.py).
         self._init_depth_select()
         # Ctrl+Shift+C: copy the photo itself (faststack/controller/clipboard_image.py).
         self._init_clipboard_image()
         # Improve Stack (faststack/controller/stack_versions.py).
         self._init_stack_versions()
+        self._init_quick_stack()
         self.is_zoomed = False  # Track zoom state for high-res loading logic
 
         # Connect model selection changes to UIState for QML property notification
@@ -3211,7 +3226,11 @@ class AppController(
                     Qt.Key_Delete,
                     Qt.Key_Backspace,  # Delete handled by QML with cursor context
                 }
-                if key in grid_keys:
+                # Shift+Enter stacks here too; Enter opens the photo.
+                stacks_now = key in (Qt.Key_Return, Qt.Key_Enter) and (
+                    event.modifiers() & ~Qt.KeypadModifier == Qt.ShiftModifier
+                )
+                if key in grid_keys and not stacks_now:
                     return False  # Let QML handle it
 
             if event.key() in (Qt.Key_Left, Qt.Key_Right):
@@ -4178,6 +4197,7 @@ class AppController(
                 "Image editor edit reloaded and added to batch",
                 timeout=5000,
             )
+        self._show_finished_quick_stack()
 
         # More changes arrived (or were throttled) during this scan — go again.
         if self._index_rescan_needed:
@@ -5342,8 +5362,8 @@ class AppController(
             *ImageEditor._COLOR_MIX_KEYS,
         }
         for key in edits:
-            if key == "tone_curve_version":
-                continue  # Already resolved centrally above.
+            if key in ("tone_curve_version", "white_balance_curve"):
+                continue  # Resolved above and below.
             if key not in serialized:
                 continue
             value = serialized[key]
@@ -5360,12 +5380,22 @@ class AppController(
                     edits[key] = int(value) % 360
                 elif key in numeric_keys:
                     edits[key] = float(value)
+                elif key == "white_balance_chart":
+                    edits[key] = str(value or "")
                 else:
                     edits[key] = value
             except (TypeError, ValueError):
                 log.warning(
                     "Ignoring invalid pending edit value for %s: %r", key, value
                 )
+        # White balance keeps the camera curve it was made with, so the photo
+        # looks as it did; recipes from before the curve have none.
+        if has_white_balance(edits):
+            knots = serialized.get("white_balance_curve")
+            edits["white_balance_curve"] = parse_knots(knots or ())
+            if knots and edits["white_balance_curve"] is None:
+                log.warning("Ignoring an invalid white balance curve: %r", knots)
+                edits["white_balance_curve"] = DEFAULT_CURVE
         return edits
 
     @classmethod
@@ -7958,6 +7988,12 @@ class AppController(
     @Slot(bool)
     def launch_helicon(self, use_raw: bool = True):
         """Launch the focus stacker with defined stacks, preferring RAW if asked."""
+        self._run_defined_stacks(use_raw, self._launch_helicon_with_files)
+
+    def _run_defined_stacks(
+        self, use_raw: bool, launch: Callable[[List[Path]], bool]
+    ) -> None:
+        """Hand each defined stack's files to ``launch`` and clear those it took."""
         semantic_stack_groups = (
             self._filter_identity_snapshot["stack_groups"]
             if self._filter_enabled and self._filter_identity_snapshot is not None
@@ -8019,7 +8055,7 @@ class AppController(
                     and len(files_to_process) == expected_count
                     and unique_count == expected_count
                 ):
-                    success = self._launch_helicon_with_files(files_to_process)
+                    success = launch(files_to_process)
                     if success:
                         launched += 1
                     else:
@@ -8061,7 +8097,7 @@ class AppController(
                 else:
                     stack_state_saved = self.clear_all_stacks(background=True)
                 if not stack_state_saved:
-                    return False
+                    return
 
             hidden_count = len(hidden_semantic_groups)
             if hidden_count:
@@ -8123,23 +8159,134 @@ class AppController(
         )
         if success and launch:
             self._track_helicon_launch(launch)
-
-            # Record stacking metadata
-            today = date.today().isoformat()
-            for file_path in unique_files:
-                # Find the corresponding image file to get the stem
-                for img_file in self.image_files:
-                    # Match by either RAW pair or JPG path
-                    if img_file.raw_pair == file_path or img_file.path == file_path:
-                        meta = self.sidecar.get_metadata(img_file.path)
-                        meta.stacked = True
-                        meta.stacked_date = today
-                        break
-            # In the background: a failure is reported and stays dirty for retry.
-            self._queue_sidecar_write()
-            self._metadata_cache_index = (-1, -1)  # Invalidate cache
+            self._record_stack_run(unique_files)
 
         return success
+
+    def _record_stack_run(self, unique_files: List[Path]) -> None:
+        """Mark the photos of these files as stacked, and as one stack."""
+        # Also for photos the filter hides (a restack can include them).
+        image_by_file: Dict[Path, ImageFile] = {}
+        for img_file in [*self.image_files, *self._all_images]:
+            image_by_file.setdefault(img_file.path, img_file)
+            if img_file.raw_pair:
+                image_by_file.setdefault(img_file.raw_pair, img_file)
+        stacked_images = [image_by_file.get(path) for path in unique_files]
+        # The inputs of an in-camera stack usually come from another folder;
+        # "Restack Source RAWs" finds those by itself.
+        self._mark_stacked(
+            self.sidecar,
+            [image.path for image in stacked_images if image is not None],
+            unique_files if None not in stacked_images else [],
+        )
+        # In the background: a failure is reported and stays dirty for retry.
+        self._queue_sidecar_write()
+        self._metadata_cache_index = (-1, -1)  # Invalidate cache
+
+    @staticmethod
+    def _mark_stacked(
+        sidecar: SidecarManager, photos: List[Path], files: List[Path]
+    ) -> None:
+        """Flag photos as stacked today, and note which files went together, for
+        "Restack Current Stack". Does not write the sidecar."""
+        today = date.today().isoformat()
+        for photo in photos:
+            meta = sidecar.get_metadata(photo)
+            meta.stacked = True
+            meta.stacked_date = today
+        if len(files) > 1:
+            run = [path.name for path in files]
+            with sidecar._state_lock:
+                runs = sidecar.data.stack_runs
+                runs[:] = [old for old in runs if old != run] + [run]
+
+    def _previous_stack_files(self, image: ImageFile) -> tuple[list[Path], int, bool]:
+        """The files *image* was last sent to the focus stacker with.
+
+        Returns (files still in the folder, number of files gone, whether the
+        launch was recorded). Stacks sent before launches were recorded are
+        worked out from the flags: the photos around this one that were stacked
+        on the same day. Two such stacks with no photo between them look like
+        one.
+        """
+        names = {path.name for path in (image.path, image.raw_pair) if path}
+        runs = self.sidecar.data.stack_runs
+        for run in reversed(runs):
+            if names.isdisjoint(run):
+                continue
+            by_name = {
+                path.name: path
+                for img in self._all_images
+                for path in (img.raw_pair, img.path)
+                if path
+            }
+            files = [by_name[name] for name in run if name in by_name]
+            return files, len(run) - len(files), True
+
+        recorded = {name for run in runs for name in run}
+        stacked_date = self.sidecar.get_metadata(image.path).stacked_date
+        images = {}
+        for img in self._all_images:
+            meta = self.sidecar.get_metadata(img.path, create=False, migrate=False)
+            if (
+                meta is not None
+                and meta.stacked
+                and meta.stacked_date == stacked_date
+                and img.path.name not in recorded
+                and (img.raw_pair is None or img.raw_pair.name not in recorded)
+            ):
+                images[self._key(img.path)] = img
+        current_key = self._key(image.path)
+        for group in self._path_groups_in_folder_order(set(images)):
+            members = [images[self._key(path)] for path in group]
+            if any(self._key(path) == current_key for path in group):
+                # RAW when there is one, as Enter does.
+                return [img.raw_pair or img.path for img in members], 0, False
+        return [], 0, False
+
+    @Slot()
+    def restack_current_stack(self) -> None:
+        """Send the stack the current photo belongs to to the stacker again."""
+        if (
+            self._is_grid_view_active
+            or not self.image_files
+            or self.current_index >= len(self.image_files)
+        ):
+            return
+        image = self.image_files[self.current_index]
+        meta = self.sidecar.get_metadata(image.path, create=False)
+        if meta is None or not meta.stacked:
+            self.update_status_message("This photo has not been stacked yet.")
+            return
+        files, gone, recorded = self._previous_stack_files(image)
+        if len(files) < 2:
+            self.update_status_message(
+                "The other photos of this stack are no longer in this folder."
+                if gone
+                else "Can't tell which photos this one was stacked with.",
+                timeout=8000,
+                color="#FFD54F",
+            )
+            return
+        log.info(
+            "Restacking %d files (%s, %d gone): %s",
+            len(files),
+            "recorded launch" if recorded else "worked out from the stacked flags",
+            gone,
+            [path.name for path in files],
+        )
+        if not self._launch_helicon_with_files(files):
+            self.update_status_message("Failed to launch focus stacker.")
+            return
+        self._metadata_cache_index = (-1, -1)
+        self.dataChanged.emit()
+        self.sync_ui_state()
+        message = f"Restacking {len(files)} photos: {files[0].name} to {files[-1].name}"
+        if gone:
+            message += f" ({gone} no longer in this folder)"
+        self.update_status_message(
+            message, timeout=8000, color="#FFD54F" if gone else ""
+        )
 
     @Slot(str)
     def _on_focus_stacker_failed(self, reason: str) -> None:
@@ -12357,6 +12504,7 @@ class AppController(
             )
             if self.image_editor:
                 self.image_editor.reset_edits()
+            self._restore_removed_color_chart()
             if hasattr(self.ui_state, "reset_editor_state"):
                 self.ui_state.reset_editor_state()
             # The editor session stays loaded, so re-baseline instead of
@@ -12386,6 +12534,9 @@ class AppController(
                 self.update_histogram()
             if batch_saved:
                 self.update_status_message("Undid unsaved edits")
+            return
+
+        if self._undo_color_chart_removal():
             return
 
         if not self.undo_history:
@@ -12616,6 +12767,8 @@ class AppController(
             "auto_white_balance",
             "auto_levels",
             "auto_adjust",
+            # COLOR_CHART_ACTION in controller/color_chart.py
+            "color_chart",
             "crop",
             # W; RAW_WHITE_BALANCE_ACTION in controller/raw_white_balance.py
             "raw_white_balance",
@@ -12674,6 +12827,8 @@ class AppController(
                         self.update_status_message("Undid auto white balance")
                     elif action_type == "auto_levels":
                         self.update_status_message("Undid auto levels")
+                    elif action_type == "color_chart":
+                        self.update_status_message("Undid color chart white balance")
                     elif action_type == "auto_adjust":
                         self.update_status_message("Undid auto adjust")
                     elif action_type == "raw_white_balance":
@@ -12899,8 +13054,10 @@ class AppController(
         )
         self._shutdown_halo_removal()
         self._shutdown_depth_select()
+        self._shutdown_color_chart()
         self._shutdown_clipboard_image()
         self._shutdown_stack_versions()
+        self._shutdown_quick_stack()
         # wait=True ensures pending saves/deletes complete to avoid data loss/corruption
         self._safe_shutdown_executor(
             self._save_executor, "save", wait=True, cancel_futures=False
@@ -13480,8 +13637,12 @@ class AppController(
         clear_saved_edit_state: bool = False,
         background: bool = False,
         mark_edited: bool = True,
+        color_chart: Optional[str] = None,
     ) -> Optional[dict]:
         """Mark an image as edited and return the pre-save metadata snapshot.
+
+        ``color_chart`` names the chart photo a JPG was rebuilt from its RAW
+        with, "" is a rebuild without a chart; None leaves it.
 
         ``mark_edited=False`` only stores the edit state: a RAW mode recipe
         lives in the developed JPG's entry, and the photo is what was edited.
@@ -13498,6 +13659,9 @@ class AppController(
         if mark_edited:
             new_meta["edited"] = True
             new_meta["edited_date"] = datetime.now().strftime("%Y-%m-%d")
+        if color_chart is not None:
+            new_meta["color_chart"] = color_chart or None
+            new_meta["raw_developed"] = True
         if saved_edit_state is not None:
             current_edit_state = new_meta.get("edit_state")
             if (
@@ -13599,6 +13763,8 @@ class AppController(
         restored_edited = bool(snapshot.get("edited", False)) if snapshot else False
         restored_edited_date = snapshot.get("edited_date") if snapshot else None
         restored_edit_state = snapshot.get("edit_state") if snapshot else None
+        restored_color_chart = snapshot.get("color_chart") if snapshot else None
+        restored_developed = bool(snapshot and snapshot.get("raw_developed"))
         changed = False
 
         with sidecar._state_lock:
@@ -13617,6 +13783,12 @@ class AppController(
                 changed = True
             if current_meta.edit_state != restored_edit_state:
                 current_meta.edit_state = restored_edit_state
+                changed = True
+            if current_meta.color_chart != restored_color_chart:
+                current_meta.color_chart = restored_color_chart
+                changed = True
+            if current_meta.raw_developed != restored_developed:
+                current_meta.raw_developed = restored_developed
                 changed = True
 
             if snapshot is None:
@@ -15794,6 +15966,7 @@ class AppController(
             self._clear_crop_mode_snapshot()
 
         self.image_editor.reset_edits()
+        self._restore_removed_color_chart()
         self._clear_active_auto_adjust_state(
             "editor parameters reset",
             clear_editor=False,
@@ -19438,6 +19611,28 @@ class AppController(
         Returns True if the image was processed and saved, False if skipped/failed.
         Does NOT update UI state or prefetcher — caller is responsible for that.
         """
+
+        def level() -> bool:
+            filepath = str(self.image_files[index].path)
+            if (
+                not self.image_editor.current_filepath
+                or str(self.image_editor.current_filepath) != filepath
+            ):
+                self.image_editor.load_image(
+                    filepath, cached_preview=None, preview_only=True
+                )
+            self._last_auto_levels_msg = ""
+            return bool(self.auto_levels())
+
+        return self._edit_batch_photo(index, "auto_levels", level)
+
+    def _edit_batch_photo(
+        self, index: int, action: str, edit: Callable[[], bool]
+    ) -> bool:
+        """Run ``edit`` with the photo at ``index`` as the current one, save it
+        and record ``action`` for undo. ``edit`` loads the photo into the
+        editor and changes it; False skips the photo.
+        """
         if index < 0 or index >= len(self.image_files):
             return False
 
@@ -19447,20 +19642,11 @@ class AppController(
         if suffix in RAW_EXTENSIONS and suffix not in JPG_EXTENSIONS:
             # A RAW-only photo is edited through its RAW develop, which is
             # never written; its edits save to the developed JPG from the
-            # editor. Batch auto levels leaves it alone.
-            log.info("batch auto levels: skipping RAW-only %s", image_file.path.name)
+            # editor. Batch edits leave it alone.
+            log.info("batch %s: skipping RAW-only %s", action, image_file.path.name)
             return False
 
-        # Load image into editor
-        if (
-            not self.image_editor.current_filepath
-            or str(self.image_editor.current_filepath) != filepath
-        ):
-            self.image_editor.load_image(
-                filepath, cached_preview=None, preview_only=True
-            )
-
-        # Save current_index, temporarily set to target index for auto_levels().
+        # Save current_index, temporarily set to target index for the edit.
         # The viewer's variant override (developed/backup) belongs to the image
         # on screen, not to the batch targets: leaving it set would load the
         # viewed variant for every item and (for backups) save it over each
@@ -19469,7 +19655,7 @@ class AppController(
         saved_override_path = self.view_override_path
         saved_override_kind = self.view_override_kind
         # RAW mode belongs to the image on screen as well: batch items are
-        # their JPGs (the editor loaded image_file.path above).
+        # their JPGs.
         saved_edit_source_mode = self.current_edit_source_mode
         saved_edit_mode_photo_key = self._edit_mode_photo_key
         self.current_index = index
@@ -19487,15 +19673,11 @@ class AppController(
             if raw_scene.is_scene_tiff(Path(expected_source)):
                 # Saved below in place: never over a RAW develop.
                 log.warning(
-                    "batch auto levels: %s is a RAW develop; skipping",
-                    expected_source,
+                    "batch %s: %s is a RAW develop; skipping", action, expected_source
                 )
                 return False
 
-            self._last_auto_levels_msg = ""
-            applied = self.auto_levels()
-
-            if not applied:
+            if not edit():
                 return False
 
             loaded_path = self.image_editor.current_filepath
@@ -19503,7 +19685,8 @@ class AppController(
                 expected_source
             ):
                 log.warning(
-                    "batch auto levels: editor loaded %s, expected %s; skipping",
+                    "batch %s: editor loaded %s, expected %s; skipping",
+                    action,
                     loaded_path,
                     expected_source,
                 )
@@ -19525,7 +19708,7 @@ class AppController(
                         save_target_path=save_target_path
                     )
             except Exception as e:
-                log.warning("batch auto levels: save failed for %s: %s", filepath, e)
+                log.warning("batch %s: save failed for %s: %s", action, filepath, e)
                 return False
 
             if save_result:
@@ -19543,7 +19726,7 @@ class AppController(
 
                 self.undo_history.append(
                     (
-                        "auto_levels",
+                        action,
                         self._build_edit_undo_data(
                             saved_path,
                             backup_path,
@@ -19555,7 +19738,7 @@ class AppController(
                     )
                 )
                 self._clear_active_auto_adjust_state(
-                    "batch auto levels saved a different image",
+                    f"batch {action} saved a different image",
                     clear_editor=False,
                 )
                 self.image_editor.clear()
@@ -19577,6 +19760,16 @@ class AppController(
 
     def batch_auto_levels(self):
         """Auto-level every image in the current batch, one at a time via event loop."""
+        self._start_batch_edit("Batch auto levels", self._apply_auto_levels_at_index)
+
+    def _start_batch_edit(
+        self,
+        label: str,
+        apply_at_index: Callable[[int], bool],
+        remarks: Optional[Callable[[], str]] = None,
+    ) -> None:
+        """Run ``apply_at_index`` on every photo of the batch, behind a progress
+        dialog. ``remarks()`` adds to the closing message."""
         if self._block_auto_adjust_during_crop():
             return
         # Paths, not positions: a rescan between two steps can move every row.
@@ -19596,15 +19789,18 @@ class AppController(
         # first, as navigation does. Synchronously: the photo may be in the
         # batch, and nothing is discarded when the save fails.
         if not self._flush_current_live_edit_session_for_drag(
-            saving_status="Saving edits before batch auto levels..."
+            saving_status=f"Saving edits before {label[0].lower()}{label[1:]}..."
         ):
             return
 
         self._clear_active_auto_adjust_state(
-            "batch auto levels replaces the current transient auto-adjust session",
+            f"{label} replaces the current transient auto-adjust session",
             clear_editor=True,
         )
 
+        self._batch_al_label = label
+        self._batch_al_apply = apply_at_index
+        self._batch_al_remarks = remarks
         self._batch_al_paths = batch_paths
         self._batch_al_pos = 0
         self._batch_al_processed = 0
@@ -19632,14 +19828,14 @@ class AppController(
         path = paths[self._batch_al_pos]
         idx = self._visible_index_for_path(path)
         if idx is None:
-            log.warning("batch auto levels: %s is no longer in the list", path)
+            log.warning("%s: %s is no longer in the list", self._batch_al_label, path)
             self._batch_al_missing += 1
         else:
             try:
-                if self._apply_auto_levels_at_index(idx):
+                if self._batch_al_apply(idx):
                     self._batch_al_processed += 1
             except Exception as e:
-                log.warning("batch auto levels: error on %s: %s", path, e)
+                log.warning("%s: error on %s: %s", self._batch_al_label, path, e)
 
         self._batch_al_pos += 1
         self.batchAutoLevelsProgress.emit(self._batch_al_pos, total)
@@ -19648,7 +19844,8 @@ class AppController(
         QTimer.singleShot(0, self._batch_auto_levels_step)
 
     def _batch_auto_levels_done(self):
-        """Finish batch auto levels — refresh state and report."""
+        """Finish a batch edit — refresh state and report."""
+        label = self._batch_al_label
         processed = self._batch_al_processed
         total = len(self._batch_al_paths)
         missing = self._batch_al_missing
@@ -19674,16 +19871,20 @@ class AppController(
             self.batchAutoLevelsFinished.emit(processed, total)
 
         if cancelled:
-            msg = f"Batch auto levels cancelled: {processed}/{total} processed"
+            msg = f"{label} cancelled: {processed}/{total} processed"
         else:
-            msg = f"Batch auto levels complete: {processed}/{total} processed"
+            msg = f"{label} complete: {processed}/{total} processed"
         if missing:
             msg += f", {missing} no longer in the list"
+        remarks = self._batch_al_remarks() if self._batch_al_remarks else ""
+        if remarks:
+            msg += f", {remarks}"
         msg += f" ({elapsed_ms} ms)"
-        self.update_status_message(msg)
+        self.update_status_message(msg, timeout=9000 if remarks else 3000)
         log.info(msg)
 
         # Cleanup
+        self._batch_al_remarks = None
         del self._batch_al_paths
         del self._batch_al_pos
         del self._batch_al_processed
@@ -19767,11 +19968,15 @@ class AppController(
 
         # No-change detection
         if abs(by_value) < _AWB_NOOP_EPS and abs(mg_value) < _AWB_NOOP_EPS:
-            self.update_status_message("AWB: no correction needed (already neutral)")
-            return None
+            removed = self._remove_color_chart(kick_preview)
+            if removed is None:
+                self.update_status_message(
+                    "AWB: no correction needed (already neutral)"
+                )
+            return removed
 
-        self.image_editor.set_edit_param("white_balance_by", by_value)
-        self.image_editor.set_edit_param("white_balance_mg", mg_value)
+        # This estimate was tuned for gains on the JPG's own values.
+        self.image_editor.set_white_balance(by_value, mg_value, plain=True)
 
         self.ui_state.white_balance_by = by_value
         self.ui_state.white_balance_mg = mg_value
@@ -19830,11 +20035,14 @@ class AppController(
 
         # No-change detection — see _AWB_NOOP_EPS definition for rationale
         if abs(by_value) < _AWB_NOOP_EPS and abs(mg_value) < _AWB_NOOP_EPS:
-            self.update_status_message("AWB: no correction needed (already neutral)")
-            return None
+            removed = self._remove_color_chart(kick_preview)
+            if removed is None:
+                self.update_status_message(
+                    "AWB: no correction needed (already neutral)"
+                )
+            return removed
 
-        self.image_editor.set_edit_param("white_balance_by", by_value)
-        self.image_editor.set_edit_param("white_balance_mg", mg_value)
+        self.image_editor.set_white_balance(by_value, mg_value)
 
         self.ui_state.white_balance_by = by_value
         self.ui_state.white_balance_mg = mg_value

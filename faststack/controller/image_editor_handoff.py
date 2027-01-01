@@ -23,12 +23,14 @@ from PySide6.QtWidgets import (
 )
 
 from faststack.config import DEFAULT_CONFIG, config, detect_image_editor_path
+from faststack.controller.quick_stack import stacked_tiff_for
 from faststack.io.arguments import parse_external_arguments
 from faststack.io.child_process import launch_with_relayed_output
 from faststack.io.executable_validator import validate_executable_path
 from faststack.io.exif_restore import DonorTags, donor_tags, frame_of, restore_exif
 from faststack.io import editor_originals
 from faststack.io.indexer import RAW_EXTENSIONS
+from faststack.io.sidecar import SidecarManager
 
 log = logging.getLogger(__name__)
 
@@ -392,6 +394,7 @@ class ImageEditorHandoffMixin:
         )
         if self.image_editor:
             self.image_editor.reset_edits()
+        self._restore_removed_color_chart()
         if hasattr(self.ui_state, "reset_editor_state"):
             self.ui_state.reset_editor_state()
 
@@ -635,6 +638,74 @@ class ImageEditorHandoffMixin:
         self._edit_in_image_editor(confirm_unsaved=confirm_unsaved)
         return True
 
+    def _open_result_in_image_editor(self, path: Path, jpg_path: Path) -> str:
+        """Open a file FastStack just made. Returns "" or what went wrong.
+
+        jpg_path is the photo list's JPG of it. As after P it counts as edited,
+        and when the editor saves over it, FastStack reloads it, keeps the
+        original as a backup and puts back EXIF the editor dropped.
+        """
+        editor = self._resolve_image_editor_path()
+        if not editor:
+            return "No image editor found: set the Image Editor path in Settings."
+        is_valid, error_msg = validate_executable_path(
+            editor, app_type="image_editor", allow_custom_paths=True
+        )
+        if not is_valid:
+            return f"Image editor validation failed: {error_msg}"
+        try:
+            arguments = parse_external_arguments(config.get("photoshop", "args") or "")
+        except ValueError as exc:
+            log.error("Invalid image editor args format: %s", exc)
+            return "Invalid image editor arguments configured."
+        folder_is_open = self._key(jpg_path.parent) == self._key(self.image_dir)
+        sidecar = (
+            self.sidecar if folder_is_open else SidecarManager(jpg_path.parent, None)
+        )
+        metadata_before = self._capture_metadata_snapshot(sidecar, jpg_path)
+        baseline = self._file_state_fingerprint(jpg_path)
+        original = editor_originals.hold(jpg_path)
+        if original is None:
+            return "It could not be backed up, so the image editor was not opened."
+        try:
+            launch_with_relayed_output(
+                [editor, *arguments, str(path)],
+                name=Path(editor).stem,
+                stdin=subprocess.DEVNULL,
+                close_fds=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.exception("Error launching image editor")
+            editor_originals.drop(original)
+            return f"Failed to open the image editor: {exc}"
+        self._track_photoshop_handoff(
+            jpg_path,
+            original=original,
+            metadata_path=jpg_path,
+            metadata_before=metadata_before,
+            baseline_fingerprint=baseline,
+        )
+        self._track_exif_restore(jpg_path, path)
+        self._mark_handed_to_image_editor(sidecar, jpg_path)
+        if folder_is_open:
+            self._queue_sidecar_write()
+            self._metadata_cache_index = (-1, -1)
+            self.dataChanged.emit()
+            self.sync_ui_state()
+        elif not self._persist_sidecar(sidecar, notify=False):
+            return (
+                "Opened in the image editor, but it could not be marked as edited "
+                f"in {jpg_path.parent.name}."
+            )
+        return ""
+
+    @staticmethod
+    def _mark_handed_to_image_editor(sidecar: SidecarManager, photo: Path) -> None:
+        meta = sidecar.get_metadata(photo)
+        meta.edited = True
+        meta.edited_date = datetime.now().strftime("%Y-%m-%d")
+        meta.raw_developed = False
+
     def _edit_in_image_editor(self, *, confirm_unsaved: bool) -> None:
         if not self.image_files:
             self.update_status_message("No image to edit.")
@@ -678,9 +749,14 @@ class ImageEditorHandoffMixin:
                 if raw_path is not None:
                     break
 
+        stacked_tiff = stacked_tiff_for(jpg_path)
         if raw_path and raw_path.exists():
             current_image_path = raw_path
             log.info("Using RAW file for image editor: %s", raw_path)
+        elif stacked_tiff is not None:
+            # A RAW stack made with Shift+Enter: the JPG is only its preview.
+            current_image_path = stacked_tiff
+            log.info("Using stacked TIFF for image editor: %s", stacked_tiff)
         else:
             current_image_path = jpg_path
             log.info(
@@ -701,7 +777,11 @@ class ImageEditorHandoffMixin:
         # RAW for RAW-only entries, whose same-stem JPG does not exist yet.
         editor_name = Path(photoshop_exe).name.lower()
         is_gimp = editor_name.startswith("gimp") or editor_name.startswith("org.gimp.")
-        if is_gimp and current_image_path != jpg_path and jpg_path.is_file():
+        if (
+            is_gimp
+            and current_image_path not in (jpg_path, stacked_tiff)
+            and jpg_path.is_file()
+        ):
             current_image_path = jpg_path
             log.info("Using JPG file for GIMP: %s", current_image_path)
 
@@ -851,10 +931,7 @@ class ImageEditorHandoffMixin:
             )
 
             # Mark as edited on successful launch
-            today = datetime.now().strftime("%Y-%m-%d")
-            meta = self.sidecar.get_metadata(image_file.path)
-            meta.edited = True
-            meta.edited_date = today
+            self._mark_handed_to_image_editor(self.sidecar, image_file.path)
             metadata_saved = self._persist_sidecar()
             self._metadata_cache_index = (-1, -1)
             self.dataChanged.emit()

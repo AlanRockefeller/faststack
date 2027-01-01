@@ -813,6 +813,8 @@ class UIState(QObject):
     isSavingChanged = Signal(bool)  # Signal for save operation in progress
     batchAutoLevelsProgressChanged = Signal()
     batchAutoLevelsActiveChanged = Signal()
+    rawRebuildActiveChanged = Signal()
+    colorChartChanged = Signal()
     autoAddEditedToBatchChanged = Signal()
 
     updateNoticeChanged = Signal()  # Unobtrusive update banner state
@@ -824,6 +826,7 @@ class UIState(QObject):
     # Improve Stack
     stackVersionsChanged = Signal()
     stackVersionsStatusChanged = Signal()
+    quickStackStatusChanged = Signal()
 
     tourVisibleChanged = Signal()
 
@@ -831,6 +834,7 @@ class UIState(QObject):
         super().__init__()
         self.app_controller = app_controller
         self._stack_versions_status = ""
+        self._quick_stack_status = ""
         # Shown on a new install until it is finished or closed.
         self._tour_visible = not config.getboolean("core", "tour_seen", fallback=True)
         # Both follow the photo on screen.
@@ -2089,6 +2093,22 @@ class UIState(QObject):
     def batchAutoLevelsActive(self) -> bool:
         return self._batch_al_active
 
+    @Property(str, notify=batchAutoLevelsActiveChanged)
+    def batchAutoLevelsTitle(self) -> str:
+        """What the running batch edit does (auto levels, or another)."""
+        label = getattr(self.app_controller, "_batch_al_label", "Batch auto levels")
+        return str(label).title()
+
+    @Property(bool, notify=colorChartChanged)
+    def hasColorChart(self) -> bool:
+        """A color chart was read since FastStack started."""
+        return getattr(self.app_controller, "_active_chart", None) is not None
+
+    @Property(bool, notify=rawRebuildActiveChanged)
+    def rawRebuildActive(self) -> bool:
+        """Rebuild Batch From RAW is running."""
+        return getattr(self.app_controller, "_raw_rebuild", None) is not None
+
     @Property(int, notify=batchAutoLevelsProgressChanged)
     def batchAutoLevelsCurrent(self) -> int:
         return self._batch_al_current
@@ -2966,6 +2986,17 @@ class UIState(QObject):
         if self._stack_versions_status != new_value:
             self._stack_versions_status = new_value
             self.stackVersionsStatusChanged.emit()
+
+    @Property(str, notify=quickStackStatusChanged)
+    def quickStackStatus(self) -> str:
+        """What Shift+Enter's stacking is doing; "" when idle."""
+        return self._quick_stack_status
+
+    @quickStackStatus.setter
+    def quickStackStatus(self, new_value: str):
+        if self._quick_stack_status != new_value:
+            self._quick_stack_status = new_value
+            self.quickStackStatusChanged.emit()
 
     # --- New-user tour (TourCard.qml) ---
 

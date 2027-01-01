@@ -100,7 +100,7 @@ def openfocus_cli_command() -> Tuple[Optional[list[str]], Optional[Path], str]:
         return (
             None,
             None,
-            "Improve Stack needs OpenFocus: set it as the Focus Stacker Path "
+            "This needs OpenFocus: set it as the Focus Stacker Path "
             "in Settings.",
         )
     if target.is_dir() or target.name.casefold() == "main.py":

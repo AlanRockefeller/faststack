@@ -9,12 +9,14 @@ import shutil
 import stat
 import threading
 import time
+import unicodedata
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Iterator, Literal, Optional, Union, overload
 
 from faststack.io.indexer import JPG_EXTENSIONS, RAW_EXTENSIONS
-from faststack.io.utils import atomic_write_text
+from faststack.io.utils import atomic_write_text, scandir_unique
 from faststack.models import EntryMetadata, Sidecar
 
 log = logging.getLogger(__name__)
@@ -104,6 +106,7 @@ _FILE_KEY_ORDER = (
     "stacks",
     "stack_paths",
     "stack_order",
+    "stack_runs",
     "ambiguous_legacy_keys",
 )
 
@@ -150,9 +153,41 @@ def _sidecar_file_text(payload: dict) -> str:
     return "{" + ",\n".join(parts) + "}\n"
 
 
+def _clean_stack_runs(value) -> list[list[str]]:
+    """The usable stack runs in a payload value, detached from it."""
+    if not isinstance(value, list):
+        return []
+    return [
+        list(run)
+        for run in value
+        if isinstance(run, list) and run and all(isinstance(n, str) for n in run)
+    ]
+
+
+def _merge_stack_runs(base, ours, theirs) -> list[list[str]]:
+    """Keep the runs of both writers, the latest last.
+
+    Stacking the same files again moves their run to the end, so what counts as
+    ours is everything after the runs still in base order.
+    """
+    base, ours, theirs = map(_clean_stack_runs, (base, ours, theirs))
+    if ours == base:
+        return theirs
+    if theirs == base:
+        return ours
+    in_base = iter(base)
+    kept = 0
+    while kept < len(ours) and ours[kept] in in_base:
+        kept += 1
+    recent = ours[kept:]
+    return [
+        run for run in theirs if run not in recent and (run in ours or run not in base)
+    ] + recent
+
+
 def _sidecar_to_json(sidecar: Sidecar) -> dict:
     """Return a detached JSON payload for a sidecar."""
-    return {
+    payload = {
         **copy.deepcopy(sidecar.unknown_fields),
         "version": sidecar.version,
         "last_index": sidecar.last_index,
@@ -166,6 +201,9 @@ def _sidecar_to_json(sidecar: Sidecar) -> dict:
         "stack_order": copy.deepcopy(sidecar.stack_order),
         "ambiguous_legacy_keys": list(sidecar.ambiguous_legacy_keys),
     }
+    if sidecar.stack_runs:
+        payload["stack_runs"] = copy.deepcopy(sidecar.stack_runs)
+    return payload
 
 
 def _sidecar_from_json(data: dict) -> Sidecar:
@@ -198,6 +236,7 @@ def _sidecar_from_json(data: dict) -> Sidecar:
         stacks=copy.deepcopy(data.get("stacks", [])),
         stack_paths=copy.deepcopy(data.get("stack_paths", [])),
         stack_order=copy.deepcopy(data.get("stack_order", [])),
+        stack_runs=_clean_stack_runs(data.get("stack_runs")),
         ambiguous_legacy_keys=[
             key for key in ambiguous_legacy_keys if isinstance(key, str) and key
         ],
@@ -512,6 +551,8 @@ def _merge_sidecar_payloads(base: dict, ours: dict, theirs: dict) -> dict:
                         item for item in source_items if isinstance(item, str) and item
                     )
             value = sorted(provenance)
+        elif key == "stack_runs":
+            value = _merge_stack_runs(base.get(key), ours.get(key), theirs.get(key))
         elif key in {"stacks", "stack_paths", "stack_order"} and stack_merge:
             value = {
                 "stacks": stack_merge[0],
@@ -597,6 +638,30 @@ def _directory_has_images(directory: Path) -> bool:
     except OSError:
         return True
     return False
+
+
+def _folded_name(name: str) -> str:
+    """Equal for every spelling of a name that some file system treats as one."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
+
+
+def _jpeg_stem_counts(directory: Path) -> Optional[Counter[str]]:
+    """How many JPEG names *directory* lists per folded stem.
+
+    None when it cannot be listed, so that the caller has to ask per file.
+    """
+    try:
+        names = [entry.name for entry in scandir_unique(directory)]
+    except (FileNotFoundError, NotADirectoryError):
+        return Counter()
+    except OSError as exc:
+        log.debug("Could not list %s for its JPEG names: %s", directory, exc)
+        return None
+    return Counter(
+        _folded_name(path.stem)
+        for path in map(Path, names)
+        if path.suffix.lower() in JPG_EXTENSIONS
+    )
 
 
 def _file_identity(path: Path) -> object:
@@ -686,15 +751,27 @@ class SidecarManager:
             self.save()
 
     def _record_ambiguous_legacy_keys(self) -> bool:
-        """Persist stem-only entries that currently match multiple JPEGs."""
+        """Persist stem-only entries that currently match multiple JPEGs.
+
+        Lists the folder once and looks up only the stems that several JPEGs
+        share. Looking up every entry took 6 round trips each: over 10 seconds
+        for 700 entries on a network drive, each time the folder was opened.
+        """
         recorded = set(self.data.ambiguous_legacy_keys)
         changed = False
+        stem_counts: dict[Path, Optional[Counter[str]]] = {}
         for key in self.data.entries:
             if key in recorded or Path(key).suffix.lower() in KNOWN_IMAGE_EXTENSIONS:
                 continue
             candidate = Path(key)
             if not candidate.is_absolute():
                 candidate = self.directory / candidate
+            parent = candidate.parent
+            if parent not in stem_counts:
+                stem_counts[parent] = _jpeg_stem_counts(parent)
+            counts = stem_counts[parent]
+            if counts is not None and counts[_folded_name(candidate.stem)] < 2:
+                continue
             matches = {
                 _file_identity(candidate.with_suffix(suffix))
                 for extension in JPG_EXTENSIONS
@@ -992,6 +1069,7 @@ class SidecarManager:
                     self.data.stacks[:] = merged_data.stacks
                     self.data.stack_paths[:] = merged_data.stack_paths
                     self.data.stack_order[:] = merged_data.stack_order
+                    self.data.stack_runs[:] = merged_data.stack_runs
                     self.data.ambiguous_legacy_keys[:] = (
                         merged_data.ambiguous_legacy_keys
                     )
@@ -1131,6 +1209,25 @@ class SidecarManager:
                 meta = EntryMetadata()
                 self.data.entries[stable_key] = meta
         return meta
+
+    def mark_stack(self, photos: list[Path]) -> bool:
+        """Mark photos as a stack in a folder that is not open; the caller
+        saves. False when that would not load again: the photos are no longer
+        next to each other, or belong or are next to another marked stack."""
+        keys = [self.metadata_key_for_path(photo) for photo in photos]
+        with self._state_lock:
+            data = self.data
+            if any(set(keys) == set(group) for group in data.stack_paths):
+                return True
+            if len(data.stacks) != len(data.stack_paths) or not set(keys) <= set(
+                data.stack_order
+            ):
+                return False
+            marked = _project_stack_groups([*data.stack_paths, keys], data.stack_order)
+            if marked is None or len(marked[0]) != len(data.stack_paths) + 1:
+                return False
+            data.stacks[:], data.stack_paths[:] = marked
+        return True
 
     def metadata_key_for_path(self, image_path: Union[str, Path]) -> str:
         """Return the stable sidecar key for a concrete image path."""

@@ -189,10 +189,10 @@ Item {
         if (!meter.shown) return ""
         var what = {
             "save": "saving your edits first",
-            "develop": "RawTherapee: developing with auto white balance",
+            "develop": "RawTherapee: developing the RAW",
             "highlights": "RawTherapee: second pass, pulling blown highlights back"
                           + (meter.info.detail ? " (" + meter.info.detail + ")" : ""),
-            "finish": "matching orientation and frame, writing the JPG"
+            "finish": "matching the camera JPG, writing the new one"
         }[meter.info.stage] || ""
         if (meter.runState === "done") what = "done"
         if (meter.runState === "failed") what = "failed (see the status message)"

@@ -341,6 +341,23 @@ def _load_reference_rgb(path: Path) -> np.ndarray:
         return np.asarray(upright, dtype=np.float32) / 255.0
 
 
+def _from_camera(jpg_path: Path) -> bool:
+    """Whether the JPG is the camera's own rather than one saved under a
+    frame's name: a stacking result names no camera, and a RawTherapee render
+    names RawTherapee even when it kept the camera's EXIF. Their brightness
+    is not what the camera gave this RAW."""
+    if jpg_path.suffix.lower() in (".tif", ".tiff"):
+        return True  # a backup FastStack made
+    try:
+        with Image.open(jpg_path) as img:
+            exif = img.getexif()
+        model, software = (str(exif.get(tag) or "").strip("\0 ") for tag in (272, 305))
+    except Exception as e:  # unreadable: fitting to it says so
+        log.debug("Could not read the camera of %s: %s", jpg_path, e)
+        return True
+    return bool(model) and not software.lower().startswith("rawtherapee")
+
+
 def fit_to_reference(
     scene: np.ndarray, reference_rgb: np.ndarray, source: str
 ) -> LookFit:
@@ -349,7 +366,8 @@ def fit_to_reference(
     size = _fit_size(w, h)
     small_scene = _resize(scene, size)
     small_ref = _resize(reference_rgb.astype(np.float32), size)
-    return fit_look(small_scene, small_ref, source=source)
+    # RawTherapee's develop has the sensor's clipping level at 1.0.
+    return fit_look(small_scene, small_ref, source=source, raw_white=1.0)
 
 
 def _resample(scene: np.ndarray, matched: tuple, box: tuple) -> np.ndarray:
@@ -512,7 +530,8 @@ def finish_scene_develop(
     Writes destination (a temporary path; the caller moves it into place)
     and returns a summary for the log. A summary with "needs_reference"
     set means there was nothing to fit the look to (no JPG, or one that does
-    not show the whole frame) and nothing was written: develop the
+    not show the whole frame or did not come from the camera) and nothing was
+    written: develop the
     RawTherapee reference and call again with it. fallback_to_default uses
     the default look instead of asking.
     """
@@ -520,6 +539,9 @@ def finish_scene_develop(
     work_dir = destination.parent
     fit: Optional[LookFit] = None
     summary: dict[str, Any] = {"size": [scene.shape[1], scene.shape[0]]}
+    camera_made = reference_path is None or _from_camera(Path(reference_path))
+    if not camera_made:
+        log.info("Scene develop: %s is not the camera's own JPG", reference_path)
 
     if rawtherapee_reference is not None:
         # Same geometry as the develop: fit before any turn or trim.
@@ -552,7 +574,7 @@ def finish_scene_develop(
         if candidate is not None and candidate["whole_frame"]:
             aligned = candidate
             frame_source = Path(reference_path)
-            if fit is None and rawtherapee_reference is None:
+            if fit is None and rawtherapee_reference is None and camera_made:
                 try:
                     reference = _load_reference_rgb(reference_path)
                     ref_scene = aligned["scene"]
@@ -582,7 +604,11 @@ def finish_scene_develop(
             whole_frame=bool(aligned["whole_frame"]),
         )
         if fit is None and rawtherapee_reference is None:
-            if not aligned["whole_frame"] or reference_path is None:
+            if (
+                not aligned["whole_frame"]
+                or reference_path is None
+                or not camera_made
+            ):
                 if not fallback_to_default:
                     summary["needs_reference"] = True
                     return summary
@@ -636,3 +662,33 @@ def finish_scene_develop(
         },
     )
     return summary
+
+
+def finish_balanced_develop(
+    rt_output: Path, camera_jpg: Path, work_dir: Path
+) -> tuple[np.ndarray, RawLook, dict]:
+    """A scene develop that RawTherapee already gave the right white balance
+    (raw_chart.py), with the frame, tones and saturation of camera_jpg but not
+    its white balance: (scene, look, summary for the log)."""
+    aligned = align_to_jpg(read_rawtherapee_float(rt_output), camera_jpg, work_dir)
+    scene = aligned["scene"]
+    summary: dict[str, Any] = {k: aligned[k] for k in ("angle", "crop", "whole_frame")}
+    fit = LookFit(RawLook.default(), (1.0, 1.0, 1.0), 1.0, 0, None)
+    detail: Optional[tuple] = None
+    if aligned["whole_frame"]:
+        try:
+            reference = _load_reference_rgb(camera_jpg)
+            same_size = reference.shape[:2] == scene.shape[:2]
+            if not same_size:
+                reference = _resize(reference, (scene.shape[1], scene.shape[0]))
+            fit = fit_to_reference(scene, reference, "jpg").keeping_neutral()
+            fit.bake(scene)
+            if same_size:
+                detail = fit_detail(scene, fit.look, reference)
+        except Exception:
+            log.exception("Balanced develop: matching %s's tones failed", camera_jpg)
+    else:
+        log.info("Balanced develop: %s is cropped; default tones", camera_jpg)
+    apply_detail(scene, detail or DEFAULT_STRENGTHS)
+    summary.update(source=fit.look.source, blocks=fit.blocks, detail=detail)
+    return scene, fit.look, summary

@@ -16,6 +16,9 @@ How a run goes:
 * The render is turned to show the photo the way the JPG did, trimmed to
   the camera JPG's frame when it is the whole frame, and swapped in on the
   controller's Qt thread with a backup, an undo entry and a sidecar update.
+* A photo that a colour chart was applied to (color_chart.py) is developed
+  for the light on the chart instead, with the camera JPG's tones: see
+  _raw_awb_chart_output and faststack/imaging/raw_chart.py.
 * Edits made while RawTherapee runs are not lost and not written onto the
   old pixels: a live editor session gets the new pixels under its edits,
   and a save of the photo (navigating away, Ctrl+S) waits ("parked") and
@@ -48,13 +51,19 @@ from PIL import Image, ImageOps
 from PySide6.QtCore import Qt, QTimer, Slot
 
 from faststack.config import config
+from faststack.controller.color_chart import chart_strength
+from faststack.imaging import raw_chart, raw_scene
+from faststack.imaging.color_chart import light_to_keep
 from faststack.imaging.editor import ImageEditor, _safe_replace, create_backup_file
+from faststack.imaging.local_adjust import has_white_balance
 from faststack.imaging.mask_engine import LayerDensityCache
 from faststack.imaging.optional_deps import get_cv2
 from faststack.imaging.raw_scene import with_camera_lens
+from faststack.io.arguments import parse_external_arguments
 from faststack.io.child_process import child_environment, log_tool_output
 from faststack.io.executable_validator import validate_executable_path
 from faststack.io.indexer import JPG_EXTENSIONS
+from faststack.io.rawtherapee_profile import profile_args as rawtherapee_profile_args
 
 log = logging.getLogger(__name__)
 
@@ -97,13 +106,31 @@ _ALIGN_MIN_RESPONSE = 0.15
 _DEFAULT_PASS_SECONDS = 10.0
 _SAVE_SECONDS = 3.0
 _FINISH_SECONDS = 2.5
+# With a colour chart: one develop, and matching the camera JPG's tones.
+_CHART_DEVELOP_SECONDS = 4.0
+_CHART_FINISH_SECONDS = 8.0
 _STAGE_SPANS = {
     "save": (0.0, 0.08),
     "develop": (0.08, 0.62),
     "develop_only": (0.08, 0.88),
     "highlights": (0.62, 0.88),
     "finish": (0.88, 0.97),
+    "chart_develop": (0.08, 0.35),
+    "chart_finish": (0.35, 0.97),
 }
+# What the meter calls the stages that have a variant.
+_STAGE_NAMES = {
+    "develop_only": "develop",
+    "chart_develop": "develop",
+    "chart_finish": "finish",
+}
+# White balances to look for the chart at. Light far from the one a RAW is
+# developed for can push the patches' colours out of range.
+_CHART_STARTS = (
+    raw_chart.DAYLIGHT,
+    raw_chart.RawLight(3200.0, 1.0),
+    raw_chart.RawLight(10000.0, 1.0),
+)
 _METER_DONE_MS = 1800
 _METER_FAILED_MS = 4500
 # How long W waits for the save of unsaved edits before giving up.
@@ -132,6 +159,14 @@ _CROP_MIN_CORRELATION = 0.6
 _CROP_MIN_MARGIN = 0.1
 
 
+@dataclass(frozen=True)
+class ChartForW:
+    """The colour chart W takes a photo's white balance from."""
+
+    tag: str  # names the chart photo in recipes, see color_chart.py
+    raw_path: Path  # the chart photo's RAW
+
+
 @dataclass
 class RawWhiteBalanceOperation:
     """One RawTherapee auto white balance run for one JPG."""
@@ -152,6 +187,10 @@ class RawWhiteBalanceOperation:
     recipe_hidden: bool = False
     # Newest save of this JPG made while W runs: {"request", "saving_status"}.
     parked: Optional[dict] = None
+    chart: Optional[ChartForW] = None
+    # With a chart: the camera's own JPG, whose frame and tones to match (a
+    # backup when the JPG was edited).
+    camera_jpg: Optional[Path] = None
 
 
 @dataclass
@@ -176,6 +215,7 @@ class _WaitingForSave:
     sidecar: Any = None
     directory_key: Optional[str] = None
     extra: dict = field(default_factory=dict)
+    chart: Optional[ChartForW] = None
 
 
 def build_raw_awb_profile(method: str, highlight_compression: int = 0) -> str:
@@ -558,6 +598,10 @@ class RawWhiteBalanceMixin:
         self._raw_awb_pass_seconds = _DEFAULT_PASS_SECONDS
         self._raw_awb_meter: dict[str, dict] = {}
         self._raw_awb_hidden_recipes: set[str] = set()
+        # Light read from chart RAWs, by path, date and size; the lock is held
+        # while one is read, so photos rebuilt together read it once.
+        self._chart_lights: dict[tuple, tuple] = {}  # see _raw_awb_read_chart
+        self._chart_light_lock = threading.Lock()
         self._raw_awb_wait_timer = QTimer(self)
         self._raw_awb_wait_timer.setInterval(150)
         self._raw_awb_wait_timer.timeout.connect(self._poll_raw_awb_waiting)
@@ -574,7 +618,9 @@ class RawWhiteBalanceMixin:
 
     @Slot()
     def raw_white_balance_to_jpg(self) -> bool:
-        """Replace the current JPG with RawTherapee's auto-WB render of its RAW."""
+        """Replace the current JPG with RawTherapee's render of its RAW: balanced
+        for the light on the colour chart applied to the photo, if one was,
+        else with automatic white balance."""
         if getattr(self, "_shutting_down", False) or not self.image_files:
             return False
         if not (0 <= self.current_index < len(self.image_files)):
@@ -613,17 +659,37 @@ class RawWhiteBalanceMixin:
             return False
 
         jpg_key = self._key(jpg_path) or str(jpg_path)
-        with self._raw_awb_lock:
-            busy = jpg_key in self._raw_awb_operations
-        if busy or jpg_key in self._raw_awb_waiting:
+        if self._raw_awb_busy(jpg_key):
             self.update_status_message(
                 "RAW white balance is already running for this image."
             )
             return False
 
+        return self._press_w_on(jpg_path, Path(raw_path), jpg_key)
+
+    def _raw_awb_busy(self, jpg_key: str) -> bool:
+        """Whether W runs, or waits to run, on this JPG."""
+        with self._raw_awb_lock:
+            return jpg_key in self._raw_awb_operations or jpg_key in self._raw_awb_waiting
+
+    def _press_w_on(self, jpg_path: Path, raw_path: Path, jpg_key: str) -> bool:
+        """Start W on a JPG with a RAW, after saving its unsaved edits."""
         rt_exe = self._resolve_raw_awb_executable()
         if rt_exe is None:
             return False
+        chart = None
+        tag = self._chart_tag_of(jpg_path)
+        if tag:
+            chart_raw = self._chart_raw_path(tag)
+            if chart_raw is None:
+                self.update_status_message(
+                    f"W needs the RAW of the color chart photo {Path(tag).name}, "
+                    "which is missing. For automatic white balance press Auto "
+                    "(compact editor, COLOR) first.",
+                    timeout=9000,
+                )
+                return False
+            chart = ChartForW(tag, chart_raw)
 
         operation_id = uuid.uuid4().hex
         saving = False
@@ -643,11 +709,12 @@ class RawWhiteBalanceMixin:
             self._raw_awb_waiting[jpg_key] = _WaitingForSave(
                 operation_id=operation_id,
                 jpg_path=jpg_path,
-                raw_path=Path(raw_path),
+                raw_path=raw_path,
                 rt_exe=rt_exe,
                 deadline=time.monotonic() + _SAVE_WAIT_SECONDS,
                 sidecar=self.sidecar,
                 directory_key=self._key(self.image_dir),
+                chart=chart,
             )
             self._raw_awb_meter_stage(
                 operation_id, "save", _SAVE_SECONDS, jpg_path.name
@@ -658,7 +725,7 @@ class RawWhiteBalanceMixin:
             self._raw_awb_wait_timer.start()
             return True
         return self._start_raw_awb(
-            operation_id, jpg_path, Path(raw_path), jpg_key, rt_exe
+            operation_id, jpg_path, raw_path, jpg_key, rt_exe, chart
         )
 
     def _poll_raw_awb_waiting(self) -> None:
@@ -670,6 +737,7 @@ class RawWhiteBalanceMixin:
                 # pressed in, which is no longer open.
                 self._raw_awb_waiting.pop(jpg_key, None)
                 self._raw_awb_meter_end(waiting.operation_id, ok=False)
+                self._raw_rebuild_ended_one(jpg_key, ok=False)
                 self.update_status_message(
                     f"W cancelled for {waiting.jpg_path.name}: another folder "
                     "was opened.",
@@ -679,6 +747,7 @@ class RawWhiteBalanceMixin:
             if self._raw_awb_save_failed(waiting.jpg_path, jpg_key):
                 self._raw_awb_waiting.pop(jpg_key, None)
                 self._raw_awb_meter_end(waiting.operation_id, ok=False)
+                self._raw_rebuild_ended_one(jpg_key, ok=False)
                 self.update_status_message(
                     f"Saving the edits to {waiting.jpg_path.name} failed; "
                     "W cancelled.",
@@ -689,18 +758,21 @@ class RawWhiteBalanceMixin:
                 if now > waiting.deadline:
                     self._raw_awb_waiting.pop(jpg_key, None)
                     self._raw_awb_meter_end(waiting.operation_id, ok=False)
+                    self._raw_rebuild_ended_one(jpg_key, ok=False)
                     self.update_status_message(
                         "W gave up waiting for the edits to save.", timeout=6000
                     )
                 continue
             self._raw_awb_waiting.pop(jpg_key, None)
-            self._start_raw_awb(
+            if not self._start_raw_awb(
                 waiting.operation_id,
                 waiting.jpg_path,
                 waiting.raw_path,
                 jpg_key,
                 waiting.rt_exe,
-            )
+                waiting.chart,
+            ):
+                self._raw_rebuild_ended_one(jpg_key, ok=False)
         if not self._raw_awb_waiting:
             self._raw_awb_wait_timer.stop()
 
@@ -727,6 +799,7 @@ class RawWhiteBalanceMixin:
         raw_path: Path,
         jpg_key: str,
         rt_exe: str,
+        chart: Optional[ChartForW] = None,
     ) -> bool:
         if not jpg_path.is_file() or not raw_path.is_file():
             self._raw_awb_meter_end(operation_id, ok=False)
@@ -750,27 +823,37 @@ class RawWhiteBalanceMixin:
             jpg_fingerprint=None,
             directory_key=self._key(self.image_dir),
             sidecar=self.sidecar,
+            chart=chart,
         )
         operation.jpg_fingerprint = fingerprint
+        if chart is not None:
+            index = self._visible_index_for_path(jpg_path)
+            operation.camera_jpg = (
+                self._raw_look_reference_path(self.image_files[index])
+                if index is not None
+                else None
+            ) or jpg_path
         self._raw_awb_zero_baseline(operation)
         with self._raw_awb_lock:
             self._raw_awb_operations[jpg_key] = operation
 
         log.info(
-            "Starting RAW auto white balance (%s, highlights %s): %s -> %s",
-            method,
+            "Starting RAW white balance (%s, highlights %s): %s -> %s",
+            f"color chart in {chart.raw_path}" if chart else method,
             "auto" if highlights is None else highlights,
             raw_path,
             jpg_path,
         )
-        self._raw_awb_meter_stage(
-            operation_id,
-            "develop" if highlights is None else "develop_only",
-            self._raw_awb_pass_seconds,
-            raw_path.name,
-        )
+        if chart is not None:
+            stage, seconds = "chart_develop", _CHART_DEVELOP_SECONDS
+        else:
+            stage = "develop" if highlights is None else "develop_only"
+            seconds = self._raw_awb_pass_seconds
+        self._raw_awb_meter_stage(operation_id, stage, seconds, raw_path.name)
         self.update_status_message(
-            f"Developing {raw_path.name} with auto white balance...",
+            f"Developing {raw_path.name} with "
+            + ("the color chart's" if chart else "auto")
+            + " white balance...",
             timeout=_RAW_AWB_TIMEOUT_SECONDS * 1000,
         )
         thread = threading.Thread(
@@ -1130,6 +1213,11 @@ class RawWhiteBalanceMixin:
             editor.current_mtime = fresh.current_mtime
             editor.source_filepath = jpg_path
             editor._source_exif_bytes = fresh._source_exif_bytes
+            # White balance set from here on uses the new JPG's curve, as it
+            # would after opening the photo again; one already set keeps its own.
+            editor.photo_curve = fresh.photo_curve
+            if not has_white_balance(editor.current_edits):
+                editor.current_edits["white_balance_curve"] = fresh.photo_curve
             # Halo and depth results belong to the old pixels; they are
             # worked out again (below) for the layers that need them.
             editor._halo_results = {}
@@ -1181,56 +1269,15 @@ class RawWhiteBalanceMixin:
         handed_over = False
         try:
             tmp_dir = Path(tempfile.mkdtemp(prefix="faststack-raw-awb-"))
-            forced = highlights if highlights else 0
-            output_path = self._raw_awb_run_pass(
-                operation, rt_exe, tmp_dir, "develop", method, forced, quality
-            )
-            detail = ""
-            if highlights is None:
-                clipped = clipped_fraction(output_path)
-                compression = highlight_compression_for(clipped)
-                log.info(
-                    "RAW white balance: %.2f%% clipped in %s -> highlight "
-                    "compression %d",
-                    clipped * 100,
-                    operation.raw_path.name,
-                    compression,
+            if operation.chart is not None:
+                output_path = self._raw_awb_chart_output(
+                    operation, rt_exe, tmp_dir, quality
                 )
-                if compression:
-                    self._rawWhiteBalanceProgress.emit(
-                        {
-                            "op": operation.operation_id,
-                            "stage": "highlights",
-                            "expected": self._raw_awb_pass_seconds,
-                            "detail": f"{clipped * 100:.1f}% CLIP",
-                        }
-                    )
-                    output_path = self._raw_awb_run_pass(
-                        operation,
-                        rt_exe,
-                        tmp_dir,
-                        "highlights",
-                        method,
-                        compression,
-                        quality,
-                    )
-                    detail = "highlights pulled back"
-            self._rawWhiteBalanceProgress.emit(
-                {
-                    "op": operation.operation_id,
-                    "stage": "finish",
-                    "expected": _FINISH_SECONDS,
-                }
-            )
-            finished = finalize_output(operation.jpg_path, output_path, quality=quality)
-            if finished["angle"]:
-                log.info(
-                    "Turned RawTherapee's output %d degrees to match %s",
-                    finished["angle"],
-                    operation.jpg_path.name,
+                detail = ""
+            else:
+                output_path, detail = self._raw_awb_auto_output(
+                    operation, rt_exe, tmp_dir, method, quality, highlights
                 )
-            if finished["crop"]:
-                log.info("Trimmed RawTherapee's output to %s", finished["crop"])
 
             # Stage next to the JPG so the swap is one atomic rename. A hidden
             # *.tmp name is ignored by the folder watcher and the indexer.
@@ -1269,6 +1316,227 @@ class RawWhiteBalanceMixin:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
             self._rawWhiteBalanceFinished.emit(result)
 
+    def _raw_awb_auto_output(
+        self,
+        operation: RawWhiteBalanceOperation,
+        rt_exe: str,
+        tmp_dir: Path,
+        method: str,
+        quality: int,
+        highlights: Optional[int],
+    ) -> tuple[Path, str]:
+        """The photo with RawTherapee's automatic white balance: the finished
+        JPG, and what to tell the user about it."""
+        forced = highlights if highlights else 0
+        output_path = self._raw_awb_run_pass(
+            operation, rt_exe, tmp_dir, "develop", method, forced, quality
+        )
+        detail = ""
+        if highlights is None:
+            clipped = clipped_fraction(output_path)
+            compression = highlight_compression_for(clipped)
+            log.info(
+                "RAW white balance: %.2f%% clipped in %s -> highlight "
+                "compression %d",
+                clipped * 100,
+                operation.raw_path.name,
+                compression,
+            )
+            if compression:
+                self._rawWhiteBalanceProgress.emit(
+                    {
+                        "op": operation.operation_id,
+                        "stage": "highlights",
+                        "expected": self._raw_awb_pass_seconds,
+                        "detail": f"{clipped * 100:.1f}% CLIP",
+                    }
+                )
+                output_path = self._raw_awb_run_pass(
+                    operation,
+                    rt_exe,
+                    tmp_dir,
+                    "highlights",
+                    method,
+                    compression,
+                    quality,
+                )
+                detail = "highlights pulled back"
+        self._rawWhiteBalanceProgress.emit(
+            {
+                "op": operation.operation_id,
+                "stage": "finish",
+                "expected": _FINISH_SECONDS,
+            }
+        )
+        finished = finalize_output(operation.jpg_path, output_path, quality=quality)
+        if finished["angle"]:
+            log.info(
+                "Turned RawTherapee's output %d degrees to match %s",
+                finished["angle"],
+                operation.jpg_path.name,
+            )
+        if finished["crop"]:
+            log.info("Trimmed RawTherapee's output to %s", finished["crop"])
+        return output_path, detail
+
+    def _raw_awb_chart_output(
+        self,
+        operation: RawWhiteBalanceOperation,
+        rt_exe: str,
+        tmp_dir: Path,
+        quality: int,
+    ) -> Path:
+        """The photo balanced for the light on the colour chart, as a JPG."""
+        light = self._raw_awb_chart_light(operation, rt_exe, tmp_dir)
+        camera_jpg = operation.camera_jpg or operation.jpg_path
+        developed = self._raw_awb_scene_develop(
+            operation, rt_exe, operation.raw_path, camera_jpg, light, tmp_dir / "photo.tif"
+        )
+        self._rawWhiteBalanceProgress.emit(
+            {
+                "op": operation.operation_id,
+                "stage": "chart_finish",
+                "expected": _CHART_FINISH_SECONDS,
+            }
+        )
+        output_path = tmp_dir / "chart.jpg"
+        summary = raw_chart.write_balanced_jpg(
+            developed,
+            output_path,
+            camera_jpg=camera_jpg,
+            quality=quality,
+        )
+        developed.unlink(missing_ok=True)
+        if camera_jpg != operation.jpg_path:
+            # The JPG may have been turned in FastStack since.
+            angle = match_output_rotation(operation.jpg_path, output_path)
+            if angle:
+                rotate_jpeg(output_path, angle, quality=quality)
+        log.info(
+            "%s developed for %.0f K, green %.3f: %s",
+            operation.raw_path.name,
+            light.temperature,
+            light.green,
+            summary,
+        )
+        if operation.cancel_requested:
+            raise _Cancelled()
+        return output_path
+
+    def _raw_awb_chart_light(
+        self, operation: RawWhiteBalanceOperation, rt_exe: str, tmp_dir: Path
+    ) -> raw_chart.RawLight:
+        """The light to develop the operation's RAW for: the one on its chart,
+        less what chart_strength leaves in. Read from the chart's RAW."""
+        chart_raw = operation.chart.raw_path
+        stat = chart_raw.stat()
+        key = (str(chart_raw), stat.st_mtime_ns, stat.st_size)
+        with self._chart_light_lock:
+            reading = self._chart_lights.get(key)
+            if reading is None:
+                reading = self._raw_awb_read_chart(operation, rt_exe, tmp_dir)
+                self._chart_lights[key] = reading
+        developed_for, neutral, camera_neutral = reading
+        kept = light_to_keep(camera_neutral, chart_strength())
+        light = raw_chart.light_from_neutral(
+            [n / k for n, k in zip(neutral, kept)], developed_for
+        )
+        if light is None:
+            raise RuntimeError(f"the light in {chart_raw.name} is out of range.")
+        return light
+
+    def _raw_awb_read_chart(
+        self, operation: RawWhiteBalanceOperation, rt_exe: str, tmp_dir: Path
+    ) -> tuple:
+        """(a light, what the chart's grey reads in a develop for it, what it
+        reads with the camera's white balance)."""
+        chart_raw = operation.chart.raw_path
+
+        def read_at(developed_for: Optional[raw_chart.RawLight]):
+            output = tmp_dir / "chart.tif"
+            self._raw_awb_scene_develop(
+                operation, rt_exe, chart_raw, None, developed_for, output
+            )
+            try:
+                return raw_chart.read_chart_develop(output)
+            finally:
+                output.unlink(missing_ok=True)
+
+        for start in _CHART_STARTS:
+            neutral = read_at(start)
+            light = neutral and raw_chart.light_from_neutral(neutral, start)
+            if light:
+                break
+        else:
+            raise RuntimeError(
+                f"the color chart could not be read from {chart_raw.name}."
+            )
+        reading = (start, neutral)
+        if not raw_chart.is_close(neutral):
+            # Read from far off: look once more from close by.
+            closer = read_at(light)
+            if closer is not None:
+                reading = (light, closer)
+        camera_neutral = read_at(None)
+        if camera_neutral is None:
+            log.warning(
+                "Color chart in %s: not found with the camera's white balance; "
+                "its light is taken out completely",
+                chart_raw.name,
+            )
+            camera_neutral = (1.0, 1.0, 1.0)
+        log.info(
+            "Color chart in %s: light of %.0f K, green %.3f; %s with the "
+            "camera's white balance",
+            chart_raw.name,
+            light.temperature,
+            light.green,
+            [round(float(value), 3) for value in camera_neutral],
+        )
+        return (*reading, camera_neutral)
+
+    def _raw_awb_scene_develop(
+        self,
+        operation: RawWhiteBalanceOperation,
+        rt_exe: str,
+        raw_path: Path,
+        jpg_path: Optional[Path],
+        light: Optional[raw_chart.RawLight],
+        output_path: Path,
+    ) -> Path:
+        """Develop a RAW as RAW mode does, but for the given light (None: the
+        camera's white balance)."""
+        user_args: list[str] = []
+        try:
+            user_args = parse_external_arguments(config.get("rawtherapee", "args") or "")
+        except ValueError as exc:
+            log.error("Invalid rawtherapee args format: %s", exc)
+        profile_path = output_path.with_suffix(".pp3")
+        profile_path.write_text(
+            raw_scene.scene_profile(raw_path) + (light.profile() if light else ""),
+            encoding="utf-8",
+        )
+        cmd = [
+            rt_exe,
+            *rawtherapee_profile_args(
+                rt_exe, raw_path, jpg_path, user_args, config.get
+            ),
+            *user_args,
+            "-p",
+            str(profile_path),
+            "-t",
+            "-b32",
+            "-Y",
+            "-o",
+            str(output_path),
+            "-c",
+            str(raw_path),
+        ]
+        self._raw_awb_run_command(operation, cmd)
+        if not output_path.is_file() or output_path.stat().st_size == 0:
+            raise RuntimeError("RawTherapee did not write its develop.")
+        return output_path
+
     def _raw_awb_run_pass(
         self,
         operation: RawWhiteBalanceOperation,
@@ -1292,6 +1560,25 @@ class RawWhiteBalanceMixin:
         cmd = build_raw_awb_command(
             rt_exe, operation.raw_path, output_path, profile_path, quality=quality
         )
+        started = time.monotonic()
+        self._raw_awb_run_command(operation, cmd)
+        if not output_path.is_file() or output_path.stat().st_size == 0:
+            raise RuntimeError("RawTherapee did not write a JPG.")
+        try:
+            with Image.open(output_path) as img:
+                img.verify()
+        except Exception as exc:
+            raise RuntimeError(f"RawTherapee wrote an unreadable JPG: {exc}")
+        # Running estimate for the progress meter.
+        took = time.monotonic() - started
+        self._raw_awb_pass_seconds = 0.6 * self._raw_awb_pass_seconds + 0.4 * took
+        return output_path
+
+    def _raw_awb_run_command(
+        self, operation: RawWhiteBalanceOperation, cmd: list[str]
+    ) -> None:
+        """Run RawTherapee for an operation; raises when it fails or W is
+        cancelled."""
         popen_kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
@@ -1302,7 +1589,6 @@ class RawWhiteBalanceMixin:
         if sys.platform == "win32":
             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
-        started = time.monotonic()
         process = subprocess.Popen(cmd, shell=False, **popen_kwargs)
         with self._raw_awb_lock:
             operation.process = process
@@ -1317,7 +1603,7 @@ class RawWhiteBalanceMixin:
             raise RuntimeError(
                 f"RawTherapee timed out after {_RAW_AWB_TIMEOUT_SECONDS} seconds."
             ) from None
-        tool_name = Path(rt_exe).stem or "rawtherapee-cli"
+        tool_name = Path(cmd[0]).stem or "rawtherapee-cli"
         log_tool_output(tool_name, stdout)
         log_tool_output(tool_name, stderr)
         if operation.cancel_requested:
@@ -1328,17 +1614,6 @@ class RawWhiteBalanceMixin:
                 f"RawTherapee failed (exit code {process.returncode})"
                 + (f": {detail[-1]}" if detail else ".")
             )
-        if not output_path.is_file() or output_path.stat().st_size == 0:
-            raise RuntimeError("RawTherapee did not write a JPG.")
-        try:
-            with Image.open(output_path) as img:
-                img.verify()
-        except Exception as exc:
-            raise RuntimeError(f"RawTherapee wrote an unreadable JPG: {exc}")
-        # Running estimate for the progress meter.
-        took = time.monotonic() - started
-        self._raw_awb_pass_seconds = 0.6 * self._raw_awb_pass_seconds + 0.4 * took
-        return output_path
 
     # -- Completion (Qt thread) ------------------------------------------------
 
@@ -1350,6 +1625,7 @@ class RawWhiteBalanceMixin:
             else:
                 self._raw_awb_operations.pop(result.jpg_key, None)
         staged = result.staged_path
+        applied = False
         try:
             if operation is None or getattr(self, "_shutting_down", False):
                 return
@@ -1361,12 +1637,14 @@ class RawWhiteBalanceMixin:
             error = self._apply_raw_awb_result(operation, staged, result.detail)
             if error:
                 self._raw_awb_fail(operation, f"RAW white balance not applied: {error}")
+            applied = not error
         finally:
             if staged is not None:
                 try:
                     staged.unlink(missing_ok=True)
                 except OSError:
                     log.warning("Could not remove %s", staged, exc_info=True)
+            self._raw_rebuild_ended_one(result.jpg_key, ok=applied)
 
     def _raw_awb_fail(self, operation: RawWhiteBalanceOperation, message: str) -> None:
         """W did not replace the JPG: edits held for it go onto the old one,
@@ -1482,6 +1760,7 @@ class RawWhiteBalanceMixin:
             jpg_path,
             clear_saved_edit_state=True,
             background=True,
+            color_chart=operation.chart.tag if operation.chart else "",
         )
         self._raw_awb_restore_stash(operation)
         self.undo_history.append(
@@ -1511,7 +1790,8 @@ class RawWhiteBalanceMixin:
         )
         self._auto_add_edited_to_batch_if_enabled(jpg_path)
         self._raw_awb_meter_end(operation.operation_id, ok=True)
-        parts = [f"Auto white balance from {operation.raw_path.name} applied"]
+        kind = "Color chart" if operation.chart else "Auto"
+        parts = [f"{kind} white balance from {operation.raw_path.name} applied"]
         if detail:
             parts.append(detail)
         if live_carried or saved:
@@ -1619,7 +1899,7 @@ class RawWhiteBalanceMixin:
         entry.update(
             {
                 "state": "running",
-                "stage": "develop" if stage == "develop_only" else stage,
+                "stage": _STAGE_NAMES.get(stage, stage),
                 "from": start,
                 "to": end,
                 "startMs": time.time() * 1000.0,

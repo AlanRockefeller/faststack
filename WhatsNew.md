@@ -13,6 +13,16 @@ number at release time (build-release.sh checks for it).
 The highlights of each version. Every change is listed in the
 [full changelog](ChangeLog.md).
 
+## Unreleased
+
+- Shift+Enter stacks your marked photos with OpenFocus and opens the result in your image editor.
+- Picking a grey spot for white balance now takes much of the cast out of dark and light areas too.
+- Photographed a ColorChecker? The new Chart button sets white balance from it, for a whole batch too.
+- Rebuild Batch From RAW: new JPGs from the RAWs, using the color chart if you applied one.
+- Restack Current Stack (Actions menu): send a stack you already ran to the focus stacker again.
+- RAW editing: raising Exposure keeps detail in bright areas instead of blowing them out too early.
+- Folders with ratings from older FastStack versions open much faster on a network drive.
+
 ## 1.7.3 (2026-12-28)
 
 - Folders on a network drive open without freezing, and OM System / Olympus thumbnails load faster there.

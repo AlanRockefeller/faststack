@@ -107,6 +107,10 @@ class Keybinder:
             (Qt.Key_V, Qt.ShiftModifier): "previous_stack_version",
             (Qt.Key_Return, Qt.ControlModifier): "keep_stack_version",
             (Qt.Key_Enter, Qt.ControlModifier): "keep_stack_version",
+            # Enter opens the focus stacker; this stacks in the background and
+            # opens the result in the image editor.
+            (Qt.Key_Return, Qt.ShiftModifier): "stack_and_edit",
+            (Qt.Key_Enter, Qt.ShiftModifier): "stack_and_edit",
         }
 
     def _call(self, method_name: str):
